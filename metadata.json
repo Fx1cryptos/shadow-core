@@ -1,0 +1,6 @@
+{
+  "name": "FX1 White Hacker",
+  "description": "Living, local-first cybersecurity command centre with Brain, Eyes, Ears, Heart, and Breathing.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
