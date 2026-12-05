@@ -39,6 +39,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
 import { WalletWorkspace } from './components/WalletWorkspace';
+import { ObservePanel } from './components/ObservePanel';
 import { WorkersPanel } from './components/WorkersPanel';
 import { apiFetch, onSessionExpired } from './lib/api';
 import { currentBrowserSession, logoutBrowserSession } from './lib/browserAuth';
@@ -51,7 +52,7 @@ import {
   updateSyncQueueItem,
 } from './lib/offlineStore';
 
-type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system' | 'wallet';
+type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system' | 'wallet' | 'observe';
 type PerceptionSubTab = 'eyes' | 'ears';
 type SystemSubTab = 'heart' | 'workers' | 'settings';
 
@@ -97,7 +98,7 @@ export default function App() {
 
   function enter(s:AuthSession) {
     if (!s?.user?.id || !['admin','analyst','viewer'].includes(s.user.role)) throw new Error('Invalid identity');
-    history.replaceState(null,'',s.user.role==='admin'?(location.pathname==='/workspace/admin'?'/workspace/admin':(['/admin/users','/admin/security','/admin/audit','/admin/settings'].includes(location.pathname)?location.pathname:'/admin/dashboard')):'/workspace/'+s.user.role);
+    history.replaceState(null,'',s.user.role==='admin'?(location.pathname==='/workspace/admin'?'/workspace/admin':(['/admin/users','/admin/security','/admin/audit','/admin/settings','/admin/observe'].includes(location.pathname)?location.pathname:'/admin/dashboard')):'/workspace/'+s.user.role);
     bindOfflineUser(s.user.id);setSession(s);
   }
   useEffect(()=>{ void (async()=>{
@@ -340,6 +341,7 @@ export default function App() {
                 { id: 'perception', label: 'Perception' },
                 { id: 'scanners', label: 'Scanners' },
                 { id: 'system', label: 'System' },
+                { id: 'observe', label: 'Observe This Environment' },
                 ...(session.user.role !== 'viewer' ? [{ id: 'wallet', label: 'Wallet' }] : []),
               ] as Array<{ id: PrimaryTab; label: string }>
             ).map((item) => (
@@ -609,6 +611,8 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'observe' && <ObservePanel role={session.user.role} />}
+
         {activeTab === 'wallet' && session.user.role !== 'viewer' && <WalletWorkspace />}
 
         {activeTab === 'system' && (
@@ -678,7 +682,7 @@ export default function App() {
       {/* Mobile Thumb-Zone Bottom Navigation Bar (56px height, <=15% combined cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className={`fixed bottom-0 left-0 right-0 z-40 grid h-14 border-t border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md pb-safe md:hidden ${session.user.role === 'viewer' ? 'grid-cols-5' : 'grid-cols-6'}`}
+        className={`fixed bottom-0 left-0 right-0 z-40 grid h-14 border-t border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md pb-safe md:hidden ${session.user.role === 'viewer' ? 'grid-cols-6' : 'grid-cols-7'}`}
       >
         {(
           [
@@ -687,6 +691,7 @@ export default function App() {
             { id: 'perception', label: 'Sensors', icon: <Eye className="h-5 w-5" /> },
             { id: 'scanners', label: 'Scans', icon: <Shield className="h-5 w-5" /> },
             { id: 'system', label: 'Heart', icon: <Activity className="h-5 w-5" /> },
+            { id: 'observe', label: 'Observe', icon: <HeartPulse className="h-5 w-5" /> },
             ...(session.user.role !== 'viewer' ? [{ id: 'wallet', label: 'Wallet', icon: <Wallet className="h-5 w-5" /> }] : []),
           ] as Array<{ id: PrimaryTab; label: string; icon: React.ReactNode }>
         ).map((tab) => (
