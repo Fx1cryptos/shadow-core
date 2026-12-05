@@ -1,4 +1,9 @@
 import 'dotenv/config';
+import {strictRuntime} from './server/runtime.ts';
+import { walletRouter } from './server/wallet/routes.ts';
+import {fetchAdvisory} from './server/advisories.ts';
+import {askAdvisor} from './server/advisor.ts';
+import {propose,review} from './server/knowledge.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -37,7 +42,7 @@ import {
   hashPassword,
   isAuthConfigured,
   requireAuth,
-  signSessionToken,
+  signSessionToken, requestToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
 import {
@@ -56,19 +61,59 @@ import {
   type WorkerAuthenticatedRequest,
 } from './server/workers.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT ?? 3000);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('Invalid server port.');
+
+function respondWithSession(req: express.Request, res: express.Response, user: import('./src/types/fx1.ts').OperatorUser) {
+  const { token, expiresAt } = signSessionToken(user);
+  if (req.get('X-FX1-Client') === 'studio') {
+    res.cookie('__Host-fx1', token, { httpOnly: true, secure: true, sameSite: 'strict', path: '/', expires: new Date(expiresAt) });
+    res.json({ expiresAt, user });
+  } else {
+    res.json({ token, expiresAt, user });
+  }
+}
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.disable('x-powered-by');
 
+  app.use('/api/auth', (req, res, next) => {
+    res.set('Cache-Control', 'private, no-store');
+    const site = req.get('Sec-Fetch-Site');
+    if (req.get('X-FX1-Client') === 'studio' && !['GET', 'HEAD'].includes(req.method) && site && site !== 'same-origin') {
+      res.status(403).json({ error: 'Browser authentication requires a same-origin request.' });
+      return;
+    }
+    next();
+  });
+
+  app.use('/api/admin',(_req,res,next)=>{res.set('Cache-Control','private, no-store');next()});
+  app.use('/api/auth',express.json({limit:'4kb'}));
+  app.use('/api/wallets', walletRouter());
+  app.use(express.json({limit:'10mb'}));
+  const failures=new Map<string,{until:number,count:number}>();
+  function exhausted(keys:string[]) {
+    const now=Date.now();
+    for(const [k,v] of failures) if(v.until<=now) failures.delete(k);
+    return failures.size>=10000 || keys.some((k,i)=>(failures.get(k)?.count??0)>=(i===0?30:6));
+  }
   // 1. Public Auth Status & First-Run Setup / Login
   app.get('/api/auth/status', (_req, res) => {
-    const cfg = isAuthConfigured();
-    res.json(cfg);
+    if (strictRuntime) {
+      loadState();
+      res.json({ ready: true });
+      return;
+    }
+    const setup = isAuthConfigured();
+    res.json({ ...setup, needsSetup: process.env.FX1_ENABLE_LOCAL_SETUP === '1' && setup.needsSetup });
   });
 
   app.post('/api/auth/setup', (req, res) => {
+    if (process.env.NODE_ENV !== 'development' || process.env.FX1_ENABLE_LOCAL_SETUP!=='1' || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress??'') || !['localhost','127.0.0.1','[::1]'].includes(req.hostname) || req.get('X-FX1-Client')!=='studio') {
+      res.status(403).json({ error: 'First-run setup is disabled.' });
+      return;
+    }
     const cfg = isAuthConfigured();
     if (!cfg.needsSetup) {
       res.status(409).json({ error: 'Admin operator is already configured.' });
@@ -110,21 +155,26 @@ async function startServer() {
       createdAt: newAdmin.createdAt,
       lastLoginAt: newAdmin.lastLoginAt,
     };
-    const { token, expiresAt } = signSessionToken(userPublic);
-    res.json({ token, expiresAt, user: userPublic });
+    respondWithSession(req, res, userPublic);
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  let hashing=0;
+  app.post('/api/auth/login', async (req, res,next) => {
+    try {
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!username || !password) {
+    if (!username || !password || username.length>160 || password.length>512) {
       res.status(400).json({ error: 'Username and password are required.' });
       return;
     }
-    const user = authenticateOperatorCredentials(username, password);
+    const keys=['source:'+req.socket.remoteAddress,'account:'+crypto.createHash('sha256').update(username.toLowerCase()).digest('hex')];
+    if(hashing>=4 || exhausted(keys)){ res.set('Retry-After','600').status(429).json({error:'Try again later.'});return; }
+    hashing++;
+    const user = await authenticateOperatorCredentials(username,password).finally(()=>{hashing--});
     if (!user) {
+      for(const k of keys){const v=failures.get(k)??{until:Date.now()+600000,count:0};v.count++;failures.set(k,v)}
       appendAuditLog({
-        actor: username,
+        actor: 'anonymous',
         role: 'anonymous',
         action: 'auth:login',
         outcome: 'denied',
@@ -140,16 +190,89 @@ async function startServer() {
       outcome: 'success',
       detail: 'Operator authenticated.',
     });
-    const { token, expiresAt } = signSessionToken(user);
-    res.json({ token, expiresAt, user });
+    respondWithSession(req, res, user);
+    }catch(err){next(err)}
   });
 
   app.get('/api/auth/me', requireAuth(), (req: AuthenticatedRequest, res) => {
     res.json({ user: req.operator });
   });
 
+  app.post('/api/auth/logout',requireAuth(),(req:AuthenticatedRequest,res)=>{
+    const {sid}=JSON.parse(Buffer.from(requestToken(req).split('.')[0],'base64url').toString());
+    appendAuditLog({actor:req.operator!.username,role:req.operator!.role,action:'auth:logout',outcome:'allowed',detail:'Session logout requested.'});
+    updateState(s=>{s.authSessions!.find(r=>r.id===sid)!.revoked=true;});
+    res.clearCookie('__Host-fx1',{secure:true,httpOnly:true,sameSite:'strict',path:'/'}).sendStatus(204);
+  });
+  app.use('/api/admin',(_req,res,next)=>{res.set('Cache-Control','private, no-store');next()},requireAuth(['admin']));
+  app.get('/api/admin/dashboard',(_req:AuthenticatedRequest,res)=>{
+    const s=loadState(), now=Date.now();
+    res.json({operators:s.operators.map(({id,username,role,disabled})=>({id,username,role,disabled:!!disabled})),
+      advisorConfigured:Boolean(!s.settings.airGapForced && process.env.OPENAI_API_KEY?.trim() && process.env.FX1_OPENAI_MODEL?.trim() && _req.operator?.id===process.env.FX1_OWNER_ID),
+      sessions:(s.authSessions??[]).filter(r=>r.expires>now).map(({id,subject,revoked,touched})=>({id,subject,revoked,idle:now-touched>=1800000})),
+      assessments:s.assessments.length,evidence:s.evidence.length,reports:s.reports.length,jobs:s.tasks.length,
+      audit:readAuditLogs(10).map(({action,timestamp,outcome})=>({action,timestamp,outcome}))});
+  });
+  app.post('/api/admin/sessions/:id/revoke',(req:AuthenticatedRequest,res)=>{
+    if(!loadState().authSessions?.some(r=>r.id===req.params.id)){res.sendStatus(404);return}
+    appendAuditLog({actor:req.operator!.username,role:req.operator!.role,action:'session:revoke',outcome:'success',detail:'Administrator requested revocation.'});
+    updateState(s=>{s.authSessions!.find(r=>r.id===req.params.id)!.revoked=true});res.sendStatus(204);
+  });
+  app.patch('/api/admin/operators/:id',(req:AuthenticatedRequest,res)=>{
+    const state=loadState(), account=state.operators.find(o=>o.id===req.params.id);
+    if(!account){res.sendStatus(404);return}
+    if(account.role==='admin' || account.id===req.operator!.id){res.sendStatus(403);return}
+    const {disabled,role}=req.body??{};
+    if(typeof disabled!=='boolean'|| !['analyst','viewer'].includes(role)){res.sendStatus(400);return}
+    appendAuditLog({actor:req.operator!.username,role:'admin',action:'operator:update',target:account.id,outcome:'success',detail:'Requested role='+role+' disabled='+disabled});
+    updateState(s=>{const o=s.operators.find(o=>o.id===account.id)!;o.disabled=disabled;o.role=role;
+      for(const r of s.authSessions??[])if(r.subject===o.id)r.revoked=true});
+    res.sendStatus(204);
+  });
+  let nextAdvisory=0;
+  app.get('/api/admin/advisories/:id',async(req:AuthenticatedRequest,res,next)=>{
+    try{
+      if(loadState().settings.airGapForced){res.status(503).json({error:'Offline mode active.'});return}
+      const id=req.params.id.toUpperCase();
+      if(!/^CVE-[0-9]{4}-[0-9]{4,19}$/.test(id)){res.sendStatus(400);return}
+      if(Date.now()<nextAdvisory){res.set('Retry-After','7').sendStatus(429);return}
+      nextAdvisory=Date.now()+7000;
+      appendAuditLog({actor:req.operator!.id,role:'admin',action:'advisory:lookup',target:id,outcome:'allowed',detail:'Public advisory lookup.'});
+      const r=await fetchAdvisory(id);res.status(r.status).json(r);
+    }catch(e){next(e)}
+  });
+  const lastChat=new Map<string,number>();
+  app.post('/api/admin/advisor',async(req:AuthenticatedRequest,res,next)=>{
+    try{
+      if(loadState().settings.airGapForced){res.status(503).json({error:'Offline mode active.'});return}
+      const actor=req.operator!;
+      if(actor.id!==process.env.FX1_OWNER_ID){res.sendStatus(403);return}
+      if((lastChat.get(actor.id)??0)>Date.now()-10000){res.status(429).json({error:'Wait before sending another message.'});return}
+      lastChat.set(actor.id,Date.now());
+      const audit=(action:string,outcome:'allowed'|'success'|'error')=>appendAuditLog({actor:actor.id,role:actor.role,action,outcome,detail:'Advisory chat; no tools.'});
+      audit('advisor:request','allowed');
+      const result=await askAdvisor(req.body?.messages);
+      audit('advisor:response',result.status===200?'success':'error');
+      res.status(result.status).json(result);
+    }catch(e){next(e)}
+  });
+  app.get('/api/admin/knowledge',(_req,res)=>{const s=loadState();res.json({lessons:s.lessons??[],briefs:s.briefs??[]})});
+  app.post('/api/admin/knowledge', (req: AuthenticatedRequest, res) => {
+    if (!propose(req.operator!, req.body?.text)) { res.status(400).json({ error: 'Lesson not accepted.' }); return; }
+    res.status(201).json({ created: true });
+  });
+  app.post('/api/admin/knowledge/:id/review',(req:AuthenticatedRequest,res)=>{res.sendStatus(review(req.operator!,req.params.id,req.body?.state)?204:400)});
+  app.post('/api/admin/briefs/:id/ack',(req:AuthenticatedRequest,res)=>{
+    const b=loadState().briefs?.find(b=>b.id===req.params.id);if(!b){res.sendStatus(404);return}
+    if(!b.acknowledgedAt){
+      appendAuditLog({actor:req.operator!.id,role:'admin',action:'brief:ack',target:b.id,outcome:'allowed',detail:'Report acknowledgement.'});
+      updateState(s=>{const row=s.briefs!.find(r=>r.id===b.id)!;row.acknowledgedAt=new Date().toISOString();row.acknowledgedBy=req.operator!.id});
+    }res.sendStatus(204);
+  });
+  app.get('/readyz',(_req,res)=>{try{loadState();res.json({status:'ready'})}catch{res.status(503).json({status:'unavailable'})}});
+  app.get('/livez',(_req,res)=>res.json({status:'ok'}));
   // 2. Heart Health & Module Registry
-  app.get('/api/health', async (req, res) => {
+  app.get('/api/health', requireAuth(), async (req, res) => {
     const force = req.query.probe === '1';
     const snapshot = await buildSystemHealthSnapshot(force);
     res.json(snapshot);
@@ -835,9 +958,9 @@ async function startServer() {
     res.json({ logs: readAuditLogs(120) });
   });
 
-  app.get('/api/settings', requireAuth(), (_req, res) => {
+  app.get('/api/settings', requireAuth(), (req:AuthenticatedRequest, res) => {
     const state = loadState();
-    const operators = state.operators.map(({ passwordHash: _omit, ...rest }) => rest);
+    const operators = state.operators.filter(o=>req.operator?.role==='admin' || req.operator?.id===o.id).map(({id,username,role,createdAt,lastLoginAt})=>({id,username,role,createdAt,lastLoginAt}));
     res.json({ settings: state.settings, operators });
   });
 
@@ -903,13 +1026,24 @@ async function startServer() {
     });
   });
 
+  // Check the existing volume before any background job can mutate state.
+  if (strictRuntime) {
+    loadState();
+    if((process.env.FX1_SESSION_SECRET?.trim().length??0)<32) throw new Error('Stable session signing configuration required.');
+  }
+
+  // Reserve API paths before mounting Vite or the production SPA fallback.
+  app.use('/api', (_req, res) => {
+    res.set('Cache-Control', 'private, no-store').status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Start Breathing Supervisor
   startBreathingSupervisor();
 
   const httpServer = http.createServer(app);
 
   // Mount Vite Dev Middleware or Static Production Build
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = strictRuntime;
   if (!isProd) {
     const vite = await createViteServer({
       server: {
@@ -931,8 +1065,11 @@ async function startServer() {
     }
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[FX1] Living Intelligence Control Plane listening on http://0.0.0.0:${PORT}`);
+  app.use((err:Error & {status?:number},_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
+    res.status(err.status===413?413:err.status===400?400:503).json({error:'Request unavailable.'});
+  });
+  httpServer.listen(PORT, !strictRuntime && process.env.FX1_ENABLE_LOCAL_SETUP==='1'?'127.0.0.1':'0.0.0.0', () => {
+    console.log(`[FX1] Living Intelligence Control Plane listening on port ${PORT}`);
   });
 
   const shutdown = () => {

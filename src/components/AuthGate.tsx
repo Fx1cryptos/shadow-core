@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Lock, ShieldCheck } from 'lucide-react';
 import type { AuthSession } from '../types/fx1';
-import { apiFetch, setAuthToken } from '../lib/api';
+import { ApiError } from '../lib/api';
+import { loginBrowserSession } from '../lib/browserAuth';
 
 interface AuthGateProps {
   needsSetup: boolean;
@@ -14,7 +15,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   hasEnvPasscode,
   onAuthenticated,
 }) => {
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -31,15 +32,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
     setSubmitting(true);
     try {
-      const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
-      const data = await apiFetch<AuthSession>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({ username, password }),
-      });
-      setAuthToken(data.token);
-      onAuthenticated(data);
+      onAuthenticated(await loginBrowserSession(username, password, needsSetup));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(err instanceof ApiError && err.status === 401 ? 'Invalid username or passphrase.'
+        : err instanceof ApiError && err.status === 429 ? 'Too many attempts. Try again later.'
+        : err instanceof ApiError && err.message === 'The browser could not confirm the sign-in session.' ? 'The browser could not confirm the sign-in session. Check cookies and try again.'
+        : 'Sign-in service unavailable. Please retry later.');
     } finally {
       setSubmitting(false);
     }
@@ -142,7 +140,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         </form>
 
         <div className="mt-5 border-t border-slate-800 pt-4 text-xs text-slate-400">
-          Sessions are verified server-side and held strictly in memory.
+          Sessions expire automatically. Sign out to revoke this session.
         </div>
       </div>
     </div>
