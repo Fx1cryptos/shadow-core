@@ -4,6 +4,8 @@ import { walletRouter } from './server/wallet/routes.ts';
 import {fetchAdvisory} from './server/advisories.ts';
 import {askAdvisor} from './server/advisor.ts';
 import {propose,review} from './server/knowledge.ts';
+import {installCollector,requestMetrics,record} from './server/observe/collector.ts';
+import {observeRouter} from './server/observe/routes.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -77,6 +79,9 @@ function respondWithSession(req: express.Request, res: express.Response, user: i
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  installCollector();
+  app.use(requestMetrics());
+  app.use('/api/observe', observeRouter());
 
   app.use('/api/auth', (req, res, next) => {
     res.set('Cache-Control', 'private, no-store');
@@ -1066,6 +1071,7 @@ async function startServer() {
   }
 
   app.use((err:Error & {status?:number},_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
+    record('error','application','express',err);
     res.status(err.status===413?413:err.status===400?400:503).json({error:'Request unavailable.'});
   });
   httpServer.listen(PORT, !strictRuntime && process.env.FX1_ENABLE_LOCAL_SETUP==='1'?'127.0.0.1':'0.0.0.0', () => {

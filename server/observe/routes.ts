@@ -15,12 +15,15 @@ export function observeRouter() {
     const admin = req.operator?.role === 'admin';
     let ready: 'ready' | 'unavailable' = 'ready';
     try { loadState(); } catch { ready = 'unavailable'; }
+    const detailed = req.operator?.role !== 'viewer';
     const dep = providers.find((p) => p.deployments)?.deployments?.();
+    // Viewers get status only; ids, branch and commit are for analysts and administrators.
+    const deployment = dep && !detailed && dep.current ? { ...dep, current: { id: '', status: dep.current.status, createdAt: null, commit: null, branch: null } } : dep;
     res.json({
       health: { live: { status: 'ok', checkedAt: new Date().toISOString() }, ready: { status: ready, checkedAt: new Date().toISOString() } },
       metrics: snapshotMetrics(),
       events: summarize(admin),
-      deployment: dep ?? null,
+      deployment: deployment ?? null,
       providers: providers.map((p) => p.status()),
       access: { role: req.operator?.role, logs: req.operator?.role !== 'viewer', sensitiveLogs: admin },
     });
