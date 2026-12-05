@@ -1,11 +1,8 @@
-let inMemoryToken: string | null = null;
+const expiryListeners = new Set<() => void>();
 
-export function setAuthToken(token: string | null): void {
-  inMemoryToken = token;
-}
-
-export function getAuthToken(): string | null {
-  return inMemoryToken;
+export function onSessionExpired(listener: () => void): () => void {
+  expiryListeners.add(listener);
+  return () => { expiryListeners.delete(listener); };
 }
 
 export class ApiError extends Error {
@@ -17,36 +14,34 @@ export class ApiError extends Error {
 }
 
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (!path.startsWith('/api/') || path.includes('\\')) throw new ApiError(0, 'Invalid API path.');
   const headers = new Headers(options.headers);
-  if (!headers.has('Content-Type') && options.body) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
-  }
+  headers.set('X-FX1-Client', 'studio');
+  headers.set('Accept', 'application/json');
+  if (!headers.has('Content-Type') && options.body) headers.set('Content-Type', 'application/json');
 
   const res = await fetch(path, {
-    ...options,
-    headers,
+    ...options, headers, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
   });
+  if (res.status === 204) return undefined as T;
 
-  const text = await res.text();
-  let data: unknown = {};
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
-    }
+  const contentType = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/json') {
+    // Proxy/hosting error pages are not auth responses, even when their status is 401.
+    if (!res.ok && res.status !== 401) throw new ApiError(res.status, `Request failed (HTTP ${res.status}).`);
+    throw new ApiError(502, 'The API did not return JSON. Check application routing.');
   }
+  let data: unknown;
+  try { data = await res.json(); }
+  catch { throw new ApiError(502, 'The API returned invalid JSON.'); }
 
   if (!res.ok) {
-    const msg =
-      typeof data === 'object' && data !== null && 'error' in data
-        ? String((data as { error: unknown }).error)
-        : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg);
+    const error = typeof data === 'object' && data !== null && 'error' in data && typeof data.error === 'string'
+      ? data.error : undefined;
+    if (res.status === 401 && error === 'Session invalid or expired' && !path.startsWith('/api/auth/')) {
+      for (const listener of expiryListeners) listener();
+    }
+    throw new ApiError(res.status, error ?? `Request failed (HTTP ${res.status}).`);
   }
-
   return data as T;
 }

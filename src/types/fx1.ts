@@ -57,9 +57,9 @@ export interface OperatorUser {
 }
 
 export interface AuthSession {
-  token: string;
+  token?: string;
   user: OperatorUser;
-  expiresAt: string;
+  expiresAt?: string;
 }
 
 export type AssessmentModuleId =

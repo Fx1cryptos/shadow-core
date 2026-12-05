@@ -48,6 +48,8 @@ export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean
   }
 }
 
+const lastSuccess=new Map<string,number>();
+function observed(id:string){return (lastSuccess.get(id)??0)>Date.now()-300000}
 export async function getProviderStatuses(internetConnected: boolean): Promise<ProviderStatus[]> {
   const state = loadState();
   const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
@@ -63,12 +65,12 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'Google Gemini',
       kind: 'cloud',
       configured: geminiConfigured,
-      reachable: internetConnected && geminiConfigured,
+      reachable: internetConnected && geminiConfigured && observed('gemini'),
       activeModel: 'gemini-4-hydrogen',
       note: !internetConnected
         ? 'Cloud offline — standby'
         : geminiConfigured
-          ? 'Ready via server-side @google/genai'
+          ? 'Credential configured; connectivity requires a successful request'
           : 'GEMINI_API_KEY not configured',
     },
     {
@@ -76,12 +78,12 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'OpenAI',
       kind: 'cloud',
       configured: openaiConfigured,
-      reachable: internetConnected && openaiConfigured,
+      reachable: internetConnected && openaiConfigured && observed('openai'),
       activeModel: 'gpt-4o-mini',
       note: !internetConnected
         ? 'Cloud offline — standby'
         : openaiConfigured
-          ? 'Ready via server env'
+          ? 'Credential configured; connectivity requires a successful request'
           : 'OPENAI_API_KEY not set',
     },
     {
@@ -89,12 +91,12 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'Anthropic',
       kind: 'cloud',
       configured: anthropicConfigured,
-      reachable: internetConnected && anthropicConfigured,
+      reachable: internetConnected && anthropicConfigured && observed('anthropic'),
       activeModel: 'claude-3-5-sonnet-latest',
       note: !internetConnected
         ? 'Cloud offline — standby'
         : anthropicConfigured
-          ? 'Ready via server env'
+          ? 'Credential configured; connectivity requires a successful request'
           : 'ANTHROPIC_API_KEY not set',
     },
     {
@@ -102,12 +104,12 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'Cerebras',
       kind: 'cloud',
       configured: cerebrasConfigured,
-      reachable: internetConnected && cerebrasConfigured,
+      reachable: internetConnected && cerebrasConfigured && observed('cerebras'),
       activeModel: 'llama-3.3-70b',
       note: !internetConnected
         ? 'Cloud offline — standby'
         : cerebrasConfigured
-          ? 'Ready via server env'
+          ? 'Credential configured; connectivity requires a successful request'
           : 'CEREBRAS_API_KEY not set',
     },
     {
@@ -324,7 +326,7 @@ export async function queryBrain(params: {
   const preferred = params.preferredProvider || 'gemini';
 
   // Choose active provider honestly based on connectivity & availability
-  let chosen: ProviderStatus | undefined = statuses.find((s) => s.id === preferred && s.reachable);
+  let chosen: ProviderStatus | undefined = statuses.find((s) => s.id === preferred && (s.reachable || (s.kind==='cloud' && s.configured && params.internetConnected)));
   if (!chosen) {
     if (!params.internetConnected) {
       // Offline: try local Ollama first, else deterministic
@@ -333,11 +335,11 @@ export async function queryBrain(params: {
         statuses.find((s) => s.id === 'deterministic');
     } else {
       chosen =
-        statuses.find((s) => s.id === 'gemini' && s.reachable) ||
+        statuses.find((s) => s.id === 'gemini' && s.configured) ||
         statuses.find((s) => s.id === 'ollama' && s.reachable) ||
-        statuses.find((s) => s.id === 'openai' && s.reachable) ||
-        statuses.find((s) => s.id === 'anthropic' && s.reachable) ||
-        statuses.find((s) => s.id === 'cerebras' && s.reachable) ||
+        statuses.find((s) => s.id === 'openai' && s.configured) ||
+        statuses.find((s) => s.id === 'anthropic' && s.configured) ||
+        statuses.find((s) => s.id === 'cerebras' && s.configured) ||
         statuses.find((s) => s.id === 'deterministic');
     }
   }
@@ -406,6 +408,7 @@ export async function queryBrain(params: {
         }
       }
 
+      lastSuccess.set(chosen.id,Date.now());
       return {
         content: parsed.answer || response.text || 'Analysis complete.',
         providerUsed: 'gemini',
@@ -469,6 +472,7 @@ export async function queryBrain(params: {
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
+      lastSuccess.set(chosen.id,Date.now());
       return {
         content: data.choices?.[0]?.message?.content || 'Empty response.',
         providerUsed: chosen.id,
@@ -497,6 +501,7 @@ export async function queryBrain(params: {
       });
       if (!res.ok) throw new Error(`Anthropic returned HTTP ${res.status}`);
       const data = (await res.json()) as { content?: Array<{ text?: string }> };
+      lastSuccess.set(chosen.id,Date.now());
       return {
         content: data.content?.[0]?.text || 'Empty response.',
         providerUsed: 'anthropic',

@@ -1,10 +1,11 @@
+import {strictRuntime} from './runtime.ts';
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { OperatorUser, UserRole } from '../src/types/fx1.ts';
 import { appendAuditLog, loadState, updateState } from './store.ts';
 
 const SESSION_SECRET =
-  process.env.FX1_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  process.env.FX1_SESSION_SECRET || (strictRuntime ? '' : crypto.randomBytes(32).toString('hex'));
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
@@ -41,7 +42,12 @@ export function constantTimeStringEqual(a: string, b: string): boolean {
 
 export function signSessionToken(user: OperatorUser): { token: string; expiresAt: string } {
   const exp = Date.now() + SESSION_TTL_MS;
-  const payloadObj = {
+  const sid=crypto.randomUUID();
+  updateState(s=>{
+    s.authSessions=(s.authSessions ?? []).filter(r=>r.expires>Date.now());
+    s.authSessions.push({id:sid,subject:user.id,expires:exp,touched:Date.now(),revoked:false});
+  });
+  const payloadObj = { sid,
     sub: user.id,
     username: user.username,
     role: user.role,
@@ -50,7 +56,7 @@ export function signSessionToken(user: OperatorUser): { token: string; expiresAt
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto
     .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
+    .update('fx1-session-v2:').update(payload)
     .digest('base64url');
   return {
     token: `${payload}.${sig}`,
@@ -64,39 +70,30 @@ export function verifySessionToken(token: string): OperatorUser | null {
   const [payload, sig] = parts;
   const expectedSig = crypto
     .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
+    .update('fx1-session-v2:').update(payload)
     .digest('base64url');
   if (!constantTimeStringEqual(sig, expectedSig)) return null;
 
-  try {
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      sub: string;
-      username: string;
-      role: UserRole;
-      exp: number;
-    };
-    if (!decoded.exp || Date.now() > decoded.exp) return null;
-    if (decoded.sub === 'env-admin') {
-      return {
-        id: 'env-admin',
-        username: decoded.username,
-        role: 'admin',
-        createdAt: new Date(0).toISOString(),
-      };
-    }
-    const state = loadState();
-    const op = state.operators.find((o) => o.id === decoded.sub);
-    if (!op) return null;
-    return {
-      id: op.id,
-      username: op.username,
-      role: op.role,
-      createdAt: op.createdAt,
-      lastLoginAt: op.lastLoginAt,
-    };
-  } catch {
-    return null;
+  let decoded: { sid: string; sub: string; username: string; exp: number };
+  try { decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); }
+  catch { return null; }
+  const now = Date.now();
+  if (!decoded || typeof decoded.sid !== 'string' || typeof decoded.sub !== 'string' ||
+      !Number.isFinite(decoded.exp) || now >= decoded.exp) return null;
+
+  // Store failures are service failures, not an invalid-cookie result.
+  const state = loadState();
+  const record = state.authSessions?.find(r => r.id === decoded.sid && r.subject === decoded.sub);
+  if (!record || record.revoked || record.expires <= now || now - record.touched >= 30 * 60_000) return null;
+  const op = decoded.sub === 'env-admin' ? undefined : state.operators.find(o => o.id === decoded.sub);
+  if (decoded.sub !== 'env-admin' && (!op || op.disabled)) return null;
+  if (now - record.touched >= 60_000) {
+    updateState(s => { s.authSessions!.find(r => r.id === decoded.sid)!.touched = now; });
   }
+  if (!op) {
+    return { id: 'env-admin', username: decoded.username, role: 'admin', createdAt: new Date(0).toISOString() };
+  }
+  return { id: op.id, username: op.username, role: op.role, createdAt: op.createdAt, lastLoginAt: op.lastLoginAt };
 }
 
 export function isAuthConfigured(): {
@@ -114,14 +111,16 @@ export function isAuthConfigured(): {
   };
 }
 
+export function requestToken(req:Request):string {
+  if(req.headers.authorization) return req.headers.authorization.match(/^Bearer (.+)$/)?.[1] ?? '';
+  return req.headers.cookie?.match(/(?:^|; )__Host-fx1=([^;]+)/)?.[1] ?? '';
+}
 export function requireAuth(roles?: UserRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
+    const token=requestToken(req);
+    if (!req.headers.authorization && !['GET','HEAD'].includes(req.method) && req.get('X-FX1-Client')!=='studio') {
+      res.sendStatus(403); return;
     }
-    const token = authHeader.slice(7).trim();
     const user = verifySessionToken(token);
     if (!user) {
       res.status(401).json({ error: 'Session invalid or expired' });
@@ -143,10 +142,11 @@ export function requireAuth(roles?: UserRole[]) {
   };
 }
 
-export function authenticateOperatorCredentials(
+const DUMMY_HASH=hashPassword(crypto.randomUUID());
+export async function authenticateOperatorCredentials(
   username: string,
   password: string
-): OperatorUser | null {
+): Promise<OperatorUser | null> {
   const cleanUser = username.trim().toLowerCase();
   const envPass = process.env.FX1_ADMIN_PASSCODE?.trim();
   if (envPass && envPass.length > 0 && (cleanUser === 'admin' || cleanUser === 'operator')) {
@@ -163,8 +163,12 @@ export function authenticateOperatorCredentials(
 
   const state = loadState();
   const found = state.operators.find((o) => o.username.toLowerCase() === cleanUser);
-  if (!found) return null;
-  if (!verifyPassword(password, found.passwordHash)) return null;
+  const [salt,stored]=(found?.passwordHash ?? DUMMY_HASH).split(':');
+  const actual=await new Promise<Buffer>((resolve,reject)=>crypto.scrypt(password,salt,64,(e,key)=>e?reject(e):resolve(key)));
+  const expected=Buffer.from(stored,'hex');
+  const valid=actual.length===expected.length && crypto.timingSafeEqual(actual,expected);
+  if(found && loadState().operators.find(o=>o.id===found.id)?.disabled) return null;
+  if (!found || found.disabled || !valid) return null;
 
   updateState((draft) => {
     const target = draft.operators.find((o) => o.id === found.id);
