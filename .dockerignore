@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+dist
+coverage
+.fx1-data
+.env
+.env.*
+!.env.example
+*.log
+*.tar.gz
+*.bundle
+shadow-core

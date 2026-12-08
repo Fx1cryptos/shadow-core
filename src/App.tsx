@@ -11,6 +11,7 @@ import {
   Settings,
   Shield,
   WifiOff,
+  Wallet,
 } from 'lucide-react';
 import type {
   AssessmentModuleId,
@@ -27,6 +28,7 @@ import type {
   TargetScope,
   ValidationStatus,
 } from './types/fx1';
+import { AdminDashboard } from './components/AdminDashboard';
 import { AuthGate } from './components/AuthGate';
 import { BrainPanel } from './components/BrainPanel';
 import { EarsPanel } from './components/EarsPanel';
@@ -36,10 +38,12 @@ import { OrganTopology } from './components/OrganTopology';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
+import { WalletWorkspace } from './components/WalletWorkspace';
 import { WorkersPanel } from './components/WorkersPanel';
-import { apiFetch, setAuthToken, signOut } from './lib/api';
+import { apiFetch, onSessionExpired } from './lib/api';
+import { currentBrowserSession, logoutBrowserSession } from './lib/browserAuth';
 import {
-  clearSyncedQueueItems,
+  bindOfflineUser,clearSyncedQueueItems,
   enqueueOfflineMutation,
   listSyncQueue,
   loadWorkspaceSnapshot,
@@ -47,7 +51,7 @@ import {
   updateSyncQueueItem,
 } from './lib/offlineStore';
 
-type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system';
+type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system' | 'wallet';
 type PerceptionSubTab = 'eyes' | 'ears';
 type SystemSubTab = 'heart' | 'workers' | 'settings';
 
@@ -83,6 +87,7 @@ function filterCachedBrainMessages(messages: BrainMessage[], evidence: EvidenceI
 export default function App() {
   const [authStatus, setAuthStatus] = useState<{
     loaded: boolean;
+    unavailable?: boolean;
     needsSetup: boolean;
     hasEnvPasscode: boolean;
   }>({ loaded: false, needsSetup: false, hasEnvPasscode: false });
@@ -119,39 +124,28 @@ export default function App() {
     };
   }, []);
 
-  // Load initial auth status and IndexedDB offline cache
+  function enter(s:AuthSession) {
+    if (!s?.user?.id || !['admin','analyst','viewer'].includes(s.user.role)) throw new Error('Invalid identity');
+    history.replaceState(null,'',s.user.role==='admin'?(location.pathname==='/workspace/admin'?'/workspace/admin':(['/admin/users','/admin/security','/admin/audit','/admin/settings'].includes(location.pathname)?location.pathname:'/admin/dashboard')):'/workspace/'+s.user.role);
+    bindOfflineUser(s.user.id);setSession(s);
+  }
+  useEffect(()=>{ void (async()=>{
+    try {
+      const status=await apiFetch<{ready?:boolean;needsSetup?:boolean;hasEnvPasscode?:boolean}>('/api/auth/status');
+      if(status.ready!==true && typeof status.needsSetup!=='boolean') throw new Error('Unavailable');
+      const active = await currentBrowserSession();
+      if (active) enter(active);
+      else history.replaceState(null, '', '/login');
+      setAuthStatus({loaded:true,needsSetup:!!status.needsSetup,hasEnvPasscode:!!status.hasEnvPasscode});
+    }catch{setAuthStatus({loaded:true,needsSetup:false,hasEnvPasscode:false,unavailable:true})}
+  })()},[]);
   useEffect(() => {
-    void (async () => {
-      const cached = await loadWorkspaceSnapshot();
-      if (cached.health) setHealth(cached.health);
-      if (cached.scopes.length) setScopes(cached.scopes);
-      if (cached.assessments.length) setAssessments(cached.assessments);
-      if (cached.evidence.length) {
-        setEvidence(cached.evidence.filter((item) => !isRestrictedEvidence(item)));
-        void saveWorkspaceSnapshot({ evidence: withoutVisualPreviews(cached.evidence) });
-      }
-      if (cached.reports.length) setReports(cached.reports);
-      if (cached.brainMessages.length) {
-        const safeMessages = filterCachedBrainMessages(cached.brainMessages, cached.evidence, '', []);
-        setBrainMessages(safeMessages);
-        void saveWorkspaceSnapshot({ brainMessages: safeMessages });
-      }
-      setSyncQueue(await listSyncQueue());
-
-      try {
-        const status = await apiFetch<{ needsSetup: boolean; hasEnvPasscode: boolean }>(
-          '/api/auth/status'
-        );
-        setAuthStatus({
-          loaded: true,
-          needsSetup: status.needsSetup,
-          hasEnvPasscode: status.hasEnvPasscode,
-        });
-      } catch {
-        setAuthStatus({ loaded: true, needsSetup: false, hasEnvPasscode: false });
-      }
-    })();
-  }, []);
+    if (!session) return;
+    return onSessionExpired(() => {
+      bindOfflineUser(null);
+      location.replace('/login');
+    });
+  }, [session]);
 
   const refreshHealth = useCallback(async (forceProbe = false) => {
     try {
@@ -166,7 +160,7 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async () => {
-    if (!session) return;
+    if (!session || (session.user.role==='admin' && location.pathname!=='/workspace/admin')) return;
     try {
       const [sRes, aRes, eRes, rRes, bRes] = await Promise.all([
         apiFetch<{ scopes: TargetScope[] }>('/api/scopes'),
@@ -193,17 +187,7 @@ export default function App() {
   }, [session]);
 
   useEffect(() => {
-    const authorizedSites = new Set(session?.user.authorizedSites || []);
-    setEvidence((current) => current.filter((item) =>
-      item.dataClassification === 'private_camera' || item.cameraSourceId || item.cameraSiteId || item.kind === 'camera_capture'
-        ? Boolean(item.cameraSiteId && authorizedSites.has(item.cameraSiteId))
-        : !isRestrictedEvidence(item) || item.createdBy === session?.user.username
-    ));
-    setBrainMessages((current) => filterCachedBrainMessages(current, evidence, session?.user.username || '', [...authorizedSites]));
-  }, [session?.user.id, session?.user.username, session?.user.authorizedSites]);
-
-  useEffect(() => {
-    if (!session) return;
+    if (!session || (session.user.role==='admin' && location.pathname!=='/workspace/admin')) return;
     void refreshHealth(true);
     void loadWorkspaceData();
     const timer = setInterval(() => {
@@ -324,11 +308,11 @@ export default function App() {
     return res.brainMessage.content;
   };
 
-  const handleSignOut = () => {
-    signOut(() => {
-      setSession(null);
-      setEvidence((current) => current.filter((item) => !isRestrictedEvidence(item)));
-    });
+  const handleSignOut = async () => {
+    try { await logoutBrowserSession(); }
+    catch { window.alert('Logout could not be confirmed.'); return; }
+    bindOfflineUser(null);
+    location.replace('/login');
   };
 
   if (!authStatus.loaded) {
@@ -339,16 +323,27 @@ export default function App() {
     );
   }
 
+  if (authStatus.unavailable || (import.meta.env.PROD && authStatus.needsSetup)) {
+    return (
+      <main className="min-h-screen grid place-content-center bg-[#0b0f14] p-6 text-slate-100">
+        <h1 className="text-xl font-semibold">Sign-in service unavailable</h1>
+        <p className="mt-2 text-slate-300">Your credentials have not been checked.</p>
+        <button type="button" className="mt-4 rounded border p-2" onClick={() => window.location.reload()}>Retry</button>
+      </main>
+    );
+  }
+
   if (!session) {
     return (
       <AuthGate
         needsSetup={authStatus.needsSetup}
         hasEnvPasscode={authStatus.hasEnvPasscode}
-        onAuthenticated={(s) => setSession(s)}
+        onAuthenticated={s=>{history.replaceState(null,'','/login');enter(s)}}
       />
     );
   }
 
+  if((session.user.role==='admin' && location.pathname!=='/workspace/admin')) return <AdminDashboard signOut={handleSignOut}/>;
   const effectiveOnline = Boolean(browserOnline && (health?.internetConnected ?? true));
 
   return (
@@ -366,7 +361,7 @@ export default function App() {
           </button>
 
           {/* Zone 2: 5 concise single-line nav links */}
-          <nav aria-label="Primary" className="hidden md:flex items-center gap-6 text-sm font-medium">
+          <nav aria-label="Primary" className="hidden md:flex items-center gap-3 lg:gap-6 text-sm font-medium">
             {(
               [
                 { id: 'command', label: 'Command' },
@@ -374,6 +369,7 @@ export default function App() {
                 { id: 'perception', label: 'Perception' },
                 { id: 'scanners', label: 'Scanners' },
                 { id: 'system', label: 'System' },
+                ...(session.user.role !== 'viewer' ? [{ id: 'wallet', label: 'Wallet' }] : []),
               ] as Array<{ id: PrimaryTab; label: string }>
             ).map((item) => (
               <button
@@ -660,6 +656,8 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'wallet' && session.user.role !== 'viewer' && <WalletWorkspace />}
+
         {activeTab === 'system' && (
           <div className="space-y-6">
             <div className="inline-flex flex-wrap rounded-lg border border-slate-800 bg-[#121821] p-1">
@@ -728,7 +726,7 @@ export default function App() {
       {/* Mobile Thumb-Zone Bottom Navigation Bar (56px height, <=15% combined cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-14 grid-cols-5 border-t border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md pb-safe md:hidden"
+        className={`fixed bottom-0 left-0 right-0 z-40 grid h-14 border-t border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md pb-safe md:hidden ${session.user.role === 'viewer' ? 'grid-cols-5' : 'grid-cols-6'}`}
       >
         {(
           [
@@ -737,6 +735,7 @@ export default function App() {
             { id: 'perception', label: 'Sensors', icon: <Eye className="h-5 w-5" /> },
             { id: 'scanners', label: 'Scans', icon: <Shield className="h-5 w-5" /> },
             { id: 'system', label: 'Heart', icon: <Activity className="h-5 w-5" /> },
+            ...(session.user.role !== 'viewer' ? [{ id: 'wallet', label: 'Wallet', icon: <Wallet className="h-5 w-5" /> }] : []),
           ] as Array<{ id: PrimaryTab; label: string; icon: React.ReactNode }>
         ).map((tab) => (
           <button
