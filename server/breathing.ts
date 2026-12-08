@@ -1,4 +1,3 @@
-import { collectBrief } from './knowledge.ts';
 import crypto from 'node:crypto';
 import type { AssessmentModuleId, QueuedTask } from '../src/types/fx1.ts';
 import { checkInternetConnectivity, recordHeartbeatBeat, setSupervisorStatus } from './heart.ts';
@@ -189,7 +188,6 @@ async function breathingTick(): Promise<void> {
   isTicking = true;
   try {
     recordHeartbeatBeat();
-    collectBrief();
     reconcileWorkerStaleness();
     await checkInternetConnectivity(true);
     await processPendingQueue();

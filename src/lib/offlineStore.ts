@@ -8,8 +8,7 @@ import type {
   TargetScope,
 } from '../types/fx1';
 
-let principal:string|null=null;
-export function bindOfflineUser(id:string|null){principal=id}
+const DB_NAME = 'fx1-local-db';
 const DB_VERSION = 1;
 
 const STORES = {
@@ -23,8 +22,7 @@ function openDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB unavailable'));
       return;
     }
-    if(!principal){reject(new Error('Authentication required'));return}
-    const req = indexedDB.open('fx1-operator:'+principal, DB_VERSION);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORES.CACHE)) {

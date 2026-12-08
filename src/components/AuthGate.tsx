@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
 import { Lock, ShieldCheck } from 'lucide-react';
 import type { AuthSession } from '../types/fx1';
-import { ApiError } from '../lib/api';
-import { loginBrowserSession } from '../lib/browserAuth';
+import { apiFetch, setAuthToken } from '../lib/api';
 
 interface AuthGateProps {
   needsSetup: boolean;
@@ -15,7 +14,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   hasEnvPasscode,
   onAuthenticated,
 }) => {
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [bootstrapToken, setBootstrapToken] = useState('');
@@ -33,12 +32,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
     setSubmitting(true);
     try {
-      onAuthenticated(await loginBrowserSession(username, password, needsSetup));
+      const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
+      const data = await apiFetch<AuthSession>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ username, password, ...(needsSetup ? { bootstrapToken } : {}) }),
+      });
+      setBootstrapToken('');
+      setAuthToken(data.token);
+      onAuthenticated(data);
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 401 ? 'Invalid username or passphrase.'
-        : err instanceof ApiError && err.status === 429 ? 'Too many attempts. Try again later.'
-        : err instanceof ApiError && err.message === 'The browser could not confirm the sign-in session.' ? 'The browser could not confirm the sign-in session. Check cookies and try again.'
-        : 'Sign-in service unavailable. Please retry later.');
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setSubmitting(false);
     }
@@ -158,7 +161,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         </form>
 
         <div className="mt-5 border-t border-slate-800 pt-4 text-xs text-slate-400">
-          Sessions expire automatically. Sign out to revoke this session.
+          Sessions are verified server-side and held strictly in memory.
         </div>
       </div>
     </div>

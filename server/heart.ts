@@ -1,6 +1,5 @@
 import type { ModuleRegistration, SystemHealthSnapshot } from '../src/types/fx1.ts';
 import { getProviderStatuses } from './brain.ts';
-import { walletModules } from './wallet/tools.ts';
 import { checkStorageHealth, loadState } from './store.ts';
 
 const bootTimestamp = Date.now();
@@ -61,7 +60,6 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
 
   const nowIso = new Date().toISOString();
 
-  const wallet = walletModules(nowIso, state.settings.airGapForced);
   const modules: ModuleRegistration[] = [
     {
       id: 'fx1.heart',
@@ -73,7 +71,7 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       state: storage.healthy ? 'active' : 'degraded',
       health: storage.healthy ? 'healthy' : 'degraded',
       lastCheckedAt: nowIso,
-      metrics: { registeredModules: 10 + wallet.length, scopesConfigured: state.scopes.length },
+      metrics: { registeredModules: 10, scopesConfigured: state.scopes.length },
     },
     {
       id: 'fx1.breathing',
@@ -182,7 +180,6 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       lastError: storage.error || null,
       metrics: { bytes: storage.bytes },
     },
-    ...wallet,
   ];
 
   return {
