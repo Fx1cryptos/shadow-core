@@ -37,7 +37,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
 import { WorkersPanel } from './components/WorkersPanel';
-import { apiFetch, setAuthToken } from './lib/api';
+import { apiFetch, setAuthToken, signOut } from './lib/api';
 import {
   clearSyncedQueueItems,
   enqueueOfflineMutation,
@@ -50,6 +50,35 @@ import {
 type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system';
 type PerceptionSubTab = 'eyes' | 'ears';
 type SystemSubTab = 'heart' | 'workers' | 'settings';
+
+function isRestrictedEvidence(item: EvidenceItem): boolean {
+  return item.dataClassification === 'private_camera' || item.kind === 'camera_capture' ||
+    item.dataClassification === 'unclassified_visual' || item.mimeType.startsWith('image/') ||
+    Boolean(item.cameraSourceId || item.cameraSiteId || item.previewDataUrl);
+}
+
+function withoutVisualPreviews(items: EvidenceItem[]): EvidenceItem[] {
+  return items.map((item) =>
+    item.dataClassification === 'private_camera' || item.dataClassification === 'unclassified_visual' ||
+    item.kind === 'camera_capture' || item.mimeType.startsWith('image/')
+      ? { ...item, previewDataUrl: undefined }
+      : item
+  );
+}
+
+function filterCachedBrainMessages(messages: BrainMessage[], evidence: EvidenceItem[], username: string, authorizedSites: string[]): BrainMessage[] {
+  const evidenceById = new Map(evidence.map((item) => [item.id, item]));
+  return messages.filter((message) => Array.isArray(message.contextEvidenceIds) &&
+    message.contextEvidenceIds.every((id) => {
+      const item = evidenceById.get(id);
+      if (!item) return false;
+      if (item.dataClassification === 'private_camera' || item.cameraSourceId || item.cameraSiteId || item.kind === 'camera_capture') {
+        return Boolean(item.cameraSiteId && authorizedSites.includes(item.cameraSiteId));
+      }
+      return !isRestrictedEvidence(item) || item.createdBy === username;
+    })
+  );
+}
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<{
@@ -97,9 +126,16 @@ export default function App() {
       if (cached.health) setHealth(cached.health);
       if (cached.scopes.length) setScopes(cached.scopes);
       if (cached.assessments.length) setAssessments(cached.assessments);
-      if (cached.evidence.length) setEvidence(cached.evidence);
+      if (cached.evidence.length) {
+        setEvidence(cached.evidence.filter((item) => !isRestrictedEvidence(item)));
+        void saveWorkspaceSnapshot({ evidence: withoutVisualPreviews(cached.evidence) });
+      }
       if (cached.reports.length) setReports(cached.reports);
-      if (cached.brainMessages.length) setBrainMessages(cached.brainMessages);
+      if (cached.brainMessages.length) {
+        const safeMessages = filterCachedBrainMessages(cached.brainMessages, cached.evidence, '', []);
+        setBrainMessages(safeMessages);
+        void saveWorkspaceSnapshot({ brainMessages: safeMessages });
+      }
       setSyncQueue(await listSyncQueue());
 
       try {
@@ -147,7 +183,7 @@ export default function App() {
       void saveWorkspaceSnapshot({
         scopes: sRes.scopes,
         assessments: aRes.assessments,
-        evidence: eRes.evidence,
+        evidence: withoutVisualPreviews(eRes.evidence),
         reports: rRes.reports,
         brainMessages: bRes.messages,
       });
@@ -155,6 +191,16 @@ export default function App() {
       // Offline cache remains intact
     }
   }, [session]);
+
+  useEffect(() => {
+    const authorizedSites = new Set(session?.user.authorizedSites || []);
+    setEvidence((current) => current.filter((item) =>
+      item.dataClassification === 'private_camera' || item.cameraSourceId || item.cameraSiteId || item.kind === 'camera_capture'
+        ? Boolean(item.cameraSiteId && authorizedSites.has(item.cameraSiteId))
+        : !isRestrictedEvidence(item) || item.createdBy === session?.user.username
+    ));
+    setBrainMessages((current) => filterCachedBrainMessages(current, evidence, session?.user.username || '', [...authorizedSites]));
+  }, [session?.user.id, session?.user.username, session?.user.authorizedSites]);
 
   useEffect(() => {
     if (!session) return;
@@ -266,12 +312,12 @@ export default function App() {
     }
   };
 
-  const handleDispatchVoiceToBrain = async (transcript: string): Promise<string | null> => {
+  const handleDispatchVoiceToBrain = async (transcript: string, confirmationToken: string, transcriptSha256: string): Promise<string | null> => {
     const res = await apiFetch<{ userMessage: BrainMessage; brainMessage: BrainMessage }>(
       '/api/brain/query',
       {
         method: 'POST',
-        body: JSON.stringify({ prompt: transcript }),
+        body: JSON.stringify({ prompt: transcript, earsDispatchToken: confirmationToken, earsTranscriptSha256: transcriptSha256 }),
       }
     );
     setBrainMessages((prev) => [...prev, res.userMessage, res.brainMessage]);
@@ -279,8 +325,10 @@ export default function App() {
   };
 
   const handleSignOut = () => {
-    setAuthToken(null);
-    setSession(null);
+    signOut(() => {
+      setSession(null);
+      setEvidence((current) => current.filter((item) => !isRestrictedEvidence(item)));
+    });
   };
 
   if (!authStatus.loaded) {
@@ -534,17 +582,35 @@ export default function App() {
                 scopes={scopes}
                 internetConnected={effectiveOnline}
                 eyesState={eyesState}
+                userRole={session.user.role}
                 onStateChange={setEyesState}
                 onEvidenceAdded={(item) =>
                   setEvidence((prev) => {
                     const next = [item, ...prev];
-                    void saveWorkspaceSnapshot({ evidence: next });
+                    void saveWorkspaceSnapshot({ evidence: withoutVisualPreviews(next) });
                     return next;
                   })
                 }
                 onEvidenceUpdated={(item) =>
                   setEvidence((prev) => prev.map((e) => (e.id === item.id ? item : e)))
                 }
+                onEvidenceDeleted={(id) => {
+                  setEvidence((prev) => {
+                    const next = prev.filter((item) => item.id !== id);
+                    void saveWorkspaceSnapshot({ evidence: withoutVisualPreviews(next) });
+                    return next;
+                  });
+                  setReports((prev) => {
+                    const next = prev.filter((report) => !report.evidenceIds.includes(id));
+                    void saveWorkspaceSnapshot({ reports: next });
+                    return next;
+                  });
+                  setBrainMessages((prev) => {
+                    const next = prev.filter((message) => !message.contextEvidenceIds?.includes(id));
+                    void saveWorkspaceSnapshot({ brainMessages: next });
+                    return next;
+                  });
+                }}
               />
             ) : (
               <EarsPanel
@@ -651,6 +717,7 @@ export default function App() {
               <SettingsPanel
                 health={health}
                 userRole={session.user.role}
+                currentOperatorId={session.user.id}
                 onSettingsUpdated={() => refreshHealth(true)}
               />
             )}

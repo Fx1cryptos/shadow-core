@@ -1,17 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Settings, UserPlus, WifiOff } from 'lucide-react';
-import type { OperatorUser, SystemHealthSnapshot, UserRole } from '../types/fx1';
+import { Settings, ShieldOff, UserPlus, WifiOff } from 'lucide-react';
+import type { CameraSiteGrantEvent, OperatorUser, PrivateCameraSite, SystemHealthSnapshot, UserRole } from '../types/fx1';
 import { apiFetch } from '../lib/api';
 
 interface SettingsPanelProps {
   health: SystemHealthSnapshot | null;
   userRole: UserRole;
+  currentOperatorId: string;
   onSettingsUpdated: () => Promise<void>;
 }
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   health,
   userRole,
+  currentOperatorId,
   onSettingsUpdated,
 }) => {
   const [airGapForced, setAirGapForced] = useState(Boolean(health?.airGapForced));
@@ -19,6 +21,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [ollamaModel, setOllamaModel] = useState('llama3.2');
   const [retentionDays, setRetentionDays] = useState(health?.dataRetentionDays || 90);
   const [operators, setOperators] = useState<OperatorUser[]>([]);
+  const [cameraSites, setCameraSites] = useState<PrivateCameraSite[]>([]);
+  const [grantEvents, setGrantEvents] = useState<CameraSiteGrantEvent[]>([]);
+  const [siteGrantDrafts, setSiteGrantDrafts] = useState<Record<string, string>>({});
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('analyst');
@@ -35,12 +40,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           dataRetentionDays: number;
         };
         operators: OperatorUser[];
+        cameraSites?: PrivateCameraSite[];
+        cameraSiteGrantEvents?: CameraSiteGrantEvent[];
       }>('/api/settings');
       setAirGapForced(res.settings.airGapForced);
       setOllamaUrl(res.settings.ollamaBaseUrl);
       setOllamaModel(res.settings.ollamaModel);
       setRetentionDays(res.settings.dataRetentionDays);
       setOperators(res.operators);
+      setCameraSites(res.cameraSites || []);
+      setGrantEvents(res.cameraSiteGrantEvents || []);
+      setSiteGrantDrafts(Object.fromEntries(res.operators.map((operator) => [operator.id, (operator.authorizedSites || []).join(', ')])));
     } catch {
       // ignore offline
     }
@@ -92,6 +102,49 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       setError(err instanceof Error ? err.message : 'Failed to create operator.');
     }
   };
+
+  const handleRevokeSessions = async (operator: OperatorUser) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const result = await apiFetch<{ revoked: number }>(`/api/settings/operators/${encodeURIComponent(operator.id)}/revoke-sessions`, { method: 'POST' });
+      setNotice(`Revoked ${result.revoked} session(s) for ${operator.username}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke operator sessions.');
+    }
+  };
+
+  const handleSaveSiteGrants = async (operator: OperatorUser) => {
+    setNotice(null);
+    setError(null);
+    try {
+      const authorizedSites = (siteGrantDrafts[operator.id] || '').split(',').map((site) => site.trim()).filter(Boolean);
+      await apiFetch(`/api/settings/operators/${encodeURIComponent(operator.id)}/authorized-sites`, {
+        method: 'PATCH',
+        body: JSON.stringify({ authorizedSites }),
+      });
+      await loadSettings();
+      setNotice(`Updated site access for ${operator.username}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update site access.');
+    }
+  };
+
+  const handleRejectLegacyGrant = async (grant: CameraSiteGrantEvent) => {
+    setNotice(null);
+    setError(null);
+    try {
+      await apiFetch(`/api/settings/operators/${encodeURIComponent(grant.operatorId)}/authorized-sites/${encodeURIComponent(grant.siteId)}/reject`, { method: 'POST' });
+      await loadSettings();
+      setNotice(`Pending legacy grant for ${grant.siteId} rejected.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Grant review failed.');
+    }
+  };
+
+  const latestGrantEvents = new Map<string, CameraSiteGrantEvent>();
+  for (const grant of grantEvents) latestGrantEvents.set(`${grant.operatorId}\0${grant.siteId}`, grant);
+  const pendingLegacyGrants = [...latestGrantEvents.values()].filter((grant) => grant.status === 'pending' && grant.source === 'legacy_migration');
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -237,11 +290,51 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </form>
         )}
 
-        <div className="mt-5 divide-y divide-slate-800">
+        <p className="mt-4 text-xs text-slate-400">Private camera access requires an explicit site grant and is checked against current server state on every request. Registered sites: {cameraSites.map((site) => `${site.name} (${site.id})`).join(', ') || 'none'}.</p>
+        {userRole === 'admin' && pendingLegacyGrants.length > 0 && (
+          <div className="mt-3 rounded border border-amber-700/50 bg-amber-950/20 p-3 text-xs">
+            <p className="font-semibold text-amber-200">Legacy grants pending review; they do not authorize access.</p>
+            {pendingLegacyGrants.map((grant) => {
+              const operator = operators.find((entry) => entry.id === grant.operatorId);
+              const site = cameraSites.find((entry) => entry.id === grant.siteId);
+              return <div key={grant.id} className="mt-2 flex items-center justify-between gap-2 text-slate-300">
+                <span>{operator?.username || grant.operatorId} · {site?.name || grant.siteId} ({site?.status || 'pending site'})</span>
+                <button type="button" onClick={() => void handleRejectLegacyGrant(grant)} className="rounded border border-red-800 px-2 py-1 text-red-300">Reject grant</button>
+              </div>;
+            })}
+            <p className="mt-2 text-slate-400">To activate a legacy grant: verify its site in Eyes, then explicitly add that registered site to the operator’s grants below.</p>
+          </div>
+        )}
+        <div className="mt-3 divide-y divide-slate-800">
           {operators.map((op) => (
-            <div key={op.id} className="py-2.5 flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-100">{op.username}</span>
-              <span className="font-mono capitalize text-slate-400">{op.role}</span>
+            <div key={op.id} className="grid grid-cols-1 gap-2 py-3 text-xs sm:grid-cols-2">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-medium text-slate-100">{op.username}</span>
+                <span className="font-mono capitalize text-slate-400">{op.role}</span>
+              </div>
+              {userRole === 'admin' && op.id !== 'env-admin' && (
+                <div className="flex gap-2 sm:col-span-2">
+                  <input
+                    aria-label={`Authorized sites for ${op.username}`}
+                    value={siteGrantDrafts[op.id] ?? (op.authorizedSites || []).join(', ')}
+                    onChange={(event) => setSiteGrantDrafts((current) => ({ ...current, [op.id]: event.target.value }))}
+                    placeholder="Authorized site IDs, comma separated"
+                    className="min-h-[38px] min-w-0 flex-1 rounded border border-slate-700 bg-[#0b0f14] px-2 text-xs text-slate-100"
+                  />
+                  <button type="button" onClick={() => void handleSaveSiteGrants(op)} className="rounded border border-emerald-700 px-2 text-emerald-300">Save sites</button>
+                </div>
+              )}
+              {userRole === 'admin' && currentOperatorId !== op.id && (
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeSessions(op)}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-amber-500/30 px-2 py-1 text-amber-300 hover:bg-amber-500/10"
+                  aria-label={`Revoke sessions for ${op.username}`}
+                >
+                  <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  Revoke sessions
+                </button>
+              )}
             </div>
           ))}
         </div>

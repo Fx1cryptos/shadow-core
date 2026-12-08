@@ -2,8 +2,9 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import { isIP } from 'node:net';
 import path from 'node:path';
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import type {
   AIProviderId,
@@ -15,6 +16,7 @@ import type {
   TargetScope,
   UserRole,
   ValidationStatus,
+  PrivateCameraRegistration,
   WorkerJob,
 } from './src/types/fx1.ts';
 import { queryBrain } from './server/brain.ts';
@@ -32,23 +34,47 @@ import {
 import { buildSystemHealthSnapshot, checkInternetConnectivity } from './server/heart.ts';
 import { authorizeAssessmentRequest, normalizeTargetHost } from './server/policy.ts';
 import { executeAssessmentAdapter } from './server/scanners.ts';
+import { applyHttpSecurityHeaders } from './server/httpSecurity.ts';
+import { bootstrapInitialAdmin } from './server/adminBootstrap.ts';
+import { eyesAuditDetail, isRestrictedEvidence } from './server/evidencePrivacy.ts';
+import {
+  authorizePrivateCamera,
+  canAccessEvidence,
+  filterAccessibleEvidence,
+  grantOperatorSites,
+  listAuthorizedPrivateCameras,
+  listPrivateCameraSites,
+  normalizeAuthorizedSites,
+  registerPrivateCamera,
+  registerPrivateCameraSite,
+  decidePrivateCameraSite,
+  rejectPendingOperatorSiteGrant,
+  setPrivateCameraEnabled,
+} from './server/cameraAuthorization.ts';
 import {
   authenticateOperatorCredentials,
+  clearAuthAttempts,
+  consumeAuthAttempt,
   hashPassword,
   isAuthConfigured,
   requireAuth,
+  revokeOperatorSessions,
+  revokeSessionToken,
   signSessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
+import { resolveStartupMode } from './server/startupConfig.ts';
+import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   appendAuditLog,
   loadState,
+  PersistentStateError,
   purgeExpiredRecords,
   readAuditLogs,
   updateState,
 } from './server/store.ts';
 import {
-  generateKaliWorkerScript,
+  createWorkerScriptRoute,
   registerWorker,
   requireWorkerAuth,
   revokeWorker,
@@ -58,8 +84,22 @@ import {
 
 const PORT = 3000;
 
+function isLoopbackAddress(address: string | undefined): boolean {
+  if (address === '::1') return true;
+  const normalized = address?.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+  return Boolean(normalized && isIP(normalized) === 4 && Number(normalized.split('.')[0]) === 127);
+}
+
 async function startServer() {
+  const startupMode = resolveStartupMode(process.argv.slice(2), process.env);
+  if (startupMode === 'development') process.env.NODE_ENV = 'development';
+  // Detect damaged or unreadable persisted state before the process can listen.
+  loadState();
   const app = express();
+  app.disable('x-powered-by');
+  const trustedProxies = (process.env.FX1_TRUSTED_PROXY || '').split(',').map((value) => value.trim()).filter(Boolean);
+  if (trustedProxies.length) app.set('trust proxy', trustedProxies);
+  app.use(applyHttpSecurityHeaders);
   app.use(express.json({ limit: '10mb' }));
 
   // 1. Public Auth Status & First-Run Setup / Login
@@ -74,47 +114,42 @@ async function startServer() {
       res.status(409).json({ error: 'Admin operator is already configured.' });
       return;
     }
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : 'operator';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (username.length < 2 || password.length < 8) {
-      res.status(400).json({ error: 'Username (>=2 chars) and password (>=8 chars) are required.' });
+    const attemptKey = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!consumeAuthAttempt(attemptKey)) {
+      res.setHeader('Retry-After', '900');
+      res.status(429).json({ error: 'Too many authentication attempts. Try again later.' });
       return;
     }
-
-    const now = new Date().toISOString();
-    const newAdmin = {
-      id: crypto.randomUUID(),
-      username: username.toLowerCase(),
-      role: 'admin' as UserRole,
-      passwordHash: hashPassword(password),
-      createdAt: now,
-      lastLoginAt: now,
-    };
-
-    updateState((draft) => {
-      draft.operators.push(newAdmin);
-    });
+    if (!req.secure && !(process.env.NODE_ENV === 'development' && isLoopbackAddress(req.socket.remoteAddress))) {
+      res.status(426).json({ error: 'Secure transport is required for administrator bootstrap.' });
+      return;
+    }
+    const result = bootstrapInitialAdmin(req.body || {});
+    if (result.status !== 201) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    clearAuthAttempts(attemptKey);
 
     appendAuditLog({
-      actor: newAdmin.username,
+      actor: result.user.username,
       role: 'admin',
       action: 'auth:first_run_setup',
       outcome: 'success',
       detail: 'Initial admin operator claimed first-run setup.',
     });
 
-    const userPublic = {
-      id: newAdmin.id,
-      username: newAdmin.username,
-      role: newAdmin.role,
-      createdAt: newAdmin.createdAt,
-      lastLoginAt: newAdmin.lastLoginAt,
-    };
-    const { token, expiresAt } = signSessionToken(userPublic);
-    res.json({ token, expiresAt, user: userPublic });
+    const { token, expiresAt } = signSessionToken(result.user);
+    res.json({ token, expiresAt, user: result.user });
   });
 
   app.post('/api/auth/login', (req, res) => {
+    const attemptKey = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!consumeAuthAttempt(attemptKey)) {
+      res.setHeader('Retry-After', '900');
+      res.status(429).json({ error: 'Too many authentication attempts. Try again later.' });
+      return;
+    }
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!username || !password) {
@@ -140,12 +175,20 @@ async function startServer() {
       outcome: 'success',
       detail: 'Operator authenticated.',
     });
+    clearAuthAttempts(attemptKey);
     const { token, expiresAt } = signSessionToken(user);
     res.json({ token, expiresAt, user });
   });
 
   app.get('/api/auth/me', requireAuth(), (req: AuthenticatedRequest, res) => {
     res.json({ user: req.operator });
+  });
+
+  app.post('/api/auth/logout', requireAuth(), (req: AuthenticatedRequest, res) => {
+    const token = req.headers.authorization!.slice(7).trim();
+    revokeSessionToken(token);
+    appendAuditLog({ actor: req.operator!.username, role: req.operator!.role, action: 'auth:logout', outcome: 'success', detail: 'Current session revoked.' });
+    res.json({ ok: true });
   });
 
   // 2. Heart Health & Module Registry
@@ -355,25 +398,113 @@ async function startServer() {
   );
 
   // 5. Eyes — Visual & Document Perception + Evidence Management
-  app.get('/api/evidence', requireAuth(), (_req, res) => {
+  app.get('/api/cameras/private', requireAuth(), (req: AuthenticatedRequest, res) => {
+    res.json({ cameras: listAuthorizedPrivateCameras(req.operator!.id) });
+  });
+
+  app.get('/api/cameras/private/manage', requireAuth(['admin']), (_req, res) => {
+    res.json({ cameras: loadState().cameraSources, sites: listPrivateCameraSites() });
+  });
+
+  app.post('/api/cameras/sites', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!normalizeAuthorizedSites([id]) || !name || name.length > 120) {
+      res.status(400).json({ error: 'A valid site identifier and name are required.' });
+      return;
+    }
+    const site = registerPrivateCameraSite({ id, name, actor: req.operator!.username });
+    if (!site) {
+      res.status(409).json({ error: 'Site identifier is already registered.' });
+      return;
+    }
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:site_register', outcome: 'success', detail: 'Registered a private camera site.' });
+    res.status(201).json({ site });
+  });
+
+  app.patch('/api/cameras/sites/:id/review', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    const decision = req.body?.decision;
+    if (decision !== 'approve' && decision !== 'reject') {
+      res.status(400).json({ error: 'Site decision must be approve or reject.' });
+      return;
+    }
+    if (!decidePrivateCameraSite(req.params.id, decision, req.operator!.username)) {
+      res.status(409).json({ error: 'Site is unavailable or has already been reviewed.' });
+      return;
+    }
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: `camera:site_${decision}`, target: req.params.id, outcome: 'success', detail: `Private camera site ${decision}d by administrator.` });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/cameras/private', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const siteId = typeof req.body?.siteId === 'string' ? req.body.siteId.trim() : '';
+    const registeredSite = listPrivateCameraSites().find((site) => site.id === siteId);
+    if (!name || name.length > 120 || !normalizeAuthorizedSites([siteId]) || !registeredSite) {
+      res.status(400).json({ error: 'A camera name and registered site are required.' });
+      return;
+    }
+    if (registeredSite.status !== 'approved') {
+      res.status(409).json({ error: 'The site must be approved before camera registration.' });
+      return;
+    }
+    const camera = registerPrivateCamera({ name, siteId, actor: req.operator!.username });
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:register', outcome: 'success', detail: 'Registered a private camera within an authorized site.' });
+    res.status(201).json({ camera });
+  });
+
+  app.patch('/api/cameras/private/:id', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'An enabled boolean is required.' });
+      return;
+    }
+    if (!setPrivateCameraEnabled(req.params.id, req.body.enabled)) {
+      res.status(404).json({ error: 'Camera source not found.' });
+      return;
+    }
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:configure', outcome: 'success', detail: `Updated private camera enabled state to ${req.body.enabled}.` });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/evidence', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    res.json({ evidence: state.evidence });
+    res.json({ evidence: filterAccessibleEvidence(req.operator!.id, state.evidence) });
   });
 
   app.post('/api/eyes/analyze', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
     try {
       const internetConnected = await checkInternetConnectivity(false);
+      const cameraSourceId = typeof req.body?.cameraSourceId === 'string' ? req.body.cameraSourceId : '';
+      const requestedKind = req.body?.kind;
+      let cameraSource: PrivateCameraRegistration | null = null;
+      if (cameraSourceId) {
+        cameraSource = authorizePrivateCamera(req.operator!.id, cameraSourceId);
+        if (!cameraSource) {
+          appendAuditLog({ actor: req.operator!.username, role: req.operator!.role, action: 'camera:access', outcome: 'denied', detail: 'Private camera request was rejected by site authorization.' });
+          res.status(404).json({ error: 'Authorized camera source is unavailable.' });
+          return;
+        }
+      } else if (requestedKind === 'camera_capture') {
+        appendAuditLog({ actor: req.operator!.username, role: req.operator!.role, action: 'camera:access', outcome: 'denied', detail: 'Private camera request was rejected because no registered source was selected.' });
+        res.status(404).json({ error: 'Authorized camera source is unavailable.' });
+        return;
+      }
+      const base64Data = typeof req.body?.base64Data === 'string' ? req.body.base64Data : undefined;
+      const mimeType = String(req.body?.mimeType || 'image/png');
       const item = await analyzeVisualOrDocumentEvidence({
         title: String(req.body?.title || 'Visual Evidence'),
-        kind: (req.body?.kind as EvidenceItem['kind']) || 'screenshot',
-        mimeType: String(req.body?.mimeType || 'image/png'),
-        base64Data: typeof req.body?.base64Data === 'string' ? req.body.base64Data : undefined,
+        kind: cameraSource ? 'camera_capture' : (requestedKind as EvidenceItem['kind']) || 'screenshot',
+        mimeType,
+        base64Data,
         textContent: typeof req.body?.textContent === 'string' ? req.body.textContent : undefined,
         prompt: typeof req.body?.prompt === 'string' ? req.body.prompt : undefined,
         useCloudVision: Boolean(req.body?.useCloudVision),
         internetConnected,
-        scopeId: typeof req.body?.scopeId === 'string' ? req.body.scopeId : undefined,
+        scopeId: cameraSource ? undefined : typeof req.body?.scopeId === 'string' ? req.body.scopeId : undefined,
         createdBy: req.operator?.username || 'operator',
+        dataClassification: cameraSource ? 'private_camera' : base64Data ? 'unclassified_visual' : 'user_upload',
+        cameraSourceId: cameraSource?.id,
+        cameraSiteId: cameraSource?.siteId,
       });
 
       updateState((draft) => {
@@ -384,9 +515,9 @@ async function startServer() {
         actor: req.operator?.username || 'operator',
         role: req.operator?.role || 'analyst',
         action: 'eyes:analyze',
-        target: item.title,
+        target: 'eyes-evidence',
         outcome: 'success',
-        detail: `Analyzed ${item.kind} (${item.mimeType}, sha256:${item.sha256.slice(0, 12)}, provider=${item.providerUsed}).`,
+        detail: eyesAuditDetail(item.dataClassification || 'unclassified_visual', item.providerUsed || 'deterministic'),
       });
 
       res.status(201).json({ evidence: item });
@@ -399,7 +530,7 @@ async function startServer() {
     const state = loadState();
     const first = state.evidence.find((e) => e.id === req.body?.firstId);
     const second = state.evidence.find((e) => e.id === req.body?.secondId);
-    if (!first || !second) {
+    if (!first || !second || !canAccessEvidence(req.operator!.id, first) || !canAccessEvidence(req.operator!.id, second)) {
       res.status(404).json({ error: 'Both evidence items must exist to compare.' });
       return;
     }
@@ -419,6 +550,11 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid validation status.' });
       return;
     }
+    const existing = loadState().evidence.find((entry) => entry.id === req.params.id);
+    if (!existing || !canAccessEvidence(req.operator!.id, existing)) {
+      res.status(404).json({ error: 'Evidence item not found.' });
+      return;
+    }
     let updated: EvidenceItem | null = null;
     updateState((draft) => {
       const ev = draft.evidence.find((e) => e.id === req.params.id);
@@ -434,28 +570,93 @@ async function startServer() {
     res.json({ evidence: updated });
   });
 
+  app.delete('/api/evidence/:id', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
+    const existing = loadState().evidence.find((entry) => entry.id === req.params.id);
+    if (!existing || !canAccessEvidence(req.operator!.id, existing)) {
+      res.status(404).json({ error: 'Evidence item not found.' });
+      return;
+    }
+    updateState((state) => {
+      state.evidence = state.evidence.filter((entry) => entry.id !== req.params.id);
+      if (isRestrictedEvidence(existing)) {
+        state.reports = state.reports.filter((report) => !report.evidenceIds.includes(existing.id));
+      }
+    });
+    appendAuditLog({ actor: req.operator!.username, role: req.operator!.role, action: 'eyes:evidence_delete', target: 'eyes-evidence', outcome: 'success', detail: `Deleted ${existing.dataClassification || 'unclassified_visual'} evidence.` });
+    res.json({ ok: true });
+  });
+
   // 6. Ears — Optional Server Transcription Fallback
-  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), async (req, res) => {
-    const internetConnected = await checkInternetConnectivity(false);
-    if (!internetConnected) {
-      res.status(503).json({ error: 'Offline mode active; use local browser speech recognition.' });
+  app.post('/api/ears/transcription-consents', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
+    const contentSha256 = typeof req.body?.contentSha256 === 'string' ? req.body.contentSha256 : '';
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    if (!/^[a-f0-9]{64}$/i.test(contentSha256) || !/^audio\/(webm|ogg|mp4|wav)(?:;[a-z0-9=._-]+)*$/.test(mimeType) || mimeType.length > 80) {
+      res.status(400).json({ error: 'A valid recording digest and supported audio type are required.' });
+      return;
+    }
+    const consentToken = earsConsentManager.issue({
+      userId: req.operator!.id,
+      purpose: 'cloud_transcription',
+      contentSha256,
+      mimeType,
+    });
+    res.json({ consentToken });
+  });
+
+  app.post('/api/ears/brain-consents', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
+    const contentSha256 = typeof req.body?.contentSha256 === 'string' ? req.body.contentSha256 : '';
+    if (!/^[a-f0-9]{64}$/i.test(contentSha256)) {
+      res.status(400).json({ error: 'A valid transcript digest is required.' });
+      return;
+    }
+    const consentToken = earsConsentManager.issue({
+      userId: req.operator!.id,
+      purpose: 'brain_dispatch',
+      contentSha256,
+    });
+    res.json({ consentToken });
+  });
+
+  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+    const base64Audio = typeof req.body?.base64Audio === 'string' ? req.body.base64Audio : '';
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    try {
+      verifyAudioConsent({
+        manager: earsConsentManager,
+        token: typeof req.body?.consentToken === 'string' ? req.body.consentToken : '',
+        userId: req.operator!.id,
+        contentSha256: typeof req.body?.contentSha256 === 'string' ? req.body.contentSha256 : '',
+        mimeType,
+        base64Audio,
+      });
+    } catch (err) {
+      if (err instanceof InvalidAudioPayloadError) {
+        res.status(400).json({ error: 'Audio payload is invalid or too large.' });
+      } else {
+        res.status(403).json({ error: 'Explicit cloud transcription consent is missing, expired, or does not match this recording.' });
+      }
+      return;
+    }
+    if (!await checkInternetConnectivity(false)) {
+      res.status(503).json({ error: 'Gemini cloud transcription is unavailable while offline. No audio was forwarded.' });
       return;
     }
     try {
-      const result = await transcribeAudioClip({
-        base64Audio: String(req.body?.base64Audio || ''),
-        mimeType: String(req.body?.mimeType || 'audio/webm'),
-      });
+      const result = await transcribeAudioClip({ base64Audio, mimeType });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Transcription failed' });
+      res.status(502).json({ error: 'Cloud transcription is unavailable.' });
     }
   });
 
   // 7. Brain — Multi-Provider Intelligence Core
-  app.get('/api/brain/messages', requireAuth(), (_req, res) => {
+  app.get('/api/brain/messages', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    res.json({ messages: state.brainMessages });
+    const allowedEvidenceIds = new Set(filterAccessibleEvidence(req.operator!.id, state.evidence).map((item) => item.id));
+    const messages = state.brainMessages.filter((message) =>
+      Array.isArray(message.contextEvidenceIds) && message.contextEvidenceIds.every((id) => allowedEvidenceIds.has(id))
+    );
+    res.json({ messages });
   });
 
   app.post('/api/brain/query', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
@@ -465,11 +666,33 @@ async function startServer() {
       return;
     }
 
+    const earsDispatchToken = typeof req.body?.earsDispatchToken === 'string' ? req.body.earsDispatchToken : '';
+    const earsTranscriptSha256 = typeof req.body?.earsTranscriptSha256 === 'string' ? req.body.earsTranscriptSha256 : '';
+    if (earsDispatchToken || earsTranscriptSha256) {
+      const actualTranscriptHash = crypto.createHash('sha256').update(prompt, 'utf8').digest('hex');
+      if (!earsConsentManager.consume({
+        token: earsDispatchToken,
+        userId: req.operator!.id,
+        purpose: 'brain_dispatch',
+        contentSha256: actualTranscriptHash,
+      }) || actualTranscriptHash !== earsTranscriptSha256.toLowerCase()) {
+        res.status(403).json({ error: 'Explicit Brain dispatch confirmation is missing, expired, or does not match this transcript.' });
+        return;
+      }
+    }
+
+    const requestedEvidenceIds = Array.isArray(req.body?.contextEvidenceIds)
+      ? req.body.contextEvidenceIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const availableEvidence = filterAccessibleEvidence(req.operator!.id, loadState().evidence);
+    const contextEvidenceIds = availableEvidence
+      .filter((item) => requestedEvidenceIds.length === 0 || requestedEvidenceIds.includes(item.id))
+      .map((item) => item.id);
     const userMsg: BrainMessage = {
       id: crypto.randomUUID(),
       role: 'user',
       content: prompt,
-      contextEvidenceIds: Array.isArray(req.body?.contextEvidenceIds) ? req.body.contextEvidenceIds : undefined,
+      contextEvidenceIds,
       createdAt: new Date().toISOString(),
     };
 
@@ -478,13 +701,15 @@ async function startServer() {
       prompt,
       preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
       internetConnected,
-      contextEvidenceIds: userMsg.contextEvidenceIds,
+      contextEvidenceIds,
+      operatorId: req.operator!.id,
     });
 
     const brainMsg: BrainMessage = {
       id: crypto.randomUUID(),
       role: 'brain',
       createdAt: new Date().toISOString(),
+      contextEvidenceIds,
       ...reply,
     };
 
@@ -507,9 +732,15 @@ async function startServer() {
   });
 
   // 8. Security Reports
-  app.get('/api/reports', requireAuth(), (_req, res) => {
+  app.get('/api/reports', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    res.json({ reports: state.reports });
+    const accessibleIds = new Set(filterAccessibleEvidence(req.operator!.id, state.evidence).map((item) => item.id));
+    const evidenceById = new Map(state.evidence.map((item) => [item.id, item]));
+    const reports = state.reports.filter((report) => report.evidenceIds.every((id) => {
+      const item = evidenceById.get(id);
+      return !item || accessibleIds.has(id);
+    }));
+    res.json({ reports });
   });
 
   app.post('/api/reports/generate', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
@@ -522,7 +753,8 @@ async function startServer() {
     }
 
     const scopeAssessments = state.assessments.filter((a) => a.scopeId === scope.id);
-    const scopeEvidence = state.evidence.filter((e) => e.scopeId === scope.id);
+    const scopeEvidence = filterAccessibleEvidence(req.operator!.id, state.evidence)
+      .filter((e) => e.scopeId === scope.id && !isRestrictedEvidence(e));
 
     const verifiedFindings = scopeAssessments.flatMap((a) =>
       a.findings.filter((f) => f.validationStatus === 'verified')
@@ -607,16 +839,30 @@ async function startServer() {
       }
       try {
         if (item.kind === 'create_evidence') {
+          const cameraSourceId = typeof item.payload.cameraSourceId === 'string' ? item.payload.cameraSourceId : '';
+          const requestedKind = item.payload.kind;
+          const cameraSource = cameraSourceId
+            ? authorizePrivateCamera(req.operator!.id, cameraSourceId)
+            : null;
+          if ((cameraSourceId && !cameraSource) || (requestedKind === 'camera_capture' && !cameraSource)) {
+            appendAuditLog({ actor: req.operator!.username, role: req.operator!.role, action: 'camera:access', outcome: 'denied', detail: 'Offline private camera evidence was rejected by site authorization.' });
+            results.push({ clientMutationId: item.clientMutationId, status: 'conflict', detail: 'Authorized camera source is unavailable.' });
+            continue;
+          }
+          const base64Data = typeof item.payload.base64Data === 'string' ? item.payload.base64Data : undefined;
           const ev = await analyzeVisualOrDocumentEvidence({
             title: String(item.payload.title || 'Offline Evidence'),
-            kind: (item.payload.kind as EvidenceItem['kind']) || 'document',
+            kind: cameraSource ? 'camera_capture' : (requestedKind as EvidenceItem['kind']) || 'document',
             mimeType: String(item.payload.mimeType || 'text/plain'),
             textContent: typeof item.payload.textContent === 'string' ? item.payload.textContent : undefined,
-            base64Data: typeof item.payload.base64Data === 'string' ? item.payload.base64Data : undefined,
+            base64Data,
             useCloudVision: false,
             internetConnected: false,
-            scopeId: typeof item.payload.scopeId === 'string' ? item.payload.scopeId : undefined,
+            scopeId: cameraSource ? undefined : typeof item.payload.scopeId === 'string' ? item.payload.scopeId : undefined,
             createdBy: req.operator?.username || 'offline-sync',
+            dataClassification: cameraSource ? 'private_camera' : base64Data ? 'unclassified_visual' : 'user_upload',
+            cameraSourceId: cameraSource?.id,
+            cameraSiteId: cameraSource?.siteId,
           });
           ev.createdAt = item.createdAt; // Preserve original timestamp
           updateState((draft) => {
@@ -768,11 +1014,7 @@ async function startServer() {
     res.status(201).json({ job });
   });
 
-  app.get('/api/workers/script', requireAuth(), (req, res) => {
-    const origin = `${req.protocol}://${req.get('host')}`;
-    const script = generateKaliWorkerScript(origin);
-    res.json({ script });
-  });
+  app.get('/api/workers/script', ...createWorkerScriptRoute(process.env.FX1_CONTROL_PLANE_ORIGIN));
 
   // Outbound HTTPS Worker Endpoints (authenticated by worker bearer token)
   app.post('/api/worker/heartbeat', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
@@ -835,10 +1077,19 @@ async function startServer() {
     res.json({ logs: readAuditLogs(120) });
   });
 
-  app.get('/api/settings', requireAuth(), (_req, res) => {
+  app.get('/api/settings', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    const operators = state.operators.map(({ passwordHash: _omit, ...rest }) => rest);
-    res.json({ settings: state.settings, operators });
+    const operators = state.operators.map(({ passwordHash: _omit, authorizedSites, legacyAuthorizedSites: _legacyOmit, ...rest }) => ({
+      ...rest,
+      ...(req.operator?.role === 'admin' ? { authorizedSites: authorizedSites || [] } : {}),
+    }));
+    if (isAuthConfigured().hasEnvPasscode) {
+      operators.push({ id: 'env-admin', username: 'Environment admin', role: 'admin', createdAt: new Date(0).toISOString() });
+    }
+    res.json({ settings: state.settings, operators, ...(req.operator?.role === 'admin' ? {
+      cameraSites: state.cameraSites,
+      cameraSiteGrantEvents: state.cameraSiteGrantEvents,
+    } : {}) });
   });
 
   app.patch('/api/settings', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
@@ -903,6 +1154,66 @@ async function startServer() {
     });
   });
 
+  app.patch('/api/settings/operators/:id/authorized-sites', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    const authorizedSites = normalizeAuthorizedSites(req.body?.authorizedSites);
+    if (!authorizedSites) {
+      res.status(400).json({ error: 'Authorized sites must be a list of up to 100 valid site identifiers.' });
+      return;
+    }
+    if (authorizedSites.some((siteId) => !loadState().cameraSites.some((site) => site.id === siteId))) {
+      res.status(400).json({ error: 'Every grant must reference a registered site.' });
+      return;
+    }
+    if (authorizedSites.some((siteId) => !loadState().cameraSites.some((site) => site.id === siteId && site.status === 'approved'))) {
+      res.status(409).json({ error: 'Verify each site before granting operator access.' });
+      return;
+    }
+    const before = loadState().operators.find((operator) => operator.id === req.params.id)?.authorizedSites || [];
+    if (!grantOperatorSites(req.params.id, authorizedSites, req.operator!.username)) {
+      res.status(404).json({ error: 'Operator not found.' });
+      return;
+    }
+    for (const siteId of before.filter((siteId) => !authorizedSites.includes(siteId))) {
+      appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:site_grant_revoke', target: req.params.id, outcome: 'success', detail: `Revoked operator access to registered site ${siteId}.` });
+    }
+    for (const siteId of authorizedSites.filter((siteId) => !before.includes(siteId))) {
+      appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:site_grant_approve', target: req.params.id, outcome: 'success', detail: `Approved operator access to registered site ${siteId}.` });
+    }
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:site_grant', target: req.params.id, outcome: 'success', detail: `Updated authorized site grant count to ${authorizedSites.length}.` });
+    res.json({ ok: true, authorizedSites });
+  });
+
+  app.post('/api/settings/operators/:id/authorized-sites/:siteId/reject', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    if (!rejectPendingOperatorSiteGrant(req.params.id, req.params.siteId, req.operator!.username)) {
+      res.status(409).json({ error: 'No pending legacy grant is available for review.' });
+      return;
+    }
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'camera:site_grant_reject', target: req.params.id, outcome: 'success', detail: 'Rejected a pending legacy site grant.' });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/settings/operators/:id/revoke-sessions', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    const operator = loadState().operators.find((entry) => entry.id === req.params.id);
+    const isEnvironmentAdmin = req.params.id === 'env-admin' && isAuthConfigured().hasEnvPasscode;
+    if (!operator && !isEnvironmentAdmin) {
+      res.status(404).json({ error: 'Operator not found.' });
+      return;
+    }
+    const targetId = operator?.id || 'env-admin';
+    const targetName = operator?.username || 'env-admin';
+    const revoked = revokeOperatorSessions(targetId);
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'operator:revoke_sessions', target: targetName, outcome: 'success', detail: `Revoked ${revoked} session(s).` });
+    res.json({ ok: true, revoked });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof PersistentStateError) {
+      res.status(503).json({ error: 'Persistent application state is unavailable. Administrator recovery is required.' });
+      return;
+    }
+    next(err);
+  });
+
   // Start Breathing Supervisor
   startBreathingSupervisor();
 
@@ -931,8 +1242,9 @@ async function startServer() {
     }
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[FX1] Living Intelligence Control Plane listening on http://0.0.0.0:${PORT}`);
+  const listenHost = process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0';
+  httpServer.listen(PORT, listenHost, () => {
+    console.log(`[FX1] Living Intelligence Control Plane listening on ${listenHost}:${PORT}`);
   });
 
   const shutdown = () => {
@@ -944,6 +1256,10 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start FX1 server:', err);
+  if (err instanceof PersistentStateError) {
+    console.error('Failed to start FX1 server: persisted application state is unavailable or invalid; startup stopped.');
+  } else {
+    console.error('Failed to start FX1 server:', err);
+  }
   process.exit(1);
 });

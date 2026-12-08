@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
-import type { AIProviderId, EvidenceItem } from '../src/types/fx1.ts';
+import type { AIProviderId, EvidenceDataClassification, EvidenceItem } from '../src/types/fx1.ts';
+import { canSendVisualToCloud } from './evidencePrivacy.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -46,6 +47,12 @@ function inspectImageHeader(buffer: Buffer, mimeType: string): { width?: number;
   return { formatNote: `${mimeType} (${Math.round(buffer.length / 1024)} KB)` };
 }
 
+function textContainsEncodedImage(text: string | undefined): boolean {
+  if (!text) return false;
+  return /data:image\/(?:png|jpe?g|webp|gif|bmp);base64,/i.test(text) ||
+    /(?:^|["'\s:=])[A-Za-z0-9+/]{256,}={0,2}(?:$|["'\s,}])/m.test(text);
+}
+
 export async function analyzeVisualOrDocumentEvidence(params: {
   title: string;
   kind: EvidenceItem['kind'];
@@ -57,9 +64,18 @@ export async function analyzeVisualOrDocumentEvidence(params: {
   internetConnected: boolean;
   scopeId?: string;
   createdBy: string;
-}): Promise<EvidenceItem> {
+  dataClassification?: EvidenceDataClassification;
+  cameraSourceId?: string;
+  cameraSiteId?: string;
+}, cloudClientFactory: () => GoogleGenAI | null = getGeminiClient): Promise<EvidenceItem> {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
+  const containsEncodedImage = textContainsEncodedImage(params.textContent);
+  const dataClassification = params.dataClassification === 'private_camera'
+    ? 'private_camera'
+    : params.base64Data || containsEncodedImage
+      ? 'unclassified_visual'
+      : params.dataClassification || 'user_upload';
 
   let buffer = Buffer.alloc(0);
   let indicators: EvidenceItem['extractedIndicators'] = {
@@ -93,8 +109,14 @@ export async function analyzeVisualOrDocumentEvidence(params: {
   let aiAnalysis: string | undefined;
   let providerUsed: AIProviderId = 'deterministic';
 
-  if (params.useCloudVision && params.internetConnected) {
-    const ai = getGeminiClient();
+  const cloudEligible = canSendVisualToCloud({
+    classification: dataClassification,
+    mimeType: params.mimeType,
+    hasBase64Data: Boolean(params.base64Data) || containsEncodedImage,
+    kind: params.kind,
+  });
+  if (params.useCloudVision && params.internetConnected && cloudEligible) {
+    const ai = cloudClientFactory();
     if (ai) {
       try {
         const userQuestion =
@@ -129,7 +151,7 @@ export async function analyzeVisualOrDocumentEvidence(params: {
     } else {
       aiAnalysis = 'Gemini API key is not configured on the server; local inspection completed.';
     }
-  } else if (params.useCloudVision && !params.internetConnected) {
+  } else if (params.useCloudVision && !params.internetConnected && cloudEligible) {
     aiAnalysis = 'Offline mode active — cloud visual analysis skipped; local inspection and SHA-256 provenance recorded.';
   }
 
@@ -137,6 +159,9 @@ export async function analyzeVisualOrDocumentEvidence(params: {
     id,
     title: params.title.trim() || 'Visual Evidence',
     kind: params.kind,
+    dataClassification,
+    cameraSourceId: dataClassification === 'private_camera' ? params.cameraSourceId : undefined,
+    cameraSiteId: dataClassification === 'private_camera' ? params.cameraSiteId : undefined,
     mimeType: params.mimeType,
     sha256,
     sizeBytes: buffer.length,
@@ -167,39 +192,7 @@ export async function compareVisualEvidence(params: {
       : `SHA-256 digests differ (byte delta: ${sizeDelta >= 0 ? '+' : ''}${sizeDelta} bytes).`,
   ].join(' ');
 
-  if (
-    params.useCloudVision &&
-    params.internetConnected &&
-    params.first.previewDataUrl &&
-    params.second.previewDataUrl
-  ) {
-    const ai = getGeminiClient();
-    if (ai) {
-      try {
-        const b1 = params.first.previewDataUrl.split(',')[1];
-        const b2 = params.second.previewDataUrl.split(',')[1];
-        const res = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
-            parts: [
-              { inlineData: { mimeType: params.first.mimeType, data: b1 } },
-              { inlineData: { mimeType: params.second.mimeType, data: b2 } },
-              {
-                text: 'Compare these two cybersecurity screenshots or evidence captures. Highlight visible configuration differences, newly exposed or remediated indicators, and anomalies.',
-              },
-            ],
-          },
-        });
-        return {
-          summary: `${localComparison}\n\nVisual Diff Analysis:\n${res.text || 'No differences reported.'}`,
-          providerUsed: 'gemini',
-        };
-      } catch {
-        // Fall back cleanly to local comparison
-      }
-    }
-  }
-
+  // Image comparison remains local in this phase; source approval for public OSIRIS material is not implemented.
   return {
     summary: localComparison,
     providerUsed: 'deterministic',
@@ -214,7 +207,7 @@ export async function transcribeAudioClip(params: {
   if (!ai) {
     throw new Error('Server audio transcription requires GEMINI_API_KEY; use browser local Web Speech recognition offline.');
   }
-  const cleanB64 = params.base64Audio.replace(/^data:[^;]+;base64,/, '');
+  const cleanB64 = params.base64Audio.replace(/^data:[^,]*;base64,/, '');
   const response = await ai.models.generateContent({
     model: 'gemini-3.5-transcribe',
     contents: {

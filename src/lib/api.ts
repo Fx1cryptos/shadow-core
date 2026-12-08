@@ -8,6 +8,21 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
+export function signOut(onSignedOut: () => void, sendRequest: typeof fetch = fetch): void {
+  const token = getAuthToken();
+  setAuthToken(null);
+  onSignedOut();
+
+  if (!token) return;
+
+  void sendRequest('/api/auth/logout', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => {
+    // Local sign-out is final even if revocation cannot reach the server.
+  });
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {

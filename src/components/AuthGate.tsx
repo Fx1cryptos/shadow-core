@@ -17,6 +17,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [bootstrapToken, setBootstrapToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -34,8 +35,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
       const data = await apiFetch<AuthSession>(endpoint, {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, ...(needsSetup ? { bootstrapToken } : {}) }),
       });
+      setBootstrapToken('');
       setAuthToken(data.token);
       onAuthenticated(data);
     } catch (err) {
@@ -66,7 +68,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
         <p className="mt-4 text-sm leading-relaxed text-slate-300">
           {needsSetup
-            ? 'Claim the local administrator account to activate the Heart policy engine, Brain intelligence core, and worker credentials.'
+            ? 'Initial setup requires the one-time bootstrap code configured by the server operator. An email address alone does not verify administrator identity.'
             : hasEnvPasscode
               ? 'Sign in with your configured operator credentials or server passcode.'
               : 'Sign in with your local FX1 operator credentials.'}
@@ -87,6 +89,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               className="mt-1.5 w-full min-h-[44px] rounded-lg border border-slate-700 bg-[#0b0f14] px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
+
+          {needsSetup && (
+            <div>
+              <label htmlFor="fx1-bootstrap-token" className="block text-xs font-medium text-slate-300">
+                One-Time Bootstrap Authorization
+              </label>
+              <input
+                id="fx1-bootstrap-token"
+                type="password"
+                required
+                autoComplete="off"
+                value={bootstrapToken}
+                onChange={(e) => setBootstrapToken(e.target.value)}
+                className="mt-1.5 w-full min-h-[44px] rounded-lg border border-slate-700 bg-[#0b0f14] px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          )}
 
           <div>
             <label htmlFor="fx1-password" className="block text-xs font-medium text-slate-300">

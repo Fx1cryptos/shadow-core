@@ -10,6 +10,8 @@ import type {
   TargetScope,
 } from '../src/types/fx1.ts';
 import { loadState } from './store.ts';
+import { filterEvidenceForBrainCloud } from './evidencePrivacy.ts';
+import { filterAccessibleEvidence } from './cameraAuthorization.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -295,17 +297,20 @@ export async function queryBrain(params: {
   preferredProvider?: AIProviderId;
   internetConnected: boolean;
   contextEvidenceIds?: string[];
+  operatorId: string;
 }): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
   const state = loadState();
+  const visibleEvidence = filterAccessibleEvidence(params.operatorId, state.evidence);
   const selectedEvidence =
     params.contextEvidenceIds && params.contextEvidenceIds.length > 0
-      ? state.evidence.filter((e) => params.contextEvidenceIds!.includes(e.id))
-      : state.evidence;
+      ? visibleEvidence.filter((e) => params.contextEvidenceIds!.includes(e.id))
+      : visibleEvidence;
 
+  const cloudEligibleEvidence = filterEvidenceForBrainCloud(selectedEvidence);
   const { promptContext, inconsistencies } = buildContextSummary(
     state.scopes,
     state.assessments,
-    selectedEvidence
+    cloudEligibleEvidence
   );
 
   const systemInstruction = [

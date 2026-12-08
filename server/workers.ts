@@ -1,11 +1,49 @@
 import crypto from 'node:crypto';
-import type { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import type { WorkerRecord } from '../src/types/fx1.ts';
-import { hashWorkerToken } from './security.ts';
+import { hashWorkerToken, requireAuth } from './security.ts';
 import { appendAuditLog, loadState, updateState } from './store.ts';
 
 export interface WorkerAuthenticatedRequest extends Request {
   worker?: WorkerRecord;
+}
+
+export function resolveControlPlaneOrigin(configured: string | undefined): string | null {
+  const value = configured;
+  if (!value || value !== value.trim() || /[\\\s\u0000-\u001f\u007f?#]/.test(value)) return null;
+
+  try {
+    const parsed = new URL(value);
+    if (
+      parsed.protocol !== 'https:' ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function pythonStringLiteral(value: string): string {
+  return JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+export function createWorkerScriptRoute(configuredOrigin: string | undefined): RequestHandler[] {
+  const requireAdmin = requireAuth(['admin']);
+  const handler: RequestHandler = (_req, res) => {
+    const origin = resolveControlPlaneOrigin(configuredOrigin);
+    if (!origin) {
+      res.status(503).json({ error: 'Worker control-plane origin is not configured safely.' });
+      return;
+    }
+    res.json({ script: generateKaliWorkerScript(origin) });
+  };
+  return [requireAdmin, handler];
 }
 
 export function registerWorker(params: {
@@ -152,7 +190,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-CONTROL_PLANE = os.environ.get("FX1_CONTROL_PLANE", "${controlPlaneOrigin}").rstrip("/")
+CONTROL_PLANE = os.environ.get("FX1_CONTROL_PLANE", ${pythonStringLiteral(controlPlaneOrigin)}).rstrip("/")
 WORKER_TOKEN = os.environ.get("FX1_WORKER_TOKEN", "").strip()
 SPOOL_FILE = Path.home() / ".fx1_worker_spool.json"
 POLL_INTERVAL_SEC = int(os.environ.get("FX1_POLL_INTERVAL", "15"))

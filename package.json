@@ -4,10 +4,11 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "dev": "tsx server.ts --start-mode=development",
+    "start": "node server.ts --start-mode=production",
     "build": "vite build",
     "preview": "vite preview",
+    "test": "tsx --test server/security.test.ts server/httpSecurity.test.ts server/startupConfig.test.ts server/store.test.ts server/eyesPrivacy.test.ts server/earsConsent.test.ts server/workers.test.ts src/lib/api.test.ts src/components/EarsPanel.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

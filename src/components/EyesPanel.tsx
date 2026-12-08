@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Eye, FileText, GitCompare, ShieldAlert, Upload, VideoOff } from 'lucide-react';
-import type { EvidenceItem, ModuleState, TargetScope, ValidationStatus } from '../types/fx1';
+import { Camera, CheckCircle2, Eye, FileText, GitCompare, ShieldAlert, Trash2, Upload, VideoOff } from 'lucide-react';
+import type { EvidenceItem, ModuleState, PrivateCameraRegistration, PrivateCameraSite, TargetScope, UserRole, ValidationStatus } from '../types/fx1';
 import { apiFetch } from '../lib/api';
 
 interface EyesPanelProps {
@@ -8,9 +8,11 @@ interface EyesPanelProps {
   scopes: TargetScope[];
   internetConnected: boolean;
   eyesState: ModuleState;
+  userRole: UserRole;
   onStateChange: (state: ModuleState) => void;
   onEvidenceAdded: (item: EvidenceItem) => void;
   onEvidenceUpdated: (item: EvidenceItem) => void;
+  onEvidenceDeleted: (id: string) => void;
 }
 
 export const EyesPanel: React.FC<EyesPanelProps> = ({
@@ -18,9 +20,11 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
   scopes,
   internetConnected,
   eyesState,
+  userRole,
   onStateChange,
   onEvidenceAdded,
   onEvidenceUpdated,
+  onEvidenceDeleted,
 }) => {
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
@@ -31,8 +35,18 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
     base64Data?: string;
     textContent?: string;
     name: string;
+    cameraSourceId?: string;
   } | null>(null);
+  const [privateCameras, setPrivateCameras] = useState<PrivateCameraRegistration[]>([]);
+  const [managedCameras, setManagedCameras] = useState<PrivateCameraRegistration[]>([]);
+  const [managedSites, setManagedSites] = useState<PrivateCameraSite[]>([]);
+  const [cameraSourceId, setCameraSourceId] = useState('');
+  const [newCameraName, setNewCameraName] = useState('');
+  const [newCameraSiteId, setNewCameraSiteId] = useState('');
+  const [newSiteId, setNewSiteId] = useState('');
+  const [newSiteName, setNewSiteName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Explicit-permission Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -44,6 +58,85 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
   const [compareSecondId, setCompareSecondId] = useState('');
   const [compareResult, setCompareResult] = useState<string | null>(null);
   const [comparing, setComparing] = useState(false);
+
+  const loadPrivateCameras = async () => {
+    try {
+      const result = await apiFetch<{ cameras: PrivateCameraRegistration[] }>('/api/cameras/private');
+      setPrivateCameras(result.cameras);
+      setCameraSourceId((current) => result.cameras.some((camera) => camera.id === current)
+        ? current
+        : result.cameras[0]?.id || '');
+      if (userRole === 'admin') {
+        const managed = await apiFetch<{ cameras: PrivateCameraRegistration[]; sites: PrivateCameraSite[] }>('/api/cameras/private/manage');
+        setManagedCameras(managed.cameras);
+        setManagedSites(managed.sites);
+      }
+    } catch {
+      setPrivateCameras([]);
+      setCameraSourceId('');
+      setManagedCameras([]);
+      setManagedSites([]);
+    }
+  };
+
+  const handleRegisterSite = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/cameras/sites', {
+        method: 'POST',
+        body: JSON.stringify({ id: newSiteId, name: newSiteName }),
+      });
+      setNewSiteId('');
+      setNewSiteName('');
+      setNotice('Private camera site registered. Grant operators access explicitly in Settings.');
+      await loadPrivateCameras();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Site registration failed.');
+    }
+  };
+
+  const handleReviewSite = async (site: PrivateCameraSite, decision: 'approve' | 'reject') => {
+    try {
+      await apiFetch(`/api/cameras/sites/${encodeURIComponent(site.id)}/review`, {
+        method: 'PATCH', body: JSON.stringify({ decision }),
+      });
+      setNotice(`Site ${site.id} ${decision}d. Operator access still requires an explicit grant.`);
+      await loadPrivateCameras();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Site review failed.');
+    }
+  };
+
+  useEffect(() => { void loadPrivateCameras(); }, []);
+
+  const handleRegisterCamera = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/cameras/private', {
+        method: 'POST',
+        body: JSON.stringify({ name: newCameraName, siteId: newCameraSiteId }),
+      });
+      setNewCameraName('');
+      setNotice('Private camera source registered. Grant operator site access in Settings before capture.');
+      await loadPrivateCameras();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Camera registration failed.');
+    }
+  };
+
+  const handleCameraEnabled = async (camera: PrivateCameraRegistration, enabled: boolean) => {
+    try {
+      await apiFetch(`/api/cameras/private/${encodeURIComponent(camera.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      });
+      await loadPrivateCameras();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Camera configuration failed.');
+    }
+  };
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -67,6 +160,10 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
 
   const startCamera = async () => {
     setError(null);
+    if (!privateCameras.some((camera) => camera.id === cameraSourceId && camera.enabled)) {
+      setError('Select a registered private camera for a site you are authorized to access.');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       onStateChange('error');
       setError('Camera API is unavailable in this browser context.');
@@ -103,6 +200,7 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
       name: `camera-capture-${new Date().toISOString().slice(11, 19)}.png`,
       mimeType: 'image/png',
       base64Data: dataUrl,
+      cameraSourceId,
     });
     if (!title) {
       setTitle(`Camera Capture ${new Date().toLocaleTimeString()}`);
@@ -152,11 +250,11 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
     setError(null);
     onStateChange('processing');
     try {
-      const kind: EvidenceItem['kind'] = selectedFile.textContent
+      const kind: EvidenceItem['kind'] = selectedFile.cameraSourceId
+        ? 'camera_capture'
+        : selectedFile.textContent
         ? 'document'
-        : selectedFile.name.startsWith('camera-capture')
-          ? 'camera_capture'
-          : 'screenshot';
+        : 'screenshot';
 
       const res = await apiFetch<{ evidence: EvidenceItem }>('/api/eyes/analyze', {
         method: 'POST',
@@ -169,6 +267,7 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
           prompt: prompt.trim() || undefined,
           useCloudVision,
           scopeId: scopeId || undefined,
+          cameraSourceId: selectedFile.cameraSourceId,
         }),
       });
       onEvidenceAdded(res.evidence);
@@ -191,6 +290,15 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
       onEvidenceUpdated(res.evidence);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update validation status.');
+    }
+  };
+
+  const handleDeleteEvidence = async (id: string) => {
+    try {
+      await apiFetch(`/api/evidence/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      onEvidenceDeleted(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete evidence.');
     }
   };
 
@@ -231,8 +339,56 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
           </div>
 
           <p className="mt-1.5 text-xs text-slate-400">
-            Accepts screenshots, security reports, and optional camera snapshots. Local hashing and indicator extraction work completely offline.
+            Camera capture requires a registered source and a server-granted site authorization. Frames and images are kept out of cloud analysis.
           </p>
+
+          {userRole === 'admin' && (
+            <>
+            <div className="mt-4 rounded-lg border border-slate-800 bg-[#0b0f14] p-3">
+              <h3 className="text-xs font-semibold text-slate-200">Register an administrator-managed site</h3>
+              <form onSubmit={handleRegisterSite} className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <input value={newSiteId} onChange={(event) => setNewSiteId(event.target.value)} required maxLength={80} pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="Site identifier" className="min-h-[40px] rounded border border-slate-700 bg-[#121821] px-2 text-xs text-white" />
+                <input value={newSiteName} onChange={(event) => setNewSiteName(event.target.value)} required maxLength={120} placeholder="Site name" className="min-h-[40px] rounded border border-slate-700 bg-[#121821] px-2 text-xs text-white" />
+                <button type="submit" className="min-h-[40px] rounded bg-sky-800 px-3 text-xs font-semibold text-white">Register site</button>
+              </form>
+            </div>
+            <div className="mt-3 rounded-lg border border-slate-800 bg-[#0b0f14] p-3">
+              <h3 className="text-xs font-semibold text-slate-200">Register a private camera source</h3>
+              <form onSubmit={handleRegisterCamera} className="mt-2 grid grid-cols-1 gap-2">
+                <input value={newCameraName} onChange={(event) => setNewCameraName(event.target.value)} required maxLength={120} placeholder="Camera label" className="min-h-[40px] rounded border border-slate-700 bg-[#121821] px-2 text-xs text-white" />
+                <select value={newCameraSiteId} onChange={(event) => setNewCameraSiteId(event.target.value)} required className="min-h-[40px] rounded border border-slate-700 bg-[#121821] px-2 text-xs text-white">
+                  <option value="">Select a registered site</option>
+                  {managedSites.filter((site) => site.status === 'approved').map((site) => <option key={site.id} value={site.id}>{site.name} · {site.id}</option>)}
+                </select>
+                <button type="submit" className="min-h-[40px] rounded bg-emerald-700 px-3 text-xs font-semibold text-white">Register camera source</button>
+              </form>
+            </div>
+            {managedSites.map((site) => (
+              <div key={site.id} className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 px-2 py-2 text-xs">
+                <span className="text-slate-300">{site.name} · {site.id} · {site.status}</span>
+                {site.status === 'pending' && <span className="flex gap-2">
+                  <button type="button" onClick={() => void handleReviewSite(site, 'approve')} className="rounded border border-emerald-700 px-2 py-1 text-emerald-300">Verify site</button>
+                  <button type="button" onClick={() => void handleReviewSite(site, 'reject')} className="rounded border border-red-800 px-2 py-1 text-red-300">Reject site</button>
+                </span>}
+              </div>
+            ))}
+            </>
+          )}
+
+          <div className="mt-3">
+            <label htmlFor="private-camera-source" className="block text-xs font-medium text-slate-300">Authorized private camera</label>
+            <select id="private-camera-source" value={cameraSourceId} onChange={(event) => setCameraSourceId(event.target.value)} className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-700 bg-[#0b0f14] px-3 text-xs text-slate-100">
+              <option value="">No authorized camera source</option>
+              {privateCameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name} · {camera.siteId}</option>)}
+            </select>
+            {userRole === 'admin' && managedCameras.map((camera) => (
+              <button key={camera.id} type="button" onClick={() => void handleCameraEnabled(camera, !camera.enabled)} className="mt-2 mr-2 rounded border border-slate-700 px-2 py-1 text-[10px] text-slate-300">
+                {camera.enabled ? 'Disable' : 'Enable'} {camera.name}
+              </button>
+            ))}
+          </div>
+
+          {notice && <div className="mt-3 rounded border border-emerald-700/50 bg-emerald-900/20 px-2 py-2 text-xs text-emerald-200">{notice}</div>}
 
           {cameraActive && (
             <div className="mt-4 rounded-xl border border-red-500/40 bg-[#0b0f14] p-3">
@@ -341,11 +497,11 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
                 type="checkbox"
                 checked={useCloudVision}
                 onChange={(e) => setUseCloudVision(e.target.checked)}
-                disabled={!internetConnected}
+                disabled={!internetConnected || Boolean(selectedFile?.base64Data)}
                 className="h-4 w-4 accent-emerald-500"
               />
               <span>
-                Use optional Cloud Multimodal Analysis {!internetConnected && '(Unavailable offline)'}
+                Cloud analysis for text documents only. Image and camera data stays local.
               </span>
             </label>
 
@@ -470,6 +626,15 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
                         >
                           <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                           Dismiss
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteEvidence(ev.id)}
+                          className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-red-700/50 px-2.5 py-1 text-xs text-red-300 hover:bg-red-950/40"
+                          aria-label="Delete evidence"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Delete
                         </button>
                       </div>
                     </div>

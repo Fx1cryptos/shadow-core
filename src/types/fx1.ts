@@ -54,6 +54,44 @@ export interface OperatorUser {
   role: UserRole;
   createdAt: string;
   lastLoginAt?: string;
+  authorizedSites?: string[];
+}
+
+export type EvidenceDataClassification =
+  | 'private_camera'
+  | 'public_osiris'
+  | 'user_upload'
+  | 'unclassified_visual';
+
+export interface PrivateCameraSite {
+  id: string;
+  name: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+  createdBy: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
+}
+
+export interface CameraSiteGrantEvent {
+  id: string;
+  operatorId: string;
+  siteId: string;
+  status: 'pending' | 'active' | 'rejected' | 'revoked';
+  createdAt: string;
+  createdBy: string;
+  source: 'legacy_migration' | 'administrator';
+}
+
+export interface PrivateCameraRegistration {
+  id: string;
+  name: string;
+  siteId: string;
+  classification: 'private_camera';
+  accessScope: 'authorized_sites';
+  enabled: boolean;
+  createdAt: string;
+  createdBy: string;
 }
 
 export interface AuthSession {
@@ -119,6 +157,9 @@ export interface EvidenceItem {
   id: string;
   title: string;
   kind: 'screenshot' | 'document' | 'nmap_output' | 'assessment_artifact' | 'camera_capture';
+  dataClassification?: EvidenceDataClassification;
+  cameraSourceId?: string;
+  cameraSiteId?: string;
   mimeType: string;
   sha256: string;
   sizeBytes: number;

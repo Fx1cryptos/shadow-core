@@ -1,12 +1,47 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { OperatorUser, UserRole } from '../src/types/fx1.ts';
+import { assertStrongProductionSessionSecret } from './startupConfig.ts';
 import { appendAuditLog, loadState, updateState } from './store.ts';
 
-const SESSION_SECRET =
-  process.env.FX1_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getSessionSecret(): string {
+  const configured = process.env.FX1_SESSION_SECRET?.trim();
+  if (process.env.NODE_ENV === 'production') {
+    assertStrongProductionSessionSecret(configured);
+  }
+  if (configured) return configured;
+  return process.env.FX1_SESSION_SECRET_DEV ||= crypto.randomBytes(32).toString('hex');
+}
+
+export function assertSessionSecretConfigured(): void {
+  // Check presence without logging or returning the secret.
+  getSessionSecret();
+}
+
+export function consumeAuthAttempt(key: string, now = Date.now()): boolean {
+  const current = loginAttempts.get(key);
+  if (!current || current.resetAt <= now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    if (loginAttempts.size > 10_000) {
+      for (const [entryKey, entry] of loginAttempts) {
+        if (entry.resetAt <= now) loginAttempts.delete(entryKey);
+      }
+    }
+    return true;
+  }
+  if (current.count >= LOGIN_MAX_ATTEMPTS) return false;
+  current.count += 1;
+  return true;
+}
+
+export function clearAuthAttempts(key: string): void {
+  loginAttempts.delete(key);
+}
 
 export interface AuthenticatedRequest extends Request {
   operator?: OperatorUser;
@@ -46,26 +81,33 @@ export function signSessionToken(user: OperatorUser): { token: string; expiresAt
     username: user.username,
     role: user.role,
     exp,
+    jti: crypto.randomUUID(),
   };
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', getSessionSecret())
     .update(payload)
     .digest('base64url');
-  return {
-    token: `${payload}.${sig}`,
-    expiresAt: new Date(exp).toISOString(),
-  };
+  const token = `${payload}.${sig}`;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  updateState((draft) => {
+    const now = Date.now();
+    draft.sessions = draft.sessions.filter((session) => Date.parse(session.expiresAt) > now);
+    draft.sessions.push({ tokenHash, operatorId: user.id, expiresAt: new Date(exp).toISOString() });
+  });
+  return { token, expiresAt: new Date(exp).toISOString() };
 }
 
 export function verifySessionToken(token: string): OperatorUser | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
+  let expectedSig: string;
+  try {
+    expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  } catch {
+    return null;
+  }
   if (!constantTimeStringEqual(sig, expectedSig)) return null;
 
   try {
@@ -74,9 +116,14 @@ export function verifySessionToken(token: string): OperatorUser | null {
       username: string;
       role: UserRole;
       exp: number;
+      jti: string;
     };
-    if (!decoded.exp || Date.now() > decoded.exp) return null;
+    if (!decoded.exp || Date.now() >= decoded.exp || !decoded.jti) return null;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const session = loadState().sessions.find((entry) => entry.tokenHash === tokenHash);
+    if (!session || session.operatorId !== decoded.sub || Date.parse(session.expiresAt) <= Date.now()) return null;
     if (decoded.sub === 'env-admin') {
+      if (!process.env.FX1_ADMIN_PASSCODE?.trim()) return null;
       return {
         id: 'env-admin',
         username: decoded.username,
@@ -93,10 +140,32 @@ export function verifySessionToken(token: string): OperatorUser | null {
       role: op.role,
       createdAt: op.createdAt,
       lastLoginAt: op.lastLoginAt,
+      authorizedSites: op.authorizedSites || [],
     };
   } catch {
     return null;
   }
+}
+
+export function revokeSessionToken(token: string): boolean {
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  let revoked = false;
+  updateState((draft) => {
+    const before = draft.sessions.length;
+    draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
+    revoked = draft.sessions.length !== before;
+  });
+  return revoked;
+}
+
+export function revokeOperatorSessions(operatorId: string): number {
+  let revoked = 0;
+  updateState((draft) => {
+    const before = draft.sessions.length;
+    draft.sessions = draft.sessions.filter((session) => session.operatorId !== operatorId);
+    revoked = before - draft.sessions.length;
+  });
+  return revoked;
 }
 
 export function isAuthConfigured(): {
@@ -179,5 +248,6 @@ export function authenticateOperatorCredentials(
     role: found.role,
     createdAt: found.createdAt,
     lastLoginAt: new Date().toISOString(),
+      authorizedSites: found.authorizedSites || [],
   };
 }
