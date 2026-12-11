@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import type {
   AssessmentRecord,
   AuditLogEntry,
@@ -33,10 +34,63 @@ export interface StoredSession {
   expiresAt: string;
 }
 
+export interface ServicePublicKey {
+  id: string;
+  publicKeyPem: string;
+  createdAt: string;
+  expiresAt: string;
+  permissions: ServicePermission[];
+  revokedAt?: string;
+}
+
+export type ServicePermission =
+  | 'service:verify'
+  | 'service:status:read'
+  | 'learning:read'
+  | 'learning:write'
+  | 'learning:review'
+  | 'observations:write'
+  | 'feedback:write'
+  | 'devices:read'
+  | 'devices:manage'
+  | 'brain:query';
+
+const LEGACY_SERVICE_PERMISSIONS: ServicePermission[] = ['service:verify', 'service:status:read'];
+const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
+  ...LEGACY_SERVICE_PERMISSIONS,
+  'learning:read',
+  'learning:write',
+  'learning:review',
+  'observations:write',
+  'feedback:write',
+  'devices:read',
+  'devices:manage',
+  'brain:query',
+];
+
+export interface ServiceIntegration {
+  id: 'white-hacker';
+  status: 'active' | 'revoked';
+  permissions: ServicePermission[];
+  createdAt: string;
+  createdBy: string;
+  revokedAt?: string;
+  keys: ServicePublicKey[];
+}
+
+export interface ServiceReplayRecord {
+  serviceId: string;
+  keyId: string;
+  nonce: string;
+  expiresAt: string;
+}
+
 export interface FX1PersistedState {
   version: number;
   operators: StoredOperator[];
   sessions: StoredSession[];
+  serviceIntegrations: ServiceIntegration[];
+  serviceReplayRecords: ServiceReplayRecord[];
   scopes: TargetScope[];
   assessments: AssessmentRecord[];
   evidence: EvidenceItem[];
@@ -62,12 +116,24 @@ export interface FX1PersistedState {
 const DATA_DIR = path.resolve(process.cwd(), '.fx1-data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
+const PROCESS_LOCK_DIR = path.join(DATA_DIR, '.shadowcore-process-lock');
 const INITIAL_ADMIN_CLAIM_FILE = path.join(DATA_DIR, '.initial-admin-claimed');
+const WINDOWS_DURABLE_REPLACE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$source = 'using System.Runtime.InteropServices; public static class Fx1DurableStateMove { [DllImport(\"kernel32.dll\", EntryPoint=\"MoveFileExW\", CharSet=CharSet.Unicode, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool MoveFileEx(string existingFileName, string newFileName, int flags); }'",
+  'Add-Type -TypeDefinition $source',
+  "$sourcePath = [Environment]::GetEnvironmentVariable('FX1_STATE_TEMP')",
+  "$targetPath = [Environment]::GetEnvironmentVariable('FX1_STATE_TARGET')",
+  'if ([string]::IsNullOrWhiteSpace($sourcePath) -or [string]::IsNullOrWhiteSpace($targetPath)) { exit 2 }',
+  'if (![Fx1DurableStateMove]::MoveFileEx($sourcePath, $targetPath, 9)) { exit 1 }',
+].join('\n');
 
 const DEFAULT_STATE: FX1PersistedState = {
   version: 1,
   operators: [],
   sessions: [],
+  serviceIntegrations: [],
+  serviceReplayRecords: [],
   scopes: [],
   assessments: [],
   evidence: [],
@@ -98,7 +164,7 @@ export class PersistentStateError extends Error {
 }
 
 const ARRAY_FIELDS = [
-  'operators', 'sessions', 'scopes', 'assessments', 'evidence', 'reports',
+  'operators', 'sessions', 'serviceIntegrations', 'serviceReplayRecords', 'scopes', 'assessments', 'evidence', 'reports',
   'brainMessages', 'workers', 'cameraSources', 'cameraSites', 'cameraSiteGrantEvents', 'workerJobs', 'tasks', 'reconciledClientIds',
 ] as const;
 
@@ -108,6 +174,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isStringRecord(value: unknown, requiredFields: string[]): boolean {
   return isRecord(value) && requiredFields.every((field) => typeof value[field] === 'string');
+}
+
+function isEd25519PublicKey(value: unknown): boolean {
+  if (
+    typeof value !== 'string' ||
+    value.length > 5000 ||
+    !value.startsWith('-----BEGIN PUBLIC KEY-----')
+  ) return false;
+  try {
+    const key = crypto.createPublicKey(value);
+    return key.type === 'public' &&
+      key.asymmetricKeyType === 'ed25519' &&
+      key.export({ type: 'spki', format: 'pem' }).toString() === value;
+  } catch {
+    return false;
+  }
 }
 
 function normalizePersistedState(value: unknown): FX1PersistedState {
@@ -137,6 +219,62 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
   if (sessions.some((entry) => !isStringRecord(entry, ['tokenHash', 'operatorId', 'expiresAt']))) {
     throw new PersistentStateError();
   }
+
+  const serviceIntegrations = Array.isArray(value.serviceIntegrations) ? value.serviceIntegrations : [];
+  const validServicePermissions = ALL_SERVICE_PERMISSIONS;
+  const legacyServicePermissions = LEGACY_SERVICE_PERMISSIONS;
+  if (serviceIntegrations.length > 1 || serviceIntegrations.some((entry) => {
+    const service = entry as Record<string, unknown>;
+    if (
+      !isStringRecord(service, ['id', 'status', 'createdAt', 'createdBy']) ||
+      !Number.isFinite(Date.parse(String(service.createdAt))) ||
+      service.id !== 'white-hacker' ||
+      !['active', 'revoked'].includes(String(service.status)) ||
+      !Array.isArray(service.permissions) ||
+      service.permissions.some((permission) => !validServicePermissions.includes(String(permission) as ServicePermission)) ||
+      new Set(service.permissions).size !== service.permissions.length ||
+      !Array.isArray(service.keys)
+    ) return true;
+    if (service.revokedAt !== undefined && (
+      typeof service.revokedAt !== 'string' || !Number.isFinite(Date.parse(service.revokedAt))
+    )) return true;
+    if ((service.status === 'revoked') !== (service.revokedAt !== undefined)) return true;
+    const keys = service.keys as unknown[];
+    return keys.some((entry) => {
+      if (!isRecord(entry) || !isStringRecord(entry, ['id', 'publicKeyPem', 'createdAt', 'expiresAt'])) return true;
+      const permissions = entry.permissions === undefined ? legacyServicePermissions : entry.permissions;
+      return typeof entry.id !== 'string' ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(entry.id) ||
+        !isEd25519PublicKey(entry.publicKeyPem) ||
+        !Number.isFinite(Date.parse(String(entry.createdAt))) ||
+        !Number.isFinite(Date.parse(String(entry.expiresAt))) ||
+        !Array.isArray(permissions) ||
+        permissions.some((permission) => !validServicePermissions.includes(String(permission) as ServicePermission)) ||
+        new Set(permissions).size !== permissions.length ||
+        (entry.revokedAt !== undefined && (
+          typeof entry.revokedAt !== 'string' || !Number.isFinite(Date.parse(entry.revokedAt))
+        ));
+    }) || new Set(keys.map((entry) => String((entry as Record<string, unknown>).id))).size !== keys.length;
+  })) throw new PersistentStateError();
+
+  const serviceReplayRecords = Array.isArray(value.serviceReplayRecords) ? value.serviceReplayRecords : [];
+  if (serviceReplayRecords.some((entry) =>
+    !isStringRecord(entry, ['serviceId', 'keyId', 'nonce', 'expiresAt']) ||
+    (entry as Record<string, unknown>).serviceId !== 'white-hacker' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(String((entry as Record<string, unknown>).keyId)) ||
+    !/^[A-Za-z0-9_-]{22,128}$/.test(String((entry as Record<string, unknown>).nonce)) ||
+    !Number.isFinite(Date.parse(String((entry as Record<string, unknown>).expiresAt)))
+  ) || new Set(serviceReplayRecords.map((entry) => {
+    const record = entry as Record<string, unknown>;
+    return `${String(record.serviceId)}\0${String(record.keyId)}\0${String(record.nonce)}`;
+  })).size !== serviceReplayRecords.length) throw new PersistentStateError();
+  const normalizedServiceIntegrations = serviceIntegrations.map((entry) => ({
+    ...(entry as ServiceIntegration),
+    keys: (entry as ServiceIntegration).keys.map((key) => ({
+      ...key,
+      permissions: key.permissions || [...LEGACY_SERVICE_PERMISSIONS],
+    })),
+  }));
 
   const workers = Array.isArray(value.workers) ? value.workers : [];
   if (workers.some((entry) =>
@@ -290,6 +428,8 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     ...structuredClone(DEFAULT_STATE),
     ...value,
     operators: operatorsWithSiteGrants,
+    serviceIntegrations: normalizedServiceIntegrations,
+    serviceReplayRecords,
     cameraSites: normalizedCameraSites,
     cameraSiteGrantEvents: normalizedGrantEvents,
     settings: {
@@ -320,6 +460,90 @@ function ensureDataDir(): void {
   }
 }
 
+function replaceStateFileDurably(temporaryFile: string): void {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+    if (!systemRoot) throw new Error('Windows system path is unavailable for durable state replacement.');
+    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const encodedScript = Buffer.from(WINDOWS_DURABLE_REPLACE_SCRIPT, 'utf16le').toString('base64');
+    const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript], {
+      cwd: DATA_DIR,
+      windowsHide: true,
+      timeout: 15_000,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024,
+      env: {
+        SystemRoot: systemRoot,
+        WINDIR: systemRoot,
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+        FX1_STATE_TEMP: temporaryFile,
+        FX1_STATE_TARGET: STATE_FILE,
+      },
+    });
+    if (result.error || result.status !== 0) {
+      throw new Error('Windows write-through state replacement failed.');
+    }
+    return;
+  }
+
+  fs.renameSync(temporaryFile, STATE_FILE);
+  const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
+  try {
+    fs.fsyncSync(directoryDescriptor);
+  } finally {
+    fs.closeSync(directoryDescriptor);
+  }
+}
+
+export function acquireSingleProcessLock(): () => void {
+  ensureDataDir();
+  fs.mkdirSync(PROCESS_LOCK_DIR, { recursive: true, mode: 0o700 });
+  const token = crypto.randomUUID();
+  const ownerFile = path.join(PROCESS_LOCK_DIR, 'owner.json');
+  if (fs.readdirSync(PROCESS_LOCK_DIR).some((entry) => entry !== 'owner.json')) {
+    throw new Error('Persistent-state lock directory contains an unrecognized owner record.');
+  }
+  let descriptor: number | undefined;
+  try {
+    descriptor = fs.openSync(ownerFile, 'wx', 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error('Another SHADOWCORE process holds the persistent-state lock.');
+    }
+    throw err;
+  }
+
+  try {
+    fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, token, startedAt: new Date().toISOString() }), 'utf8');
+    fs.fsyncSync(descriptor);
+  } catch (err) {
+    fs.closeSync(descriptor);
+    try {
+      fs.unlinkSync(ownerFile);
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT') throw cleanupError;
+    }
+    throw err;
+  }
+  fs.closeSync(descriptor);
+
+  let released = false;
+  return () => {
+    if (released) return;
+    try {
+      const current = JSON.parse(fs.readFileSync(ownerFile, 'utf8')) as { token?: unknown };
+      if (current.token !== token) {
+        throw new Error('Persistent-state lock ownership changed.');
+      }
+      fs.unlinkSync(ownerFile);
+      released = true;
+    } catch (err) {
+      throw new Error('Unable to verify or release the SHADOWCORE persistent-state lock.');
+    }
+  };
+}
+
 let stateCache: FX1PersistedState | null = null;
 
 export function loadState(): FX1PersistedState {
@@ -345,16 +569,35 @@ export function loadState(): FX1PersistedState {
 
 export function saveState(next: FX1PersistedState): void {
   ensureDataDir();
+  const tmpFile = `${STATE_FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  let temporaryFileExists = false;
   try {
     const existing = readExistingState();
     if (!existing && stateCache !== null) throw new PersistentStateError();
     const validatedNext = normalizePersistedState(next);
-    const tmpFile = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(validatedNext, null, 2), { mode: 0o600 });
-    fs.renameSync(tmpFile, STATE_FILE);
+    const descriptor = fs.openSync(tmpFile, 'wx', 0o600);
+    temporaryFileExists = true;
+    try {
+      fs.writeFileSync(descriptor, JSON.stringify(validatedNext, null, 2), 'utf8');
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+
+    replaceStateFileDurably(tmpFile);
+    temporaryFileExists = false;
     stateCache = validatedNext;
   } catch {
     stateCache = null;
+    if (temporaryFileExists) {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw new PersistentStateError();
+        }
+      }
+    }
     throw new PersistentStateError();
   }
 }
