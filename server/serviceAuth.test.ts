@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import type { KeyObject } from 'node:crypto';
+import type { Request, Response } from 'express';
+import type { AuthenticatedServiceRequest } from './serviceAuth.ts';
+import type { ServicePermission } from './store.ts';
+
+function mockResponse(): {
+  response: Response;
+  statusCode: number;
+  body: unknown;
+} {
+  const result = { statusCode: 200, body: undefined as unknown };
+  const response = {
+    status(code: number) {
+      result.statusCode = code;
+      return this;
+    },
+    json(body: unknown) {
+      result.body = body;
+      return this;
+    },
+  } as unknown as Response;
+  return {
+    response,
+    get statusCode() { return result.statusCode; },
+    get body() { return result.body; },
+  };
+}
+
+function signedRequest(params: {
+  privateKey: KeyObject;
+  keyId?: string;
+  serviceId?: string;
+  timestamp?: string;
+  nonce?: string;
+  method?: string;
+  originalUrl?: string;
+  rawBody?: Buffer;
+}) {
+  const serviceId = params.serviceId || 'white-hacker';
+  const keyId = params.keyId || 'key-current';
+  const timestamp = params.timestamp || Math.floor(Date.now() / 1000).toString();
+  const nonce = params.nonce || crypto.randomBytes(32).toString('base64url');
+  const method = params.method || 'GET';
+  const originalUrl = params.originalUrl || '/api/integrations/white-hacker/v1/auth/verify';
+  const rawBody = params.rawBody || Buffer.alloc(0);
+  const bodyHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+  const payload = Buffer.from(JSON.stringify([
+    'FX1-SERVICE-REQUEST-V1', serviceId, keyId, method, originalUrl, timestamp, nonce, bodyHash,
+  ]));
+  const signature = crypto.sign(null, payload, params.privateKey).toString('base64url');
+  const headers: Record<string, string> = {
+    'x-fx1-service-id': serviceId,
+    'x-fx1-key-id': keyId,
+    'x-fx1-timestamp': timestamp,
+    'x-fx1-nonce': nonce,
+    'x-fx1-signature': signature,
+  };
+  const request = {
+    method,
+    originalUrl,
+    rawBody,
+    headers,
+    header(name: string) {
+      return headers[name.toLowerCase()];
+    },
+  } as unknown as AuthenticatedServiceRequest;
+  return { request, signature, headers };
+}
+
+async function removeTemporaryDirectory(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.rmSync(directory, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' || attempt === 4) throw err;
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const entryPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          await removeTemporaryDirectory(entryPath);
+        } else if (entry.isFile()) {
+          fs.chmodSync(entryPath, 0o600);
+        }
+      }
+      fs.chmodSync(directory, 0o700);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
+test('service authentication verifies Ed25519 requests and fails closed', async () => {
+  const originalCwd = process.cwd();
+  const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-service-auth-'));
+  const originalNodeEnv = process.env.NODE_ENV;
+  process.chdir(testDir);
+  process.env.NODE_ENV = 'test';
+
+  try {
+    const serviceAuth = await import(`./serviceAuth.ts?service-auth-test=${Date.now()}`);
+    const store = await import('./store.ts');
+    const security = await import('./security.ts');
+    assert.deepEqual(store.loadState().serviceIntegrations, []);
+    assert.deepEqual(store.loadState().serviceReplayRecords, []);
+    const pair = crypto.generateKeyPairSync('ed25519');
+    const publicKeyPem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const privateKeyPem = pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const actor = {
+      id: 'existing-admin',
+      username: 'admin',
+      role: 'admin' as const,
+      createdAt: new Date().toISOString(),
+    };
+    const provisioned = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-current',
+      publicKeyPem,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.equal(provisioned.ok, true);
+
+    const invoke = (
+      request: AuthenticatedServiceRequest,
+      permission: ServicePermission = 'service:verify'
+    ) => {
+      const middleware = serviceAuth.requireServiceAuth(permission);
+      const mocked = mockResponse();
+      let nextCalled = false;
+      middleware(request, mocked.response, () => { nextCalled = true; });
+      return { nextCalled, ...mocked };
+    };
+
+    const valid = signedRequest({ privateKey: pair.privateKey });
+    const validResult = invoke(valid.request);
+    assert.equal(validResult.nextCalled, true);
+    assert.equal(valid.request.service?.id, 'white-hacker');
+    assert.deepEqual(valid.request.service?.permissions, [
+      'service:verify',
+      'service:status:read',
+      'learning:read',
+      'learning:write',
+      'learning:review',
+      'observations:write',
+      'feedback:write',
+      'devices:read',
+      'devices:manage',
+      'brain:query',
+    ]);
+    assert.ok(store.loadState().serviceReplayRecords.some((entry) => entry.nonce === valid.headers['x-fx1-nonce']));
+
+    store.updateState((state) => {
+      const key = state.serviceIntegrations[0].keys.find((entry) => entry.id === 'key-current');
+      if (key) key.permissions = ['service:verify', 'service:status:read'];
+    });
+    const deniedLearning = signedRequest({
+      privateKey: pair.privateKey,
+      method: 'GET',
+      originalUrl: '/api/integrations/white-hacker/v1/learning/read',
+    });
+    const deniedLearningResult = invoke(deniedLearning.request, 'learning:read');
+    assert.equal(deniedLearningResult.statusCode, 403);
+    assert.equal(deniedLearningResult.nextCalled, false);
+    store.updateState((state) => {
+      const key = state.serviceIntegrations[0].keys.find((entry) => entry.id === 'key-current');
+      if (key) key.permissions = [
+        'service:verify', 'service:status:read', 'learning:read', 'learning:write', 'learning:review',
+        'observations:write', 'feedback:write', 'devices:read', 'devices:manage', 'brain:query',
+      ];
+    });
+
+    const tamperedBody = signedRequest({ privateKey: pair.privateKey, method: 'POST', rawBody: Buffer.from('{"a":1}') });
+    const alteredBodyRequest = {
+      ...tamperedBody.request,
+      rawBody: Buffer.from('{"a":2}'),
+    } as AuthenticatedServiceRequest;
+    assert.equal(invoke(alteredBodyRequest).statusCode, 401);
+
+    const tamperedPath = signedRequest({ privateKey: pair.privateKey });
+    const alteredPathRequest = {
+      ...tamperedPath.request,
+      originalUrl: '/api/integrations/white-hacker/v1/other',
+    } as AuthenticatedServiceRequest;
+    assert.equal(invoke(alteredPathRequest).statusCode, 401);
+
+    const invalidSignature = signedRequest({ privateKey: pair.privateKey });
+    invalidSignature.headers['x-fx1-signature'] = crypto.randomBytes(64).toString('base64url');
+    assert.equal(invoke(invalidSignature.request).statusCode, 401);
+
+    const expiredTimestamp = signedRequest({
+      privateKey: pair.privateKey,
+      timestamp: Math.floor((Date.now() - 61_000) / 1000).toString(),
+    });
+    assert.equal(invoke(expiredTimestamp.request).statusCode, 401);
+
+    const replay = signedRequest({ privateKey: pair.privateKey });
+    assert.equal(invoke(replay.request).nextCalled, true);
+    assert.equal(invoke(replay.request).statusCode, 401);
+
+    const unknownKey = signedRequest({ privateKey: pair.privateKey, keyId: 'unknown-key' });
+    assert.equal(invoke(unknownKey.request).statusCode, 401);
+    const unknownService = signedRequest({ privateKey: pair.privateKey, serviceId: 'unknown-service' });
+    assert.equal(invoke(unknownService.request).statusCode, 401);
+
+    const statusRequest = signedRequest({
+      privateKey: pair.privateKey,
+      originalUrl: '/api/integrations/white-hacker/v1/status',
+    });
+    assert.equal(invoke(statusRequest.request, 'service:status:read').nextCalled, true);
+
+    const secondPair = crypto.generateKeyPairSync('ed25519');
+    const duplicateKey = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-duplicate',
+      publicKeyPem,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.deepEqual(duplicateKey, { ok: false, reason: 'duplicate' });
+    const invalidKey = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-invalid',
+      publicKeyPem: secondPair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.deepEqual(invalidKey, { ok: false, reason: 'invalid' });
+    const overlongExpiry = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-overlong',
+      publicKeyPem: secondPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 366 * 24 * 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.deepEqual(overlongExpiry, { ok: false, reason: 'invalid' });
+
+    assert.equal(serviceAuth.revokeWhiteHackerKey('key-current', actor), true);
+    const revokedKeyRequest = signedRequest({ privateKey: pair.privateKey });
+    assert.equal(invoke(revokedKeyRequest.request).statusCode, 401);
+
+    const secondaryPair = crypto.generateKeyPairSync('ed25519');
+    const secondaryProvision = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-secondary',
+      publicKeyPem: secondaryPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.equal(secondaryProvision.ok, true);
+    assert.equal(serviceAuth.revokeWhiteHackerService(actor), true);
+    assert.equal(invoke(signedRequest({ privateKey: secondaryPair.privateKey, keyId: 'key-secondary' }).request).statusCode, 401);
+    assert.deepEqual(serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-after-revoke',
+      publicKeyPem,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    }), { ok: false, reason: 'revoked' });
+
+    const adminPassword = 'Existing-Admin-Passphrase';
+    const viewerPassword = 'Existing-Viewer-Passphrase';
+    store.updateState((state) => {
+      state.operators.push(
+        { ...actor, passwordHash: security.hashPassword(adminPassword) },
+        {
+          id: 'existing-viewer',
+          username: 'viewer',
+          role: 'viewer',
+          createdAt: new Date().toISOString(),
+          passwordHash: security.hashPassword(viewerPassword),
+        }
+      );
+    });
+    const authenticatedAdmin = security.authenticateOperatorCredentials('admin', adminPassword);
+    assert.equal(authenticatedAdmin?.role, 'admin');
+    const operatorToken = security.signSessionToken(authenticatedAdmin!).token;
+    assert.equal(security.verifySessionToken(operatorToken)?.id, actor.id);
+    const serviceOnlyRequest = {
+      headers: { authorization: undefined, 'x-fx1-service-id': 'white-hacker' },
+      method: 'GET',
+      path: '/api/settings',
+    } as unknown as Request;
+    const humanResponse = mockResponse();
+    let humanNextCalled = false;
+    security.requireAuth(['admin'])(serviceOnlyRequest, humanResponse.response, () => { humanNextCalled = true; });
+    assert.equal(humanResponse.statusCode, 401);
+    assert.equal(humanNextCalled, false);
+
+    const viewer = security.authenticateOperatorCredentials('viewer', viewerPassword)!;
+    const viewerToken = security.signSessionToken(viewer).token;
+    const viewerRequest = {
+      headers: { authorization: `Bearer ${viewerToken}` },
+      method: 'POST',
+      path: '/admin-only',
+    } as unknown as Request;
+    const viewerResponse = mockResponse();
+    security.requireAuth(['admin'])(viewerRequest, viewerResponse.response, () => { humanNextCalled = true; });
+    assert.equal(viewerResponse.statusCode, 403);
+    assert.equal(humanNextCalled, false);
+
+    const logs = store.readAuditLogs(100);
+    const serviceEvent = logs.find((entry) => entry.serviceId === 'white-hacker' && entry.actorType === 'service');
+    assert.ok(serviceEvent);
+    assert.equal(serviceEvent?.serviceKeyId, 'key-current');
+    assert.equal(serviceEvent?.initiatedByOperatorId, undefined);
+    const provisioningEvent = logs.find((entry) => entry.action === 'service:key_provision');
+    assert.equal(provisioningEvent?.actorType, 'human');
+    assert.equal(provisioningEvent?.initiatedByOperatorId, actor.id);
+    const auditText = fs.readFileSync(path.join(testDir, '.fx1-data', 'audit.jsonl'), 'utf8');
+    assert.equal(auditText.includes(privateKeyPem), false);
+    assert.equal(auditText.includes(valid.signature), false);
+    assert.equal(auditText.includes(publicKeyPem), false);
+
+    fs.writeFileSync(path.join(testDir, '.fx1-data', 'state.json'), '{invalid-json', { mode: 0o600 });
+    const persistenceFailureRequest = signedRequest({ privateKey: pair.privateKey });
+    assert.equal(invoke(persistenceFailureRequest.request).statusCode, 503);
+  } finally {
+    process.chdir(originalCwd);
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
+    await removeTemporaryDirectory(testDir);
+  }
+});

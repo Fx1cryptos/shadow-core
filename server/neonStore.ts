@@ -1,8 +1,14 @@
+import { createHash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 
 const EXPECTED_PROJECT_ID = 'polished-silence-80760517';
 const EXPECTED_BRANCH_ID = 'br-super-forest-bbnh7sgr';
+const RECOVERY_BRANCH_ID = 'br-weathered-firefly-bbpvp4pl';
 const ACCOUNT_ID_PATTERN = /^fx1_[a-f0-9]{64}$/;
+
+export function assertValidFx1AccountId(accountId: string): void {
+  if (!ACCOUNT_ID_PATTERN.test(accountId)) throw new TypeError('Invalid FX1 account identifier.');
+}
 
 export class NeonStoreUnavailableError extends Error {
   constructor() {
@@ -18,11 +24,69 @@ export interface NeonConfiguration {
   neonHost: boolean;
 }
 
+export type NeonTargetVerification = 'not_configured' | 'mismatch' | 'unavailable' | 'verified';
+
+type NeonTargetEnvironment = NodeJS.ProcessEnv & {
+  FX1_NEON_API_KEY?: string;
+};
+
+type NeonEndpoint = {
+  host?: unknown;
+  project_id?: unknown;
+  branch_id?: unknown;
+};
+
+export async function verifyNeonTarget(
+  env: NeonTargetEnvironment = process.env,
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<NeonTargetVerification> {
+  const config = inspectNeonConfiguration(env);
+  const apiKey = env.FX1_NEON_API_KEY?.trim();
+  if (!config.configured || !apiKey) return 'not_configured';
+
+  let connectionHost: string;
+  try {
+    connectionHost = new URL(env.FX1_NEON_DATABASE_URL || '').hostname.toLowerCase().replace('.pooler.', '.');
+  } catch {
+    return 'mismatch';
+  }
+
+  try {
+    const url = `https://console.neon.tech/api/v2/projects/${encodeURIComponent(EXPECTED_PROJECT_ID)}/branches/${encodeURIComponent(env.FX1_NEON_BRANCH_ID || '')}/endpoints`;
+    const response = await fetcher(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) return response.status === 401 || response.status === 403 || response.status === 404
+      ? 'mismatch'
+      : 'unavailable';
+    const payload: unknown = await response.json();
+    if (typeof payload !== 'object' || payload === null || !('endpoints' in payload) || !Array.isArray(payload.endpoints)) {
+      return 'unavailable';
+    }
+    const matchesTarget = payload.endpoints.some((value: unknown) => {
+      if (typeof value !== 'object' || value === null) return false;
+      const endpoint = value as NeonEndpoint;
+      return endpoint.project_id === EXPECTED_PROJECT_ID &&
+        endpoint.branch_id === env.FX1_NEON_BRANCH_ID &&
+        typeof endpoint.host === 'string' && endpoint.host.toLowerCase().replace('.pooler.', '.') === connectionHost;
+    });
+    return matchesTarget ? 'verified' : 'mismatch';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 export function inspectNeonConfiguration(
   env: NodeJS.ProcessEnv = process.env,
 ): NeonConfiguration {
   const projectMatches = env.FX1_NEON_PROJECT_ID === EXPECTED_PROJECT_ID;
-  const branchMatches = env.FX1_NEON_BRANCH_ID === EXPECTED_BRANCH_ID;
+  const branchMatches = env.FX1_NEON_BRANCH_ID === EXPECTED_BRANCH_ID ||
+    (env.FX1_NEON_ALLOW_RECOVERY_MIGRATION === 'true' &&
+      env.FX1_NEON_BRANCH_ID === RECOVERY_BRANCH_ID);
   let neonHost = false;
   try {
     const url = new URL(env.FX1_NEON_DATABASE_URL || '');
@@ -41,6 +105,29 @@ export function inspectNeonConfiguration(
 }
 
 let pool: Pool | undefined;
+let verifiedTargetCache: { key: string; state: NeonTargetVerification; expiresAt: number } | undefined;
+
+function targetCacheKey(): string {
+  const env = process.env;
+  return createHash('sha256').update([
+    env.FX1_NEON_PROJECT_ID || '',
+    env.FX1_NEON_BRANCH_ID || '',
+    env.FX1_NEON_DATABASE_URL || '',
+    env.FX1_NEON_API_KEY || '',
+    env.FX1_NEON_ALLOW_RECOVERY_MIGRATION || '',
+  ].join('\0')).digest('hex');
+}
+
+async function verifiedRuntimeTarget(): Promise<NeonTargetVerification> {
+  const key = targetCacheKey();
+  const now = Date.now();
+  if (verifiedTargetCache?.key === key && verifiedTargetCache.expiresAt > now) {
+    return verifiedTargetCache.state;
+  }
+  const state = await verifyNeonTarget();
+  verifiedTargetCache = { key, state, expiresAt: now + 60_000 };
+  return state;
+}
 
 function getPool(): Pool {
   if (pool) return pool;
@@ -66,7 +153,8 @@ export async function withAccountTransaction<T>(
   accountId: string,
   operation: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
-  if (!ACCOUNT_ID_PATTERN.test(accountId)) throw new TypeError('Invalid FX1 account identifier.');
+  assertValidFx1AccountId(accountId);
+  if (await verifiedRuntimeTarget() !== 'verified') throw new NeonStoreUnavailableError();
   const client = await getPool().connect();
   let transactionOpen = false;
   try {
@@ -99,13 +187,19 @@ export async function withAccountTransaction<T>(
 }
 
 export async function checkNeonConnection(): Promise<{
-  state: 'not_configured' | 'available' | 'unavailable';
+  state: 'not_configured' | 'target_mismatch' | 'target_unverified' | 'available' | 'schema_missing' | 'unavailable';
 }> {
-  if (!inspectNeonConfiguration().configured) return { state: 'not_configured' };
+  const target = await verifiedRuntimeTarget();
+  if (target === 'not_configured') return { state: 'not_configured' };
+  if (target === 'mismatch') return { state: 'target_mismatch' };
+  if (target === 'unavailable') return { state: 'target_unverified' };
   try {
     const client = await getPool().connect();
     try {
-      await client.query('SELECT 1');
+      const result = await client.query<{ learningTable: string | null }>(
+        "SELECT to_regclass('public.fx1_learning_records')::text AS \"learningTable\"",
+      );
+      if (!result.rows[0]?.learningTable) return { state: 'schema_missing' };
     } finally {
       client.release();
     }

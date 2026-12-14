@@ -10,12 +10,15 @@ export type LearningKind = 'lesson' | 'correction' | 'observation';
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
+  readonly status: 400 | 401 | 404 | 409 | 413;
+
   constructor(
     message: string,
-    readonly status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 404 | 409 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';
+    this.status = status;
   }
 }
 
@@ -24,6 +27,11 @@ export interface DeviceCredential {
   deviceId: string;
   deviceToken: string;
 }
+
+export type AccountTransactionRunner = <T>(
+  accountId: string,
+  operation: (client: PoolClient) => Promise<T>,
+) => Promise<T>;
 
 export interface LearningRecord {
   recordId: string;
@@ -92,6 +100,7 @@ export interface BrainInteractionInput {
   answer: string;
   provider: string;
   model: string;
+  requestId?: string;
 }
 
 function isUuid(value: string): boolean {
@@ -214,16 +223,7 @@ async function insertLearningRecord(
 ): Promise<LearningRecord> {
   let version = 1;
   if (input.supersedesId) {
-    const previous = await client.query(
-      `SELECT version, status
-         FROM fx1_learning_records
-        WHERE account_id = $1 AND record_id = $2`,
-      [credential.accountId, input.supersedesId],
-    );
-    if (!previous.rowCount || previous.rows[0].status !== 'approved') {
-      throw new LearningRequestError('Only existing approved knowledge can be revised.', 409);
-    }
-    version = Number(previous.rows[0].version) + 1;
+    version = await nextLearningVersion(client, credential.accountId, input.supersedesId);
   }
 
   const recordId = crypto.randomUUID();
@@ -247,6 +247,34 @@ async function insertLearningRecord(
     version,
   }, recordId);
   return mapRecord(result.rows[0]);
+}
+
+export async function nextLearningVersion(
+  client: Pick<PoolClient, 'query'>,
+  accountId: string,
+  supersedesId: string,
+): Promise<number> {
+  const previous = await client.query(
+    `SELECT version, status
+       FROM fx1_learning_records
+      WHERE account_id = $1 AND record_id = $2
+      FOR UPDATE`,
+    [accountId, supersedesId],
+  );
+  if (!previous.rowCount || previous.rows[0].status !== 'approved') {
+    throw new LearningRequestError('Only existing approved knowledge can be revised.', 409);
+  }
+  const existingRevision = await client.query(
+    `SELECT 1
+       FROM fx1_learning_records
+      WHERE account_id = $1 AND supersedes_id = $2
+      LIMIT 1`,
+    [accountId, supersedesId],
+  );
+  if (existingRevision.rowCount) {
+    throw new LearningRequestError('This approved version already has a proposed or saved correction.', 409);
+  }
+  return Number(previous.rows[0].version) + 1;
 }
 
 export async function registerDevice(params: {
@@ -379,37 +407,36 @@ export async function loadLearningSnapshot(
 ): Promise<LearningSnapshot> {
   return withAccountTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
-    const [records, devices, events, feedback, interactions, metrics] = await Promise.all([
-      client.query(
-        `SELECT * FROM fx1_learning_records
-          WHERE account_id = $1 ORDER BY updated_at DESC LIMIT 100`,
-        [credential.accountId],
-      ),
-      client.query(
-        `SELECT device_id, label, created_at, last_seen_at, revoked_at
-           FROM fx1_devices WHERE account_id = $1
-          ORDER BY created_at DESC LIMIT 100`,
-        [credential.accountId],
-      ),
-      client.query(
-        `SELECT event_id, action, detail, created_at FROM fx1_learning_events
-          WHERE account_id = $1 ORDER BY created_at DESC LIMIT 100`,
-        [credential.accountId],
-      ),
-      client.query(
-        `SELECT feedback_id, category, note, correction_record_id, created_at
-           FROM fx1_learning_feedback WHERE account_id = $1
-          ORDER BY created_at DESC LIMIT 100`,
-        [credential.accountId],
-      ),
-      client.query(
-        `SELECT interaction_id, prompt, answer, provider, model, created_at
-           FROM fx1_brain_interactions WHERE account_id = $1
-          ORDER BY created_at DESC LIMIT 20`,
-        [credential.accountId],
-      ),
-      client.query(
-        `SELECT
+    const records = await client.query(
+      `SELECT * FROM fx1_learning_records
+        WHERE account_id = $1 ORDER BY updated_at DESC LIMIT 100`,
+      [credential.accountId],
+    );
+    const devices = await client.query(
+      `SELECT device_id, label, created_at, last_seen_at, revoked_at
+         FROM fx1_devices WHERE account_id = $1
+        ORDER BY created_at DESC LIMIT 100`,
+      [credential.accountId],
+    );
+    const events = await client.query(
+      `SELECT event_id, action, detail, created_at FROM fx1_learning_events
+        WHERE account_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [credential.accountId],
+    );
+    const feedback = await client.query(
+      `SELECT feedback_id, category, note, correction_record_id, created_at
+         FROM fx1_learning_feedback WHERE account_id = $1
+        ORDER BY created_at DESC LIMIT 100`,
+      [credential.accountId],
+    );
+    const interactions = await client.query(
+      `SELECT interaction_id, prompt, answer, provider, model, created_at
+         FROM fx1_brain_interactions WHERE account_id = $1
+        ORDER BY created_at DESC LIMIT 20`,
+      [credential.accountId],
+    );
+    const metrics = await client.query(
+      `SELECT
            count(*) FILTER (WHERE status = 'proposed')::int AS proposed,
            count(*) FILTER (WHERE status = 'approved')::int AS approved,
            count(*) FILTER (WHERE status = 'rejected')::int AS rejected,
@@ -418,8 +445,7 @@ export async function loadLearningSnapshot(
            (SELECT count(*)::int FROM fx1_learning_feedback WHERE account_id = $1) AS feedback_count
          FROM fx1_learning_records WHERE account_id = $1`,
         [credential.accountId],
-      ),
-    ]);
+    );
     return {
       records: records.rows.map(mapRecord),
       devices: devices.rows.map((row) => ({
@@ -464,8 +490,9 @@ export async function loadLearningSnapshot(
 
 export async function loadApprovedKnowledge(
   credential: DeviceCredential,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<ApprovedKnowledge[]> {
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const result = await client.query(
       `SELECT record_id, title, content, source_name, source_sha256, confidence, version
@@ -497,12 +524,13 @@ export async function loadApprovedKnowledge(
 export async function saveBrainInteraction(
   credential: DeviceCredential,
   interaction: BrainInteractionInput,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<string> {
   const prompt = requiredText(interaction.prompt, 'Prompt', 12_000);
   const answer = requiredText(interaction.answer, 'Answer', 32_000);
   const provider = requiredText(interaction.provider, 'Provider', 80);
   const model = requiredText(interaction.model, 'Model', 120);
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const interactionId = crypto.randomUUID();
     await client.query(
@@ -512,6 +540,7 @@ export async function saveBrainInteraction(
       [credential.accountId, interactionId, credential.deviceId, prompt, answer, provider, model],
     );
     await appendEvent(client, credential.accountId, credential.deviceId, 'brain.query', {
+      ...(interaction.requestId ? { requestId: requiredText(interaction.requestId, 'Request ID', 64) } : {}),
       provider,
       model,
       promptSha256: crypto.createHash('sha256').update(prompt, 'utf8').digest('hex'),

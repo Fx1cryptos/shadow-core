@@ -2,22 +2,36 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectNeonConfiguration, neonMigrationTarget } from '../server/neonStore.ts';
+import { inspectNeonConfiguration, neonMigrationTarget, verifyNeonTarget } from '../server/neonStore.ts';
 
 const MIGRATION_VERSION = '001_learning';
 const APPLY_FLAG = '--apply';
+const RECOVERY_BRANCH_ID = 'br-weathered-firefly-bbpvp4pl';
 
 async function main(): Promise<void> {
   if (!process.argv.includes(APPLY_FLAG)) {
-    console.log(`No database changes made. Pass ${APPLY_FLAG} to apply ${MIGRATION_VERSION}.`);
+    if (!inspectNeonConfiguration().configured) {
+      console.log(`No database changes made. ${MIGRATION_VERSION} is not configured for the expected Neon target.`);
+      return;
+    }
+    const target = await verifyNeonTarget();
+    console.log(target === 'verified'
+      ? `Target verified; no database changes made. Pass ${APPLY_FLAG} only after staging approval to apply ${MIGRATION_VERSION}.`
+      : `Target verification ${target}; no database changes made.`);
     return;
   }
+  const isRecoveryBranch = process.env.FX1_NEON_ALLOW_RECOVERY_MIGRATION === 'true';
+  const expectedBranchId = isRecoveryBranch ? RECOVERY_BRANCH_ID : neonMigrationTarget.branchId;
   if (process.env.FX1_NEON_PROJECT_ID !== neonMigrationTarget.projectId ||
-      process.env.FX1_NEON_BRANCH_ID !== neonMigrationTarget.branchId) {
+      process.env.FX1_NEON_BRANCH_ID !== expectedBranchId) {
     throw new Error('Configured Neon project or branch does not match the approved target.');
   }
   if (!inspectNeonConfiguration().configured) {
     throw new Error('Neon connection configuration is missing or does not target Neon.');
+  }
+  const verifiedTarget = await verifyNeonTarget();
+  if (verifiedTarget !== 'verified') {
+    throw new Error('Neon project, branch, and connection host could not be independently verified.');
   }
 
   const directory = path.dirname(fileURLToPath(import.meta.url));

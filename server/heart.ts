@@ -1,6 +1,7 @@
 import type { ModuleRegistration, SystemHealthSnapshot } from '../src/types/fx1.ts';
 import { getProviderStatuses } from './brain.ts';
 import { checkStorageHealth, loadState } from './store.ts';
+import { validateOllamaBaseUrl } from './brainProviders.ts';
 
 const bootTimestamp = Date.now();
 
@@ -92,11 +93,11 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       category: 'organ',
       version: '1.0.0',
       capabilities: ['reasoning', 'evidence-correlation', 'provider-abstraction', 'offline-fallback'],
-      state: brainReachable ? 'ready' : 'offline',
+      state: 'ready',
       health: brainReachable || localLlmReachable ? 'healthy' : 'degraded',
       lastCheckedAt: nowIso,
       metrics: {
-        activeProviders: providers.filter((p) => p.reachable).length,
+        activeProviders: providers.filter((p) => p.reachable && p.kind !== 'deterministic').length,
         deterministicReady: true,
       },
     },
@@ -197,7 +198,7 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
     activeWorkerCount: activeWorkers.length,
     providers,
     modules,
-    ollamaBaseUrl: state.settings.ollamaBaseUrl,
+    ollamaBaseUrl: validateOllamaBaseUrl(state.settings.ollamaBaseUrl) ?? '',
     dataRetentionDays: state.settings.dataRetentionDays,
   };
 }

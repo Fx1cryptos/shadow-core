@@ -97,7 +97,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
             >
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} {p.reachable ? '(Ready)' : '(Standby)'}
+                  {p.name} {p.reachable ? '(Verified)' : p.availability === 'unverified' ? '(Configured; unverified)' : '(Unavailable)'}
                 </option>
               ))}
             </select>
@@ -229,7 +229,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
         <div className="rounded-xl border border-slate-800 bg-[#121821] p-5">
           <h3 className="text-sm font-semibold text-slate-100">AI Provider Abstraction Layer</h3>
           <p className="mt-1 text-xs text-slate-400">
-            Live availability based on server configuration and internet reachability.
+            Local reachability is probed; cloud providers stay unverified until a real request succeeds.
           </p>
           <div className="mt-4 divide-y divide-slate-800/80">
             {providers.map((p) => (
@@ -243,7 +243,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
                     p.reachable ? 'text-emerald-400' : 'text-slate-500'
                   }`}
                 >
-                  {p.reachable ? 'Ready' : 'Standby'}
+                  {p.reachable ? 'Verified' : p.availability === 'unverified' ? 'Unverified' : 'Unavailable'}
                 </span>
               </div>
             ))}

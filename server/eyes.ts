@@ -15,7 +15,6 @@ function getGeminiClient(): GoogleGenAI | null {
     },
   });
 }
-
 function extractIndicatorsFromText(text: string): EvidenceItem['extractedIndicators'] {
   const ips = [...new Set(text.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [])].slice(0, 25);
   const domains = [
@@ -125,7 +124,7 @@ export async function analyzeVisualOrDocumentEvidence(params: {
         if (params.base64Data && params.mimeType.startsWith('image/')) {
           const cleanB64 = params.base64Data.replace(/^data:[^;]+;base64,/, '');
           const response = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-3.8-flash',
             contents: {
               parts: [
                 { inlineData: { mimeType: params.mimeType, data: cleanB64 } },
@@ -139,7 +138,7 @@ export async function analyzeVisualOrDocumentEvidence(params: {
           providerUsed = 'gemini';
         } else if (params.textContent) {
           const response = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-3.8-flash',
             contents: `${userQuestion}\n\nDocument excerpt:\n${params.textContent.slice(0, 12000)}`,
           });
           aiAnalysis = response.text || undefined;
