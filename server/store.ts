@@ -113,21 +113,11 @@ export interface FX1PersistedState {
   };
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.fx1-data');
+const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
 const PROCESS_LOCK_DIR = path.join(DATA_DIR, '.shadowcore-process-lock');
 const INITIAL_ADMIN_CLAIM_FILE = path.join(DATA_DIR, '.initial-admin-claimed');
-const WINDOWS_DURABLE_REPLACE_SCRIPT = [
-  "$ErrorActionPreference = 'Stop'",
-  "$source = 'using System.Runtime.InteropServices; public static class Fx1DurableStateMove { [DllImport(\"kernel32.dll\", EntryPoint=\"MoveFileExW\", CharSet=CharSet.Unicode, SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool MoveFileEx(string existingFileName, string newFileName, int flags); }'",
-  'Add-Type -TypeDefinition $source',
-  "$sourcePath = [Environment]::GetEnvironmentVariable('FX1_STATE_TEMP')",
-  "$targetPath = [Environment]::GetEnvironmentVariable('FX1_STATE_TARGET')",
-  'if ([string]::IsNullOrWhiteSpace($sourcePath) -or [string]::IsNullOrWhiteSpace($targetPath)) { exit 2 }',
-  'if (![Fx1DurableStateMove]::MoveFileEx($sourcePath, $targetPath, 9)) { exit 1 }',
-].join('\n');
-
 const DEFAULT_STATE: FX1PersistedState = {
   version: 1,
   operators: [],
@@ -157,8 +147,8 @@ const DEFAULT_STATE: FX1PersistedState = {
 };
 
 export class PersistentStateError extends Error {
-  constructor() {
-    super('Persisted application state is unavailable or invalid.');
+  constructor(options?: ErrorOptions) {
+    super('Persisted application state is unavailable or invalid.', options);
     this.name = 'PersistentStateError';
   }
 }
@@ -462,37 +452,26 @@ function ensureDataDir(): void {
 
 function replaceStateFileDurably(temporaryFile: string): void {
   if (process.platform === 'win32') {
-    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
-    if (!systemRoot) throw new Error('Windows system path is unavailable for durable state replacement.');
-    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const encodedScript = Buffer.from(WINDOWS_DURABLE_REPLACE_SCRIPT, 'utf16le').toString('base64');
-    const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript], {
-      cwd: DATA_DIR,
+    // MoveFileExW performs the required atomic replace on Windows. Passing
+    // UTF-8 paths as Base64 avoids quoting/escaping paths from the workspace.
+    const source = Buffer.from(temporaryFile, 'utf8').toString('base64');
+    const destination = Buffer.from(STATE_FILE, 'utf8').toString('base64');
+    const script = `$src=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${source}')); $dst=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${destination}')); Add-Type -TypeDefinition 'using System.ComponentModel; using System.Runtime.InteropServices; public static class Fx1AtomicReplace { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool MoveFileEx(string a,string b,int flags); }'; if (-not [Fx1AtomicReplace]::MoveFileEx($src,$dst,9)) { throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }`;
+    const encodedScript = Buffer.from(script, 'utf16le').toString('base64');
+    const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript], {
       windowsHide: true,
-      timeout: 15_000,
       encoding: 'utf8',
-      maxBuffer: 64 * 1024,
-      env: {
-        SystemRoot: systemRoot,
-        WINDIR: systemRoot,
-        TEMP: process.env.TEMP,
-        TMP: process.env.TMP,
-        FX1_STATE_TEMP: temporaryFile,
-        FX1_STATE_TARGET: STATE_FILE,
-      },
+      timeout: 30_000,
     });
-    if (result.error || result.status !== 0) {
-      throw new Error('Windows write-through state replacement failed.');
+    if (result.error || result.status !== 0) throw result.error ?? new Error('Atomic state replacement failed on Windows.');
+  } else {
+    fs.renameSync(temporaryFile, STATE_FILE);
+    const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
+    try {
+      fs.fsyncSync(directoryDescriptor);
+    } finally {
+      fs.closeSync(directoryDescriptor);
     }
-    return;
-  }
-
-  fs.renameSync(temporaryFile, STATE_FILE);
-  const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
-  try {
-    fs.fsyncSync(directoryDescriptor);
-  } finally {
-    fs.closeSync(directoryDescriptor);
   }
 }
 
@@ -552,9 +531,9 @@ export function loadState(): FX1PersistedState {
     try {
       if (!readExistingState()) throw new PersistentStateError();
       return stateCache;
-    } catch {
+    } catch (error) {
       stateCache = null;
-      throw new PersistentStateError();
+      throw new PersistentStateError({ cause: error });
     }
   }
   const existing = readExistingState();
@@ -587,18 +566,18 @@ export function saveState(next: FX1PersistedState): void {
     replaceStateFileDurably(tmpFile);
     temporaryFileExists = false;
     stateCache = validatedNext;
-  } catch {
+  } catch (error) {
     stateCache = null;
     if (temporaryFileExists) {
       try {
         fs.unlinkSync(tmpFile);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-          throw new PersistentStateError();
+          throw new PersistentStateError({ cause: error });
         }
       }
     }
-    throw new PersistentStateError();
+    throw new PersistentStateError({ cause: error });
   }
 }
 

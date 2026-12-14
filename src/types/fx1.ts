@@ -41,6 +41,7 @@ export interface ProviderStatus {
   name: string;
   kind: 'cloud' | 'local' | 'deterministic';
   configured: boolean;
+  availability: 'verified' | 'unverified' | 'unavailable';
   reachable: boolean;
   activeModel: string;
   note: string;
@@ -267,6 +268,10 @@ export interface AuditLogEntry {
   timestamp: string;
   actor: string;
   role: string;
+  actorType?: 'human' | 'service' | 'system';
+  serviceId?: string;
+  serviceKeyId?: string;
+  initiatedByOperatorId?: string;
   action: string;
   target?: string;
   outcome: 'allowed' | 'denied' | 'success' | 'error';

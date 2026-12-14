@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { GoogleGenAI } from '@google/genai';
+import type { ProviderStatus } from '../src/types/fx1.ts';
+import { selectBrainProvider } from './brain.ts';
+import {
+  BrainProviderError,
+  BRAIN_PROVIDER_TIMEOUT_MS,
+  requestBrainProvider,
+  validateOllamaBaseUrl,
+  withDeterministicFallback,
+} from './brainProviders.ts';
+
+function provider(id: ProviderStatus['id']): ProviderStatus {
+  return {
+    id,
+    name: id,
+    kind: id === 'ollama' ? 'local' : 'cloud',
+    configured: true,
+    availability: 'unverified',
+    reachable: false,
+    activeModel: `test-${id}-model`,
+    note: 'synthetic test provider',
+  };
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+test('provider HTTP adapters validate successful payloads and use mocked fetch', async (t) => {
+  const originalOpenAIKey = process.env.OPENAI_API_KEY;
+  const originalAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  const originalCerebrasKey = process.env.CEREBRAS_API_KEY;
+  process.env.OPENAI_API_KEY = 'test-openai-key';
+  process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
+  process.env.CEREBRAS_API_KEY = 'test-cerebras-key';
+  t.after(() => {
+    if (originalOpenAIKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalOpenAIKey;
+    if (originalAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalAnthropicKey;
+    if (originalCerebrasKey === undefined) delete process.env.CEREBRAS_API_KEY;
+    else process.env.CEREBRAS_API_KEY = originalCerebrasKey;
+  });
+
+  const cases: Array<{ id: ProviderStatus['id']; payload: unknown; expected: string; url: string }> = [
+    { id: 'openai', payload: { choices: [{ message: { content: 'OpenAI test answer' } }] }, expected: 'OpenAI test answer', url: 'https://api.openai.com/v1/chat/completions' },
+    { id: 'anthropic', payload: { content: [{ type: 'text', text: 'Anthropic test answer' }] }, expected: 'Anthropic test answer', url: 'https://api.anthropic.com/v1/messages' },
+    { id: 'cerebras', payload: { choices: [{ message: { content: 'Cerebras test answer' } }] }, expected: 'Cerebras test answer', url: 'https://api.cerebras.ai/v1/chat/completions' },
+    { id: 'ollama', payload: { message: { content: 'Ollama test answer' } }, expected: 'Ollama test answer', url: 'http://127.0.0.1:11434/api/chat' },
+  ];
+
+  for (const item of cases) {
+    await t.test(item.id, async () => {
+      let observedUrl = '';
+      const result = await requestBrainProvider(
+        provider(item.id), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+        { fetcher: async (input) => { observedUrl = String(input); return jsonResponse(item.payload); } },
+      );
+      assert.equal(observedUrl, item.url);
+      assert.equal(result.content, item.expected);
+    });
+  }
+});
+
+test('Gemini uses a cancellable request and validates structured output', async () => {
+  let passedSignal: AbortSignal | undefined;
+  const geminiClient = {
+    models: {
+      generateContent: async (request: { config?: { abortSignal?: AbortSignal } }) => {
+        passedSignal = request.config?.abortSignal;
+        return { text: JSON.stringify({ answer: 'Gemini test answer', inconsistencies: [], nextSteps: [] }) };
+      },
+    },
+  } as unknown as Pick<GoogleGenAI, 'models'>;
+  const result = await requestBrainProvider(
+    provider('gemini'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+    { geminiClient },
+  );
+  assert.equal(result.structured?.answer, 'Gemini test answer');
+  assert.ok(passedSignal);
+});
+
+test('Ollama configuration is restricted to loopback HTTP without embedded credentials', () => {
+  assert.equal(validateOllamaBaseUrl('http://127.0.0.1:11434'), 'http://127.0.0.1:11434');
+  assert.equal(validateOllamaBaseUrl('http://localhost:11434/'), 'http://localhost:11434');
+  assert.equal(validateOllamaBaseUrl('https://127.0.0.1:11434'), null);
+  assert.equal(validateOllamaBaseUrl('http://192.168.1.20:11434'), null);
+  assert.equal(validateOllamaBaseUrl('http://user:pass@127.0.0.1:11434'), null);
+  assert.equal(validateOllamaBaseUrl('http://127.0.0.1:11434/path'), null);
+});
+
+test('an unavailable explicit provider never silently routes to a different provider', () => {
+  const statuses = [
+    { ...provider('ollama'), kind: 'local' as const, availability: 'unavailable' as const, reachable: false },
+    { ...provider('openai'), availability: 'unverified' as const, reachable: false },
+    { ...provider('deterministic'), kind: 'deterministic' as const, availability: 'verified' as const, reachable: true },
+  ];
+  assert.equal(selectBrainProvider(statuses, 'ollama', true).id, 'deterministic');
+  assert.equal(selectBrainProvider(statuses, undefined, true).id, 'openai');
+});
+
+test('malformed provider responses are protocol failures and do not reveal response content', async (t) => {
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'synthetic-secret';
+  t.after(() => originalKey === undefined ? delete process.env.OPENAI_API_KEY : process.env.OPENAI_API_KEY = originalKey);
+  await assert.rejects(
+    requestBrainProvider(
+      provider('openai'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+      { fetcher: async () => jsonResponse({ choices: [{ message: { content: '' } }] }) },
+    ),
+    (error: unknown) => error instanceof BrainProviderError && error.kind === 'protocol' &&
+      !error.message.includes('synthetic') && !error.message.includes('secret'),
+  );
+});
+
+test('provider request deadline aborts the operation and reports a timeout', async (t) => {
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'synthetic-test-key';
+  t.after(() => originalKey === undefined ? delete process.env.OPENAI_API_KEY : process.env.OPENAI_API_KEY = originalKey);
+  let observedAbort = false;
+  const request = requestBrainProvider(
+    provider('openai'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+    {
+      timeoutMs: 15,
+      fetcher: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          observedAbort = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      }),
+    },
+  );
+  await assert.rejects(request, (error: unknown) => error instanceof BrainProviderError && error.kind === 'timeout');
+  assert.equal(observedAbort, true);
+  assert.equal(BRAIN_PROVIDER_TIMEOUT_MS, 15_000);
+});
+
+test('caller cancellation aborts the provider and cannot fall back', async (t) => {
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'synthetic-test-key';
+  t.after(() => originalKey === undefined ? delete process.env.OPENAI_API_KEY : process.env.OPENAI_API_KEY = originalKey);
+  const caller = new AbortController();
+  let observedAbort = false;
+  const request = requestBrainProvider(
+    provider('openai'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+    {
+      signal: caller.signal,
+      fetcher: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          observedAbort = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      }),
+    },
+  );
+  caller.abort();
+  let fallbackCalls = 0;
+  await assert.rejects(
+    withDeterministicFallback(caller.signal, () => request, () => { fallbackCalls += 1; throw new Error('fallback must not run'); }),
+    (error: unknown) => error instanceof BrainProviderError && error.kind === 'cancelled',
+  );
+  assert.equal(observedAbort, true);
+  assert.equal(fallbackCalls, 0);
+});
+
+test('provider failure uses deterministic fallback and a later recovered response is returned', async (t) => {
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'synthetic-test-key';
+  t.after(() => originalKey === undefined ? delete process.env.OPENAI_API_KEY : process.env.OPENAI_API_KEY = originalKey);
+  let fallbackCalls = 0;
+  const first = await withDeterministicFallback<string>(
+    undefined,
+    () => requestBrainProvider(
+      provider('openai'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+      { fetcher: async () => jsonResponse({}, 503) },
+    ).then((result) => result.content),
+    () => { fallbackCalls += 1; return 'deterministic'; },
+  );
+  const second = await withDeterministicFallback<string>(
+    undefined,
+    () => requestBrainProvider(
+      provider('openai'), 'synthetic prompt', 'synthetic system', 'http://127.0.0.1:11434',
+      { fetcher: async () => jsonResponse({ choices: [{ message: { content: 'provider response' } }] }) },
+    ).then((result) => result.content),
+    () => { fallbackCalls += 1; return 'deterministic'; },
+  );
+  assert.equal(first, 'deterministic');
+  assert.equal(second, 'provider response');
+  assert.equal(fallbackCalls, 1);
+});

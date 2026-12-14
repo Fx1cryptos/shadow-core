@@ -1,0 +1,132 @@
+import type { Express, Request, Response } from 'express';
+import type { AIProviderId } from '../src/types/fx1.ts';
+import { queryBrain } from './brain.ts';
+import {
+  isNeonUnavailable,
+  LearningRequestError,
+  loadApprovedKnowledge,
+  saveBrainInteraction,
+  type AccountTransactionRunner,
+  type DeviceCredential,
+} from './learning.ts';
+import { checkInternetConnectivity } from './heart.ts';
+import {
+  requireServiceAuth,
+  type AuthenticatedServiceRequest,
+  type ServiceAuthTimingObserver,
+} from './serviceAuth.ts';
+
+const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
+const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
+
+export interface WhiteHackerBrainRouteDependencies {
+  queryBrain?: typeof queryBrain;
+  checkInternetConnectivity?: typeof checkInternetConnectivity;
+  runAccountTransaction?: AccountTransactionRunner;
+  serviceAuthTimingObserver?: ServiceAuthTimingObserver;
+}
+
+function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknown> {
+  return typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
+    ? req.body as Record<string, unknown>
+    : {};
+}
+
+function serviceDeviceCredential(body: Record<string, unknown>): DeviceCredential {
+  return {
+    accountId: typeof body.accountId === 'string' ? body.accountId : '',
+    deviceId: typeof body.deviceId === 'string' ? body.deviceId : '',
+    deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : '',
+  };
+}
+
+function stringField(body: Record<string, unknown>, field: string): string {
+  return typeof body[field] === 'string' ? body[field] as string : '';
+}
+
+function sendBrainLearningError(res: Response, error: unknown): void {
+  if (error instanceof LearningRequestError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (isNeonUnavailable(error)) {
+    res.status(503).json({ error: 'Neon learning storage is not configured or available.' });
+    return;
+  }
+  console.error('SHADOWCORE learning request failed; private details withheld.');
+  res.status(503).json({ error: 'Learning service is temporarily unavailable.' });
+}
+
+export function registerWhiteHackerBrainRoute(
+  app: Pick<Express, 'post'>,
+  dependencies: WhiteHackerBrainRouteDependencies = {},
+): void {
+  const runBrain = dependencies.queryBrain ?? queryBrain;
+  const checkConnectivity = dependencies.checkInternetConnectivity ?? checkInternetConnectivity;
+
+  app.post(
+    BRAIN_PATH,
+    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
+    async (req: Request, res: Response) => {
+    const serviceRequest = req as AuthenticatedServiceRequest;
+    const body = servicePayload(serviceRequest);
+    const credential = serviceDeviceCredential(body);
+    const prompt = stringField(body, 'prompt').trim();
+    if (!prompt || prompt.length > 12_000) {
+      res.status(400).json({ error: 'Prompt must contain between 1 and 12000 characters.' });
+      return;
+    }
+    const preferredProvider = typeof body.preferredProvider === 'string' &&
+      AI_PROVIDER_IDS.includes(body.preferredProvider as AIProviderId)
+      ? body.preferredProvider as AIProviderId
+      : undefined;
+    if (body.preferredProvider !== undefined && !preferredProvider) {
+      res.status(400).json({ error: 'AI provider is not supported.' });
+      return;
+    }
+    const requestId = typeof body.requestId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
+      ? body.requestId
+      : '';
+    if (!requestId) {
+      res.status(400).json({ error: 'A valid requestId is required.' });
+      return;
+    }
+
+    const providerController = new AbortController();
+    const abortOnRequestClose = () => {
+      if (!res.writableEnded) providerController.abort();
+    };
+    const abortOnRequestAborted = () => providerController.abort();
+    req.once('aborted', abortOnRequestAborted);
+    res.once('close', abortOnRequestClose);
+    if (req.aborted || res.destroyed) providerController.abort();
+    try {
+      const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
+      if (providerController.signal.aborted) return;
+      const result = await runBrain({
+        prompt,
+        preferredProvider,
+        internetConnected: await checkConnectivity(false),
+        operatorId: credential.accountId,
+        learningContext,
+        signal: providerController.signal,
+      });
+      if (providerController.signal.aborted) return;
+      const interactionId = await saveBrainInteraction(credential, {
+        prompt,
+        answer: result.content,
+        provider: result.providerUsed || 'deterministic',
+        model: result.modelUsed || 'unknown',
+        requestId,
+      }, dependencies.runAccountTransaction);
+      res.json({ interactionId, requestId, message: result });
+    } catch (error) {
+      if (!providerController.signal.aborted) sendBrainLearningError(res, error);
+    } finally {
+      req.off('aborted', abortOnRequestAborted);
+      res.off('close', abortOnRequestClose);
+    }
+    },
+  );
+}

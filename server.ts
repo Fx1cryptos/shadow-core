@@ -24,12 +24,10 @@ import {
   createLearningRecord,
   isNeonUnavailable,
   LearningRequestError,
-  loadApprovedKnowledge,
   loadLearningSnapshot,
   registerDevice,
   revokeDevice,
   reviewLearningRecord,
-  saveBrainInteraction,
   submitFeedback,
   type DeviceCredential,
   type LearningKind,
@@ -104,9 +102,10 @@ import {
   revokeWhiteHackerService,
   type AuthenticatedServiceRequest,
 } from './server/serviceAuth.ts';
+import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
+import { validateOllamaBaseUrl } from './server/brainProviders.ts';
 
 const PORT = 3000;
-const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
 
 function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknown> {
   return typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
@@ -435,46 +434,7 @@ async function startServer() {
     }
   );
 
-  app.post(
-    '/api/integrations/white-hacker/v1/brain/query',
-    requireServiceAuth('brain:query'),
-    async (req: AuthenticatedServiceRequest, res) => {
-      const body = servicePayload(req);
-      const credential = serviceDeviceCredential(body);
-      const prompt = stringField(body, 'prompt').trim();
-      if (!prompt || prompt.length > 12_000) {
-        res.status(400).json({ error: 'Prompt must contain between 1 and 12000 characters.' });
-        return;
-      }
-      const preferredProvider = typeof body.preferredProvider === 'string' &&
-        AI_PROVIDER_IDS.includes(body.preferredProvider as AIProviderId)
-        ? body.preferredProvider as AIProviderId
-        : undefined;
-      if (body.preferredProvider !== undefined && !preferredProvider) {
-        res.status(400).json({ error: 'AI provider is not supported.' });
-        return;
-      }
-      try {
-        const learningContext = await loadApprovedKnowledge(credential);
-        const result = await queryBrain({
-          prompt,
-          preferredProvider,
-          internetConnected: await checkInternetConnectivity(false),
-          operatorId: credential.accountId,
-          learningContext,
-        });
-        const interactionId = await saveBrainInteraction(credential, {
-          prompt,
-          answer: result.content,
-          provider: result.providerUsed || 'deterministic',
-          model: result.modelUsed || 'unknown',
-        });
-        res.json({ interactionId, message: result });
-      } catch (error) {
-        sendLearningError(res, error);
-      }
-    }
-  );
+  registerWhiteHackerBrainRoute(app);
 
   app.post(
     '/api/settings/service-integrations/white-hacker/keys',
@@ -1426,19 +1386,30 @@ async function startServer() {
     if (isAuthConfigured().hasEnvPasscode) {
       operators.push({ id: 'env-admin', username: 'Environment admin', role: 'admin', createdAt: new Date(0).toISOString() });
     }
-    res.json({ settings: state.settings, operators, ...(req.operator?.role === 'admin' ? {
+    res.json({ settings: {
+      ...state.settings,
+      ollamaBaseUrl: validateOllamaBaseUrl(state.settings.ollamaBaseUrl) ?? '',
+    }, operators, ...(req.operator?.role === 'admin' ? {
       cameraSites: state.cameraSites,
       cameraSiteGrantEvents: state.cameraSiteGrantEvents,
     } : {}) });
   });
 
   app.patch('/api/settings', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    let normalizedOllamaBaseUrl: string | undefined;
+    if (typeof req.body?.ollamaBaseUrl === 'string' && req.body.ollamaBaseUrl.trim()) {
+      normalizedOllamaBaseUrl = validateOllamaBaseUrl(req.body.ollamaBaseUrl.trim()) ?? undefined;
+      if (!normalizedOllamaBaseUrl) {
+        res.status(400).json({ error: 'Ollama must use a loopback HTTP URL without credentials or query parameters.' });
+        return;
+      }
+    }
     updateState((draft) => {
       if (typeof req.body?.airGapForced === 'boolean') {
         draft.settings.airGapForced = req.body.airGapForced;
       }
-      if (typeof req.body?.ollamaBaseUrl === 'string' && req.body.ollamaBaseUrl.trim()) {
-        draft.settings.ollamaBaseUrl = req.body.ollamaBaseUrl.trim();
+      if (normalizedOllamaBaseUrl) {
+        draft.settings.ollamaBaseUrl = normalizedOllamaBaseUrl;
       }
       if (typeof req.body?.ollamaModel === 'string' && req.body.ollamaModel.trim()) {
         draft.settings.ollamaModel = req.body.ollamaModel.trim();
