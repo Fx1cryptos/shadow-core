@@ -22,11 +22,13 @@ import type {
 import { queryBrain } from './server/brain.ts';
 import {
   createLearningRecord,
+  enrollDevice,
   isNeonUnavailable,
   LearningRequestError,
+  loadAccountDevices,
   loadLearningSnapshot,
-  registerDevice,
   revokeDevice,
+  rotateDeviceToken,
   reviewLearningRecord,
   deleteLearningRecord,
   submitFeedback,
@@ -105,6 +107,7 @@ import {
 } from './server/serviceAuth.ts';
 import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
 import { validateOllamaBaseUrl } from './server/brainProviders.ts';
+import { isDeviceProfile } from './server/deviceIdentity.ts';
 
 const PORT = 3000;
 
@@ -355,32 +358,6 @@ async function startServer() {
   );
 
   app.post(
-    '/api/integrations/white-hacker/v1/learning/devices/register',
-    requireServiceAuth('devices:manage'),
-    (req: AuthenticatedServiceRequest, res) => {
-      const body = servicePayload(req);
-      void respondLearning(res, () => registerDevice({
-        accountId: stringField(body, 'accountId'),
-        deviceId: stringField(body, 'deviceId'),
-        deviceToken: stringField(body, 'deviceToken'),
-        label: stringField(body, 'label'),
-      }), 201);
-    }
-  );
-
-  app.post(
-    '/api/integrations/white-hacker/v1/learning/devices/revoke',
-    requireServiceAuth('devices:manage'),
-    (req: AuthenticatedServiceRequest, res) => {
-      const body = servicePayload(req);
-      void respondLearning(res, async () => {
-        await revokeDevice(serviceDeviceCredential(body), stringField(body, 'targetDeviceId'));
-        return { revoked: true };
-      });
-    }
-  );
-
-  app.post(
     '/api/integrations/white-hacker/v1/learning/records/lesson',
     requireServiceAuth('learning:write'),
     (req: AuthenticatedServiceRequest, res) => {
@@ -462,6 +439,102 @@ async function startServer() {
   );
 
   registerWhiteHackerBrainRoute(app);
+
+  app.get(
+    '/api/settings/learning/accounts/:accountId/devices',
+    requireAuth(['admin']),
+    (req: AuthenticatedRequest, res) => {
+      void respondLearning(res, async () => {
+        const devices = await loadAccountDevices(req.params.accountId || '');
+        appendAuditLog({
+          actor: req.operator!.username,
+          role: 'admin',
+          action: 'device:list',
+          outcome: 'success',
+          detail: `Listed ${devices.length} device(s) for account ${req.params.accountId}.`,
+        });
+        return { devices };
+      });
+    },
+  );
+
+  app.post(
+    '/api/settings/learning/accounts/:accountId/devices',
+    requireAuth(['admin']),
+    (req: AuthenticatedRequest, res) => {
+      if (!isDeviceProfile(req.body?.profile)) {
+        res.status(400).json({ error: 'A supported least-privilege device profile is required.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      void respondLearning(res, async () => {
+        const enrollment = await enrollDevice({
+          accountId: req.params.accountId || '',
+          label: stringField(req.body, 'label'),
+          profile: req.body.profile,
+          authorizedByOperatorId: req.operator!.id,
+        });
+        appendAuditLog({
+          actor: req.operator!.username,
+          role: 'admin',
+          action: 'device:enroll',
+          outcome: 'success',
+          target: enrollment.device.deviceId,
+          detail: `Authorized ${enrollment.device.profile} for account ${req.params.accountId}; credential expires ${enrollment.device.expiresAt}.`,
+        });
+        return { ...enrollment, oneTimeCredential: true };
+      }, 201);
+    },
+  );
+
+  app.post(
+    '/api/settings/learning/accounts/:accountId/devices/:deviceId/rotate',
+    requireAuth(['admin']),
+    (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      void respondLearning(res, async () => {
+        const rotated = await rotateDeviceToken({
+          accountId: req.params.accountId || '',
+          deviceId: req.params.deviceId || '',
+          authorizedByOperatorId: req.operator!.id,
+        });
+        appendAuditLog({
+          actor: req.operator!.username,
+          role: 'admin',
+          action: 'device:token_rotate',
+          outcome: 'success',
+          target: rotated.device.deviceId,
+          detail: `Rotated credential for ${rotated.device.profile}; new credential expires ${rotated.device.expiresAt}.`,
+        });
+        return { ...rotated, oneTimeCredential: true };
+      });
+    },
+  );
+
+  app.delete(
+    '/api/settings/learning/accounts/:accountId/devices/:deviceId',
+    requireAuth(['admin']),
+    (req: AuthenticatedRequest, res) => {
+      void respondLearning(res, async () => {
+        await revokeDevice({
+          accountId: req.params.accountId || '',
+          deviceId: req.params.deviceId || '',
+          authorizedByOperatorId: req.operator!.id,
+        });
+        appendAuditLog({
+          actor: req.operator!.username,
+          role: 'admin',
+          action: 'device:revoke',
+          outcome: 'success',
+          target: req.params.deviceId,
+          detail: `Revoked device access for account ${req.params.accountId}.`,
+        });
+        return { revoked: true };
+      });
+    },
+  );
 
   app.post(
     '/api/settings/service-integrations/white-hacker/keys',

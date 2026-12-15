@@ -23,7 +23,6 @@ const SERVICE_PERMISSIONS: ServicePermission[] = [
   'observations:write',
   'feedback:write',
   'devices:read',
-  'devices:manage',
   'brain:query',
 ];
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
@@ -241,7 +240,7 @@ export function requireServiceAuth(
       }
 
       const effectivePermissions = matchedKey.permissions.filter((permission) =>
-        service!.permissions.includes(permission)
+        SERVICE_PERMISSIONS.includes(permission) && service!.permissions.includes(permission)
       );
       if (!effectivePermissions.includes(requiredPermission)) {
         const auditStartedAt = performance.now();

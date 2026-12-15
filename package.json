@@ -8,7 +8,7 @@
     "start": "node server.ts --start-mode=production",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test server/security.test.ts server/serviceAuth.test.ts server/singleProcessLock.test.ts server/httpSecurity.test.ts server/startupConfig.test.ts server/store.test.ts server/eyesPrivacy.test.ts server/earsConsent.test.ts server/workers.test.ts server/neonStore.test.ts server/migrationRunner.test.ts server/learning.test.ts server/brainProviders.test.ts server/whiteHackerBrainRoute.test.ts src/lib/api.test.ts src/components/EarsPanel.test.ts",
+    "test": "tsx --test server/security.test.ts server/serviceAuth.test.ts server/singleProcessLock.test.ts server/httpSecurity.test.ts server/startupConfig.test.ts server/deviceIdentity.test.ts server/store.test.ts server/eyesPrivacy.test.ts server/earsConsent.test.ts server/workers.test.ts server/neonStore.test.ts server/migrationRunner.test.ts server/learning.test.ts server/brainProviders.test.ts server/whiteHackerBrainRoute.test.ts src/lib/api.test.ts src/components/EarsPanel.test.ts",
     "neon:migrate:dry-run": "tsx scripts/migrate.ts",
     "neon:migrate": "tsx scripts/migrate.ts --apply",
     "clean": "rm -rf dist server.js",

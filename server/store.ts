@@ -52,6 +52,8 @@ export type ServicePermission =
   | 'observations:write'
   | 'feedback:write'
   | 'devices:read'
+  // Retained only so older persisted integration state can be parsed. The
+  // service-auth policy never grants or honors this permission for enrollment.
   | 'devices:manage'
   | 'brain:query';
 

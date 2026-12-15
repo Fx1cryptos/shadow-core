@@ -149,10 +149,20 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       'observations:write',
       'feedback:write',
       'devices:read',
-      'devices:manage',
       'brain:query',
     ]);
     assert.ok(store.loadState().serviceReplayRecords.some((entry) => entry.nonce === valid.headers['x-fx1-nonce']));
+
+    const enrollmentPermissionRequest = signedRequest({ privateKey: pair.privateKey });
+    const enrollmentPermissionDenied = invoke(enrollmentPermissionRequest.request, 'devices:manage');
+    assert.equal(enrollmentPermissionDenied.statusCode, 403);
+    assert.equal(enrollmentPermissionDenied.nextCalled, false);
+    store.updateState((state) => {
+      const key = state.serviceIntegrations[0].keys.find((entry) => entry.id === 'key-current');
+      if (key && !key.permissions.includes('devices:manage')) key.permissions.push('devices:manage');
+    });
+    const legacyEnrollmentRequest = signedRequest({ privateKey: pair.privateKey });
+    assert.equal(invoke(legacyEnrollmentRequest.request, 'devices:manage').statusCode, 403);
 
     store.updateState((state) => {
       const key = state.serviceIntegrations[0].keys.find((entry) => entry.id === 'key-current');
@@ -170,7 +180,7 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       const key = state.serviceIntegrations[0].keys.find((entry) => entry.id === 'key-current');
       if (key) key.permissions = [
         'service:verify', 'service:status:read', 'learning:read', 'learning:write', 'learning:review',
-        'observations:write', 'feedback:write', 'devices:read', 'devices:manage', 'brain:query',
+        'observations:write', 'feedback:write', 'devices:read', 'brain:query',
       ];
     });
 

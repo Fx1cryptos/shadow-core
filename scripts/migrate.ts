@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { inspectNeonConfiguration, neonMigrationTarget, verifyNeonTarget } from '../server/neonStore.ts';
 import { withMigrationTransaction } from '../server/migrationRunner.ts';
 
-const MIGRATION_VERSIONS = ['001_learning', '002_memory_governance'] as const;
+const MIGRATION_VERSIONS = ['001_learning', '002_memory_governance', '003_device_identity'] as const;
 const APPLY_FLAG = '--apply';
 const RECOVERY_BRANCH_ID = 'br-weathered-firefly-bbpvp4pl';
 

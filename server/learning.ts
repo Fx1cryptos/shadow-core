@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { NeonStoreUnavailableError, withAccountTransaction } from './neonStore.ts';
+import {
+  deviceProfileAllows,
+  issueDeviceToken,
+  isDeviceProfile,
+  permissionsForDeviceProfile,
+  type DevicePermission,
+  type DeviceProfile,
+} from './deviceIdentity.ts';
 
 const DEVICE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -10,11 +18,11 @@ export type LearningKind = 'lesson' | 'correction' | 'observation' | 'instructio
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
-  readonly status: 400 | 401 | 404 | 409 | 413;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413;
 
   constructor(
     message: string,
-    status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 403 | 404 | 409 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';
@@ -56,6 +64,9 @@ export interface LearningRecord {
 export interface RegisteredDevice {
   deviceId: string;
   label: string;
+  profile: DeviceProfile | 'legacy';
+  permissions: DevicePermission[];
+  expiresAt: string;
   createdAt: string;
   lastSeenAt: string | null;
   revokedAt: string | null;
@@ -134,17 +145,21 @@ function tokenHash(token: string): string {
 async function authenticateDevice(
   client: PoolClient,
   credential: DeviceCredential,
+  permission: DevicePermission,
 ): Promise<void> {
   requireDeviceCredential(credential);
   const result = await client.query(
     `UPDATE fx1_devices
        SET last_seen_at = now()
      WHERE account_id = $1 AND device_id = $2
-       AND credential_hash = $3 AND revoked_at IS NULL
-     RETURNING device_id`,
+       AND credential_hash = $3 AND revoked_at IS NULL AND expires_at > now()
+     RETURNING profile`,
     [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken)],
   );
   if (!result.rowCount) throw new LearningRequestError('Registered device is invalid or revoked.', 401);
+  if (!deviceProfileAllows(result.rows[0].profile, permission)) {
+    throw new LearningRequestError('Device profile does not allow this operation.', 403);
+  }
 }
 
 function appendEvent(
@@ -291,51 +306,123 @@ export async function nextLearningVersion(
   return Number(previous.rows[0].version) + 1;
 }
 
-export async function registerDevice(params: {
+const DEVICE_CREDENTIAL_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const ACCOUNT_ID_PATTERN = /^fx1_[a-f0-9]{64}$/;
+
+function mapRegisteredDevice(row: Record<string, unknown>): RegisteredDevice {
+  const profile = isDeviceProfile(row.profile) ? row.profile : 'legacy';
+  return {
+    deviceId: String(row.device_id),
+    label: String(row.label),
+    profile,
+    permissions: isDeviceProfile(profile) ? [...permissionsForDeviceProfile(profile)] : [],
+    expiresAt: new Date(String(row.expires_at)).toISOString(),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    lastSeenAt: row.last_seen_at ? new Date(String(row.last_seen_at)).toISOString() : null,
+    revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+  };
+}
+
+export async function enrollDevice(params: {
   accountId: string;
-  deviceId: string;
-  deviceToken: string;
   label: string;
-}): Promise<RegisteredDevice> {
-  if (!isUuid(params.deviceId) || !DEVICE_TOKEN_PATTERN.test(params.deviceToken)) {
+  profile: DeviceProfile;
+  authorizedByOperatorId: string;
+}, runTransaction: AccountTransactionRunner = withAccountTransaction): Promise<{
+  device: RegisteredDevice;
+  deviceToken: string;
+}> {
+  if (!ACCOUNT_ID_PATTERN.test(params.accountId) || !isDeviceProfile(params.profile)) {
     throw new LearningRequestError('Device enrollment details are invalid.', 400);
   }
   const label = requiredText(params.label, 'Device name', 80);
-  return withAccountTransaction(params.accountId, async (client) => {
+  const deviceId = crypto.randomUUID();
+  const deviceToken = issueDeviceToken();
+  const expiresAt = new Date(Date.now() + DEVICE_CREDENTIAL_TTL_MS).toISOString();
+  const device = await runTransaction(params.accountId, async (client) => {
     const created = await client.query(
-      `INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING device_id, label, created_at, last_seen_at, revoked_at`,
-      [params.accountId, params.deviceId, label, tokenHash(params.deviceToken)],
+      `INSERT INTO fx1_devices (account_id, device_id, label, credential_hash, profile, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING device_id, label, profile, expires_at, created_at, last_seen_at, revoked_at`,
+      [params.accountId, deviceId, label, tokenHash(deviceToken), params.profile, expiresAt],
     );
-    await appendEvent(client, params.accountId, params.deviceId, 'device.registered');
-    const row = created.rows[0];
-    return {
-      deviceId: String(row.device_id),
-      label: String(row.label),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-      lastSeenAt: null,
-      revokedAt: null,
-    };
+    await appendEvent(client, params.accountId, deviceId, 'device.enrolled', {
+      profile: params.profile,
+      authorizedByOperatorId: requiredText(params.authorizedByOperatorId, 'Administrator', 128),
+      expiresAt,
+    });
+    return mapRegisteredDevice(created.rows[0]);
+  });
+  return { device, deviceToken };
+}
+
+export async function loadAccountDevices(
+  accountId: string,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
+): Promise<RegisteredDevice[]> {
+  if (!ACCOUNT_ID_PATTERN.test(accountId)) {
+    throw new LearningRequestError('Account identifier is invalid.', 400);
+  }
+  return runTransaction(accountId, async (client) => {
+    const result = await client.query(
+      `SELECT device_id, label, profile, expires_at, created_at, last_seen_at, revoked_at
+         FROM fx1_devices WHERE account_id = $1
+        ORDER BY created_at DESC LIMIT 100`,
+      [accountId],
+    );
+    return result.rows.map(mapRegisteredDevice);
   });
 }
 
-export async function revokeDevice(
-  credential: DeviceCredential,
-  targetDeviceId: string,
-): Promise<void> {
-  if (!isUuid(targetDeviceId)) throw new LearningRequestError('Device identifier is invalid.', 400);
-  await withAccountTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+export async function rotateDeviceToken(params: {
+  accountId: string;
+  deviceId: string;
+  authorizedByOperatorId: string;
+}, runTransaction: AccountTransactionRunner = withAccountTransaction): Promise<{
+  device: RegisteredDevice;
+  deviceToken: string;
+}> {
+  if (!ACCOUNT_ID_PATTERN.test(params.accountId) || !isUuid(params.deviceId)) {
+    throw new LearningRequestError('Device rotation request is invalid.', 400);
+  }
+  const deviceToken = issueDeviceToken();
+  const expiresAt = new Date(Date.now() + DEVICE_CREDENTIAL_TTL_MS).toISOString();
+  const device = await runTransaction(params.accountId, async (client) => {
+    const result = await client.query(
+      `UPDATE fx1_devices
+          SET credential_hash = $3, expires_at = $4, last_seen_at = NULL
+        WHERE account_id = $1 AND device_id = $2 AND revoked_at IS NULL
+        RETURNING device_id, label, profile, expires_at, created_at, last_seen_at, revoked_at`,
+      [params.accountId, params.deviceId, tokenHash(deviceToken), expiresAt],
+    );
+    if (!result.rowCount) throw new LearningRequestError('Active device not found.', 404);
+    await appendEvent(client, params.accountId, params.deviceId, 'device.token_rotated', {
+      authorizedByOperatorId: requiredText(params.authorizedByOperatorId, 'Administrator', 128),
+      expiresAt,
+    });
+    return mapRegisteredDevice(result.rows[0]);
+  });
+  return { device, deviceToken };
+}
+
+export async function revokeDevice(params: {
+  accountId: string;
+  deviceId: string;
+  authorizedByOperatorId: string;
+}, runTransaction: AccountTransactionRunner = withAccountTransaction): Promise<void> {
+  if (!ACCOUNT_ID_PATTERN.test(params.accountId) || !isUuid(params.deviceId)) {
+    throw new LearningRequestError('Device revocation request is invalid.', 400);
+  }
+  await runTransaction(params.accountId, async (client) => {
     const result = await client.query(
       `UPDATE fx1_devices SET revoked_at = now()
         WHERE account_id = $1 AND device_id = $2 AND revoked_at IS NULL
         RETURNING device_id`,
-      [credential.accountId, targetDeviceId],
+      [params.accountId, params.deviceId],
     );
     if (!result.rowCount) throw new LearningRequestError('Active device not found.', 404);
-    await appendEvent(client, credential.accountId, credential.deviceId, 'device.revoked', {
-      targetDeviceId,
+    await appendEvent(client, params.accountId, params.deviceId, 'device.revoked', {
+      authorizedByOperatorId: requiredText(params.authorizedByOperatorId, 'Administrator', 128),
     });
   });
 }
@@ -346,7 +433,7 @@ export async function createLearningRecord(
 ): Promise<LearningRecord> {
   const validated = validateCreateInput(input);
   return withAccountTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+    await authenticateDevice(client, credential, validated.kind === 'correction' ? 'learning:correct' : 'learning:propose');
     return insertLearningRecord(client, credential, validated);
   });
 }
@@ -355,12 +442,13 @@ export async function reviewLearningRecord(
   credential: DeviceCredential,
   recordId: string,
   decision: 'approve' | 'reject',
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningRecord> {
   if (!isUuid(recordId) || !['approve', 'reject'].includes(decision)) {
     throw new LearningRequestError('Knowledge review request is invalid.', 400);
   }
-  return withAccountTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+  return runTransaction(credential.accountId, async (client) => {
+    await authenticateDevice(client, credential, 'learning:review');
     const status: LearningStatus = decision === 'approve' ? 'approved' : 'rejected';
     const result = await client.query(
       `UPDATE fx1_learning_records
@@ -397,7 +485,7 @@ export async function submitFeedback(params: {
     : null;
 
   return withAccountTransaction(params.credential.accountId, async (client) => {
-    await authenticateDevice(client, params.credential);
+    await authenticateDevice(client, params.credential, correctionInput ? 'learning:correct' : 'learning:propose');
     const correction = correctionInput
       ? await insertLearningRecord(client, params.credential, correctionInput)
       : null;
@@ -420,14 +508,14 @@ export async function loadLearningSnapshot(
   credential: DeviceCredential,
 ): Promise<LearningSnapshot> {
   return withAccountTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+    await authenticateDevice(client, credential, 'learning:read');
     const records = await client.query(
       `SELECT * FROM fx1_learning_records
         WHERE account_id = $1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100`,
       [credential.accountId],
     );
     const devices = await client.query(
-      `SELECT device_id, label, created_at, last_seen_at, revoked_at
+      `SELECT device_id, label, profile, expires_at, created_at, last_seen_at, revoked_at
          FROM fx1_devices WHERE account_id = $1
         ORDER BY created_at DESC LIMIT 100`,
       [credential.accountId],
@@ -462,13 +550,7 @@ export async function loadLearningSnapshot(
     );
     return {
       records: records.rows.map(mapRecord),
-      devices: devices.rows.map((row) => ({
-        deviceId: String(row.device_id),
-        label: String(row.label),
-        createdAt: new Date(String(row.created_at)).toISOString(),
-        lastSeenAt: row.last_seen_at ? new Date(String(row.last_seen_at)).toISOString() : null,
-        revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
-      })),
+      devices: devices.rows.map(mapRegisteredDevice),
       events: events.rows.map((row) => ({
         eventId: String(row.event_id),
         action: String(row.action),
@@ -507,7 +589,7 @@ export async function loadApprovedKnowledge(
   runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<ApprovedKnowledge[]> {
   return runTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+    await authenticateDevice(client, credential, 'learning:read');
     const result = await client.query(
       `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind, category
          FROM fx1_learning_records
@@ -551,7 +633,7 @@ export async function deleteLearningRecord(
 ): Promise<void> {
   if (!isUuid(recordId)) throw new LearningRequestError('Knowledge record identifier is invalid.', 400);
   await runTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+    await authenticateDevice(client, credential, 'learning:delete');
     const result = await client.query(
       `UPDATE fx1_learning_records
           SET title = '[deleted]', content = '[deleted]', source_name = '[deleted]',
@@ -578,7 +660,7 @@ export async function saveBrainInteraction(
   const provider = requiredText(interaction.provider, 'Provider', 80);
   const model = requiredText(interaction.model, 'Model', 120);
   return runTransaction(credential.accountId, async (client) => {
-    await authenticateDevice(client, credential);
+    await authenticateDevice(client, credential, 'brain:query');
     const interactionId = crypto.randomUUID();
     await client.query(
       `INSERT INTO fx1_brain_interactions

@@ -23,7 +23,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
       transactionCalls += 1;
       return operation({
         query: async (sql: string) => sql.includes('UPDATE fx1_devices')
-          ? { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] }
+          ? { rowCount: 1, rows: [{ profile: 'windows_workstation' }] }
           : { rowCount: 0, rows: [] },
       } as unknown as PoolClient);
     }) as AccountTransactionRunner,
@@ -79,7 +79,7 @@ test('deterministic offline fallback is reported as unavailable and is not saved
     checkInternetConnectivity: async () => false,
     runAccountTransaction: (async (_accountId, operation) => operation({
       query: async (sql: string) => {
-        if (sql.includes('UPDATE fx1_devices')) return { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] };
+        if (sql.includes('UPDATE fx1_devices')) return { rowCount: 1, rows: [{ profile: 'windows_workstation' }] };
         if (sql.includes('INSERT INTO fx1_brain_interactions')) insertedInteraction = true;
         return { rowCount: 0, rows: [] };
       },
