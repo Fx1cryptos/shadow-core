@@ -2,6 +2,12 @@ import path from 'node:path';
 
 export type StartupMode = 'production' | 'development';
 
+export function resolveListenHost(mode: StartupMode): '127.0.0.1' | '0.0.0.0' {
+  // Production must stay behind a local TLS-terminating proxy or private ingress.
+  // Keep this policy explicit so container convenience cannot widen the listener.
+  return mode === 'production' ? '127.0.0.1' : '0.0.0.0';
+}
+
 export function assertStrongProductionSessionSecret(secret: string | undefined): void {
   const normalized = secret?.trim() || '';
   if (Buffer.byteLength(normalized, 'utf8') < 32) {

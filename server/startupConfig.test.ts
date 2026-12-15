@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { resolveStartupMode } from './startupConfig.ts';
+import { resolveListenHost, resolveStartupMode } from './startupConfig.ts';
 
 const productionArgs = ['--start-mode=production'];
 const developmentArgs = ['--start-mode=development'];
 const validProductionSecret = '0123456789abcdef0123456789abcdef';
 const validDataDirectory = path.resolve(process.cwd(), '.test-tmp', 'shadowcore-data');
+
+test('production listener stays on loopback while development remains reachable on the LAN', () => {
+  assert.equal(resolveListenHost('production'), '127.0.0.1');
+  assert.equal(resolveListenHost('development'), '0.0.0.0');
+});
 
 test('production startup fails when NODE_ENV is missing', () => {
   assert.throws(

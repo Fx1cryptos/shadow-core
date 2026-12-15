@@ -77,7 +77,7 @@ import {
   signSessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
-import { resolveStartupMode } from './server/startupConfig.ts';
+import { resolveListenHost, resolveStartupMode } from './server/startupConfig.ts';
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
@@ -1580,7 +1580,7 @@ async function startServer() {
     }
   }
 
-  const listenHost = process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0';
+  const listenHost = resolveListenHost(startupMode);
   httpServer.listen(PORT, listenHost, () => {
     console.log(`[FX1] Living Intelligence Control Plane listening on ${listenHost}:${PORT}`);
   });
