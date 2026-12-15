@@ -66,3 +66,50 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   assert.equal(transactionCalls, 1);
   assert.equal(response.jsonCalls, 0);
 });
+
+test('deterministic offline fallback is reported as unavailable and is not saved as an AI answer', async () => {
+  const handlers: Array<(...args: any[]) => unknown> = [];
+  let insertedInteraction = false;
+  registerWhiteHackerBrainRoute({
+    post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
+      handlers.push(...routeHandlers);
+      return undefined as never;
+    },
+  } as never, {
+    checkInternetConnectivity: async () => false,
+    runAccountTransaction: (async (_accountId, operation) => operation({
+      query: async (sql: string) => {
+        if (sql.includes('UPDATE fx1_devices')) return { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] };
+        if (sql.includes('INSERT INTO fx1_brain_interactions')) insertedInteraction = true;
+        return { rowCount: 0, rows: [] };
+      },
+    } as unknown as PoolClient)) as AccountTransactionRunner,
+    queryBrain: async () => ({
+      content: 'Deterministic fallback text', providerUsed: 'deterministic', modelUsed: 'offline',
+      offlineFallback: true, inconsistencies: [], nextSteps: [], proposals: [],
+    }),
+  });
+
+  const request = Object.assign(new EventEmitter(), {
+    aborted: false,
+    body: {
+      accountId: `fx1_${'a'.repeat(64)}`,
+      deviceId: '123e4567-e89b-42d3-a456-426614174000',
+      deviceToken: 'A'.repeat(43),
+      requestId: '123e4567-e89b-42d3-a456-426614174001',
+      prompt: 'synthetic provider-unavailable check',
+    },
+  }) as Request;
+  const responseState: { statusCode: number; body?: unknown } = { statusCode: 200 };
+  const response = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    status(code: number) { responseState.statusCode = code; return this; },
+    json(body: unknown) { responseState.body = body; return this; },
+  }) as unknown as Response;
+  const handler = handlers[1] as (req: Request, res: Response, next: (error?: unknown) => void) => Promise<void>;
+  await handler(request, response, (error) => { if (error) throw error; });
+  assert.equal(responseState.statusCode, 503);
+  assert.deepEqual(responseState.body, { error: 'No generative AI provider is currently available.' });
+  assert.equal(insertedInteraction, false);
+});

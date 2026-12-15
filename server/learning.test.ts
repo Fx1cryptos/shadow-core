@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PoolClient } from 'pg';
-import { LearningRequestError, nextLearningVersion } from './learning.ts';
+import { LearningRequestError, loadApprovedKnowledge, nextLearningVersion } from './learning.ts';
+import type { AccountTransactionRunner } from './learning.ts';
 
 function fakeClient(previousRows: Array<Record<string, unknown>>, childRows: Array<Record<string, unknown>>) {
   const statements: string[] = [];
@@ -36,4 +37,24 @@ test('learning revisions reject missing or unapproved predecessors', async () =>
   const proposed = fakeClient([{ version: 1, status: 'proposed' }], []);
   await assert.rejects(nextLearningVersion(proposed.client, 'fx1_test', 'record-1'),
     (error: unknown) => error instanceof LearningRequestError && error.status === 409);
+});
+
+test('approved knowledge retrieval omits a predecessor only after its successor is approved', async () => {
+  const statements: string[] = [];
+  const runner = (async (_accountId, operation) => operation({
+    query: async (sql: string) => {
+      statements.push(sql);
+      return sql.includes('UPDATE fx1_devices')
+        ? { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] }
+        : { rowCount: 0, rows: [] };
+    },
+  } as unknown as PoolClient)) as AccountTransactionRunner;
+  await loadApprovedKnowledge({
+    accountId: 'fx1_test',
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    deviceToken: 'A'.repeat(43),
+  }, runner);
+  const retrieval = statements.find((sql) => sql.includes('SELECT record_id, title, content')) ?? '';
+  assert.match(retrieval, /account_id = \$1 AND status = 'approved'/);
+  assert.match(retrieval, /NOT EXISTS[\s\S]*successor\.supersedes_id = fx1_learning_records\.record_id[\s\S]*successor\.status = 'approved'/);
 });

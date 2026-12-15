@@ -498,6 +498,12 @@ export async function loadApprovedKnowledge(
       `SELECT record_id, title, content, source_name, source_sha256, confidence, version
          FROM fx1_learning_records
         WHERE account_id = $1 AND status = 'approved'
+          AND NOT EXISTS (
+            SELECT 1 FROM fx1_learning_records AS successor
+             WHERE successor.account_id = fx1_learning_records.account_id
+               AND successor.supersedes_id = fx1_learning_records.record_id
+               AND successor.status = 'approved'
+          )
         ORDER BY updated_at DESC LIMIT 20`,
       [credential.accountId],
     );

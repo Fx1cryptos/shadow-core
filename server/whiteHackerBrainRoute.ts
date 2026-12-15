@@ -113,6 +113,10 @@ export function registerWhiteHackerBrainRoute(
         signal: providerController.signal,
       });
       if (providerController.signal.aborted) return;
+      if (result.offlineFallback === true || result.providerUsed === 'deterministic') {
+        res.status(503).json({ error: 'No generative AI provider is currently available.' });
+        return;
+      }
       const interactionId = await saveBrainInteraction(credential, {
         prompt,
         answer: result.content,
