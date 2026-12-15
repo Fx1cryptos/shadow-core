@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PoolClient } from 'pg';
-import { LearningRequestError, loadApprovedKnowledge, nextLearningVersion } from './learning.ts';
+import { deleteLearningRecord, LearningRequestError, loadApprovedKnowledge, nextLearningVersion } from './learning.ts';
 import type { AccountTransactionRunner } from './learning.ts';
 
 function fakeClient(previousRows: Array<Record<string, unknown>>, childRows: Array<Record<string, unknown>>) {
@@ -57,4 +57,30 @@ test('approved knowledge retrieval omits a predecessor only after its successor 
   const retrieval = statements.find((sql) => sql.includes('SELECT record_id, title, content')) ?? '';
   assert.match(retrieval, /account_id = \$1 AND status = 'approved'/);
   assert.match(retrieval, /NOT EXISTS[\s\S]*successor\.supersedes_id = fx1_learning_records\.record_id[\s\S]*successor\.status = 'approved'/);
+});
+
+test('learning deletion erases content, scopes by account, and records a content-free audit event', async () => {
+  const statements: Array<{ sql: string; params: unknown[] }> = [];
+  const runner = (async (_accountId, operation) => operation({
+    query: async (sql: string, params: unknown[] = []) => {
+      statements.push({ sql, params });
+      if (sql.includes('UPDATE fx1_devices')) return { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] };
+      if (sql.includes('UPDATE fx1_learning_records')) return { rowCount: 1, rows: [{ source_sha256: 'a'.repeat(64) }] };
+      return { rowCount: 1, rows: [] };
+    },
+  } as unknown as PoolClient)) as AccountTransactionRunner;
+  const credential = {
+    accountId: `fx1_${'b'.repeat(64)}`,
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    deviceToken: 'A'.repeat(43),
+  };
+  await deleteLearningRecord(credential, '123e4567-e89b-42d3-a456-426614174001', runner);
+  const deletion = statements.find(({ sql }) => sql.includes('UPDATE fx1_learning_records'))!;
+  assert.match(deletion.sql, /WHERE account_id = \$1 AND record_id = \$2 AND deleted_at IS NULL/);
+  assert.match(deletion.sql, /content = '\[deleted\]'/);
+  const audit = statements.find(({ sql }) => sql.includes('INSERT INTO fx1_learning_events'))!;
+  const detail = JSON.parse(String(audit.params[5])) as Record<string, unknown>;
+  assert.equal(detail.recordId, '123e4567-e89b-42d3-a456-426614174001');
+  assert.equal(detail.sourceSha256, 'a'.repeat(64));
+  assert.equal('content' in detail, false);
 });

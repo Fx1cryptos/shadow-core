@@ -28,6 +28,7 @@ import {
   registerDevice,
   revokeDevice,
   reviewLearningRecord,
+  deleteLearningRecord,
   submitFeedback,
   type DeviceCredential,
   type LearningKind,
@@ -164,6 +165,7 @@ function createLearningInput(
   sourceName: string;
   uploaded: boolean;
   confidence: number;
+  category?: string;
   supersedesId?: string;
 } {
   return {
@@ -173,6 +175,7 @@ function createLearningInput(
     sourceName: stringField(body, 'sourceName'),
     uploaded: body.uploaded === true,
     confidence: numberField(body, 'confidence'),
+    ...(typeof body.category === 'string' ? { category: body.category } : {}),
     ...(typeof body.supersedesId === 'string' ? { supersedesId: body.supersedesId } : {}),
   };
 }
@@ -402,6 +405,18 @@ async function startServer() {
   );
 
   app.post(
+    '/api/integrations/white-hacker/v1/learning/records/instruction',
+    requireServiceAuth('learning:write'),
+    (req: AuthenticatedServiceRequest, res) => {
+      const body = servicePayload(req);
+      void respondLearning(res, () => createLearningRecord(
+        serviceDeviceCredential(body),
+        createLearningInput(body, 'instruction'),
+      ), 201);
+    }
+  );
+
+  app.post(
     '/api/integrations/white-hacker/v1/learning/feedback',
     requireServiceAuth('feedback:write'),
     (req: AuthenticatedServiceRequest, res) => {
@@ -431,6 +446,18 @@ async function startServer() {
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
       ));
+    }
+  );
+
+  app.post(
+    '/api/integrations/white-hacker/v1/learning/records/:recordId/delete',
+    requireServiceAuth('learning:review'),
+    (req: AuthenticatedServiceRequest, res) => {
+      const body = servicePayload(req);
+      void respondLearning(res, async () => {
+        await deleteLearningRecord(serviceDeviceCredential(body), req.params.recordId || stringField(body, 'recordId'));
+        return { deleted: true };
+      });
     }
   );
 

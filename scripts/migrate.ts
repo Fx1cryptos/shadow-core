@@ -4,19 +4,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectNeonConfiguration, neonMigrationTarget, verifyNeonTarget } from '../server/neonStore.ts';
 
-const MIGRATION_VERSION = '001_learning';
+const MIGRATION_VERSIONS = ['001_learning', '002_memory_governance'] as const;
 const APPLY_FLAG = '--apply';
 const RECOVERY_BRANCH_ID = 'br-weathered-firefly-bbpvp4pl';
 
 async function main(): Promise<void> {
   if (!process.argv.includes(APPLY_FLAG)) {
     if (!inspectNeonConfiguration().configured) {
-      console.log(`No database changes made. ${MIGRATION_VERSION} is not configured for the expected Neon target.`);
+      console.log(`No database changes made. ${MIGRATION_VERSIONS.join(', ')} are not configured for the expected Neon target.`);
       return;
     }
     const target = await verifyNeonTarget();
     console.log(target === 'verified'
-      ? `Target verified; no database changes made. Pass ${APPLY_FLAG} only after staging approval to apply ${MIGRATION_VERSION}.`
+      ? `Target verified; no database changes made. Pass ${APPLY_FLAG} only after staging approval to apply ${MIGRATION_VERSIONS.join(' then ')}.`
       : `Target verification ${target}; no database changes made.`);
     return;
   }
@@ -35,7 +35,6 @@ async function main(): Promise<void> {
   }
 
   const directory = path.dirname(fileURLToPath(import.meta.url));
-  const migration = await fs.readFile(path.join(directory, '..', 'server', 'migrations', `${MIGRATION_VERSION}.sql`), 'utf8');
   const { Pool } = await import('pg');
   const connectionString = process.env.FX1_NEON_DATABASE_URL;
   if (!connectionString) throw new Error('FX1_NEON_DATABASE_URL is not configured.');
@@ -49,26 +48,29 @@ async function main(): Promise<void> {
   try {
     const client = await pool.connect();
     try {
-      await client.query('BEGIN');
       await client.query(`
         CREATE TABLE IF NOT EXISTS fx1_schema_migrations (
           version text PRIMARY KEY,
           applied_at timestamptz NOT NULL DEFAULT now()
         )
       `);
-      const applied = await client.query(
-        'SELECT version FROM fx1_schema_migrations WHERE version = $1',
-        [MIGRATION_VERSION],
-      );
-      if (applied.rowCount) {
-        await client.query('ROLLBACK');
-        console.log(`${MIGRATION_VERSION} is already applied; no changes made.`);
-        return;
+      for (const version of MIGRATION_VERSIONS) {
+        const migration = await fs.readFile(path.join(directory, '..', 'server', 'migrations', `${version}.sql`), 'utf8');
+        await client.query('BEGIN');
+        const applied = await client.query(
+          'SELECT version FROM fx1_schema_migrations WHERE version = $1',
+          [version],
+        );
+        if (applied.rowCount) {
+          await client.query('ROLLBACK');
+          console.log(`${version} is already applied; no changes made.`);
+          continue;
+        }
+        await client.query(migration);
+        await client.query('INSERT INTO fx1_schema_migrations (version) VALUES ($1)', [version]);
+        await client.query('COMMIT');
+        console.log(`${version} applied to the configured Neon target.`);
       }
-      await client.query(migration);
-      await client.query('INSERT INTO fx1_schema_migrations (version) VALUES ($1)', [MIGRATION_VERSION]);
-      await client.query('COMMIT');
-      console.log(`${MIGRATION_VERSION} applied to the configured Neon target.`);
     } catch (error) {
       try {
         await client.query('ROLLBACK');
