@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectNeonConfiguration, neonMigrationTarget, verifyNeonTarget } from '../server/neonStore.ts';
+import { withMigrationTransaction } from '../server/migrationRunner.ts';
 
 const MIGRATION_VERSIONS = ['001_learning', '002_memory_governance'] as const;
 const APPLY_FLAG = '--apply';
@@ -48,36 +49,30 @@ async function main(): Promise<void> {
   try {
     const client = await pool.connect();
     try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS fx1_schema_migrations (
-          version text PRIMARY KEY,
-          applied_at timestamptz NOT NULL DEFAULT now()
-        )
-      `);
+      await withMigrationTransaction(client, async () => {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS fx1_schema_migrations (
+            version text PRIMARY KEY,
+            applied_at timestamptz NOT NULL DEFAULT now()
+          )
+        `);
+      });
       for (const version of MIGRATION_VERSIONS) {
         const migration = await fs.readFile(path.join(directory, '..', 'server', 'migrations', `${version}.sql`), 'utf8');
-        await client.query('BEGIN');
-        const applied = await client.query(
-          'SELECT version FROM fx1_schema_migrations WHERE version = $1',
-          [version],
-        );
-        if (applied.rowCount) {
-          await client.query('ROLLBACK');
-          console.log(`${version} is already applied; no changes made.`);
-          continue;
-        }
-        await client.query(migration);
-        await client.query('INSERT INTO fx1_schema_migrations (version) VALUES ($1)', [version]);
-        await client.query('COMMIT');
-        console.log(`${version} applied to the configured Neon target.`);
+        const appliedNow = await withMigrationTransaction(client, async () => {
+          const applied = await client.query(
+            'SELECT version FROM fx1_schema_migrations WHERE version = $1',
+            [version],
+          );
+          if (applied.rowCount) return false;
+          await client.query(migration);
+          await client.query('INSERT INTO fx1_schema_migrations (version) VALUES ($1)', [version]);
+          return true;
+        });
+        console.log(appliedNow
+          ? `${version} applied to the configured Neon target.`
+          : `${version} is already applied; no changes made.`);
       }
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], 'Migration failed and rollback could not be confirmed.');
-      }
-      throw error;
     } finally {
       client.release();
     }

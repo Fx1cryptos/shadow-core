@@ -6,8 +6,8 @@ Checked against official OpenCode documentation on 2026-12-15. OpenCode is a dev
 
 | Environment | Official path | Status here |
 |---|---|---|
-| Windows 10 x64 | Standalone Windows x64 CLI archive from [OpenCode docs](https://opencode.ai/docs/) | Not installed: the download attempt was interrupted and failed ZIP validation. |
-| Kali Linux WSL2 | Linux glibc V2 installer | Not verified: WSL enumeration returned `E_ACCESSDENIED`; Kali shell unavailable. |
+| Windows 10 x64 | Official standalone Windows x64 CLI | Host binary v2.5.1 was installed; its signature and SHA-256 were verified earlier. Recheck is blocked in this session by Windows access denial. Model connectivity is unverified. |
+| Kali Linux WSL2 | Linux glibc V2 installer | Owner reports Kali CLI v2.5.1 was installed and verified. This session could not recheck because WSL returned `E_ACCESSDENIED`. |
 | Android Termux | No official Termux CLI target is listed | Not supported/tested. Use the official Android companion app to connect to a computer. |
 | iPhone | Official [App Store app](https://apps.apple.com/us/app/opencode/id6788226734) | Listing/pairing docs verified; no iPhone available to test. |
 | Android app | Official [Google Play app](https://play.google.com/store/apps/details?id=ai.opencode.mobilecode) | Listing verified; no Android device available to test. |
@@ -31,7 +31,7 @@ $env:Path = "$installDir;$env:Path"
 opencode --version
 ```
 
-The download is a rolling release; check the docs for the matching ARM64 archive. Keep the archive until the version check succeeds. Termux users should not run unofficial builds as an FX1-supported installation; use the official Android app to connect to the workstation.
+Windows and Kali WSL have separate installs. The Windows host binary was previously verified as `opencode v2.5.1` with a valid Authenticode signature and SHA-256 `0072544B2A8BC9C8ABBD866C7989BF41E70E8FF003B077ACEC8EDBE63E7FE430`; it is outside persistent PATH, so call it by full path or use the temporary PATH setup above. The owner separately reports verifying `opencode v2.5.1` inside Kali WSL2; from Kali, confirm with `opencode --version`. WSL was unavailable to this session, so that report was not independently repeated. Neither installation proves model connectivity. The download is a rolling release; check the docs for the matching ARM64 archive. Termux users should not run unofficial builds as an FX1-supported installation; use the official Android app to connect to the workstation.
 
 ## Project access and rules
 
@@ -60,7 +60,7 @@ Each repo has an `AGENTS.md` and `opencode.jsonc`. Rules ask before edits or she
 
 Use `/connect` and `/models`, or `opencode auth login <provider>` and `opencode models`. Use an approved provider account, a user-local environment-variable reference such as `{env:OPENAI_API_KEY}`, or a local model endpoint. Do not put API keys in repository files or export credential files. Protect OpenCode's server data directory because its credential store lives there. A model listing does not prove connectivity; send a synthetic prompt and verify a real provider response.
 
-Presence-only checks found no provider key or local model URL in the clean-clone process environment. No live model connection is claimed. OpenCode configuration does not configure SHADOWCORE and OpenCode activity does not train FX1 AI Mind.
+Presence-only checks found no provider key or local model URL in the clean-clone process environment. No live model connection is claimed. OpenCode configuration does not configure SHADOWCORE and OpenCode activity does not train FX1 AI Mind. Launch OpenCode from a development-only shell; do not inherit SHADOWCORE database URLs, signing keys, device tokens, production provider keys, or production service configuration. Use a separate development credential in OpenCode's user credential store.
 
 ## Private phone access
 
