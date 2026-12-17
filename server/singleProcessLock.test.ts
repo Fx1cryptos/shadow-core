@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -167,5 +169,64 @@ test('independent processes cannot share the persistent-state lock', async () =>
     ));
     process.chdir(originalCwd);
     await removeTemporaryDirectory(testDir);
+  }
+});
+
+test('production startup owns the lock until exit and releases it on initialization failure', { timeout: 45_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-production-lock-'));
+  const owner = path.join(dir, '.shadowcore-process-lock', 'owner.json');
+  const children = new Set<ChildProcess>();
+  t.after(async () => {
+    await Promise.all([...children].map(async (child) => {
+      const exit = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exit;
+    }));
+    await removeTemporaryDirectory(dir);
+  });
+  const start = () => {
+    const { scripts } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+    const [node, ...args] = scripts.start.split(' ');
+    assert.equal(node, 'node');
+    const child = spawn(process.execPath, args, {
+      env: {
+        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+        TEMP: os.tmpdir(), TMP: os.tmpdir(), NODE_ENV: 'production',
+        DOTENV_CONFIG_PATH: path.join(dir, 'unused.env'),
+        FX1_DATA_DIR: dir, FX1_SESSION_SECRET: randomBytes(32).toString('hex'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.add(child);
+    child.once('exit', () => children.delete(child));
+    let errors = '';
+    child.stderr.on('data', (chunk) => { errors += chunk; });
+    return { child, errors: () => errors };
+  };
+
+  const state = path.join(dir, 'state.json');
+  fs.writeFileSync(state, '{');
+  const damaged = start();
+  assert.equal(await waitForExit(damaged.child, 10_000), 1);
+  assert.match(damaged.errors(), /persisted application state is unavailable/);
+  assert.equal(fs.existsSync(owner), false);
+  fs.unlinkSync(state);
+
+  const first = start();
+  await waitForOutput(first.child, 'listening on', 10_000);
+  const original = fs.readFileSync(owner, 'utf8');
+  assert.equal(JSON.parse(original).pid, first.child.pid);
+  const second = start();
+  assert.equal(await waitForExit(second.child, 10_000), 1);
+  // Distinguish a lock refusal from an unrelated failure to bind the same port.
+  assert.match(second.errors(), /Another SHADOWCORE process holds the persistent-state lock/);
+  assert.ok(fs.readFileSync(owner, 'utf8') === original);
+  const exit = waitForExit(first.child, 10_000);
+  first.child.kill('SIGTERM');
+  const code = await exit;
+  // Windows force-terminates the child instead of delivering POSIX SIGTERM.
+  if (process.platform !== 'win32') {
+    assert.equal(code, 0);
+    assert.equal(fs.existsSync(owner), false);
   }
 });

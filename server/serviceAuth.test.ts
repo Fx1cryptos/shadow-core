@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
+import express from 'express';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,6 +204,27 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(invoke(replay.request).nextCalled, true);
     assert.equal(invoke(replay.request).statusCode, 401);
 
+    const app = express();
+    const route = '/api/integrations/white-hacker/v1/auth/verify';
+    app.get(route, serviceAuth.requireServiceAuth('service:verify'), (_req, res) => res.sendStatus(204));
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await once(listener, 'listening');
+      const address = listener.address();
+      assert.ok(address && typeof address !== 'string');
+      const { headers } = signedRequest({ privateKey: pair.privateKey });
+      const statuses = await Promise.all(Array.from({ length: 8 }, async () => {
+        const response = await fetch(`http://127.0.0.1:${address.port}${route}`, { headers });
+        await response.text();
+        return response.status;
+      }));
+      assert.deepEqual(statuses.sort(), [204, 401, 401, 401, 401, 401, 401, 401]);
+      const disk = JSON.parse(fs.readFileSync(path.join(testDir, '.fx1-data', 'state.json'), 'utf8'));
+      assert.equal(disk.serviceReplayRecords.filter((r: { nonce: string }) => r.nonce === headers['x-fx1-nonce']).length, 1);
+    } finally {
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+
     const unknownKey = signedRequest({ privateKey: pair.privateKey, keyId: 'unknown-key' });
     assert.equal(invoke(unknownKey.request).statusCode, 401);
     const unknownService = signedRequest({ privateKey: pair.privateKey, serviceId: 'unknown-service' });
@@ -241,6 +264,9 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(invoke(revokedKeyRequest.request).statusCode, 401);
 
     const secondaryPair = crypto.generateKeyPairSync('ed25519');
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].permissions = ['service:verify'];
+    });
     const secondaryProvision = serviceAuth.provisionWhiteHackerKey({
       keyId: 'key-secondary',
       publicKeyPem: secondaryPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
@@ -248,6 +274,18 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       actor,
     });
     assert.equal(secondaryProvision.ok, true);
+    const secondary = () => signedRequest({ privateKey: secondaryPair.privateKey, keyId: 'key-secondary' }).request;
+    assert.deepEqual(store.loadState().serviceIntegrations[0].permissions, ['service:verify']);
+    assert.equal(invoke(secondary(), 'brain:query').statusCode, 403);
+    assert.equal(invoke(secondary()).nextCalled, true);
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(0).toISOString();
+    });
+    assert.equal(invoke(secondary()).statusCode, 401);
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(Date.now() + 60_000).toISOString();
+    });
+    assert.equal(invoke(secondary()).nextCalled, true);
     assert.equal(serviceAuth.revokeWhiteHackerService(actor), true);
     assert.equal(invoke(signedRequest({ privateKey: secondaryPair.privateKey, keyId: 'key-secondary' }).request).statusCode, 401);
     assert.deepEqual(serviceAuth.provisionWhiteHackerKey({
@@ -299,10 +337,10 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(humanNextCalled, false);
 
     const logs = store.readAuditLogs(100);
-    const serviceEvent = logs.find((entry) => entry.serviceId === 'white-hacker' && entry.actorType === 'service');
-    assert.ok(serviceEvent);
-    assert.equal(serviceEvent?.serviceKeyId, 'key-current');
-    assert.equal(serviceEvent?.initiatedByOperatorId, undefined);
+    const serviceEvents = logs.filter((entry) => entry.serviceId === 'white-hacker' && entry.actorType === 'service');
+    assert.equal(serviceEvents[0]?.serviceKeyId, 'key-secondary');
+    assert.ok(serviceEvents.some((entry) => entry.serviceKeyId === 'key-current'));
+    assert.ok(serviceEvents.every((entry) => entry.initiatedByOperatorId === undefined));
     const provisioningEvent = logs.find((entry) => entry.action === 'service:key_provision');
     assert.equal(provisioningEvent?.actorType, 'human');
     assert.equal(provisioningEvent?.initiatedByOperatorId, actor.id);

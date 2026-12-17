@@ -372,6 +372,21 @@ test('a failed atomic replacement preserves the previous state and removes the t
   });
 });
 
+test('a failed update cannot leak into the cache or a later commit', async () => {
+  await inTemporaryDataDirectory('abort-update', () => {}, (store, dir) => {
+    const original = store.loadState().settings.airGapForced;
+    assert.throws(() => store.updateState((draft) => {
+      draft.settings.airGapForced = !original;
+      throw new Error('abort update');
+    }), /abort update/);
+    assert.equal(store.loadState().settings.airGapForced, original);
+    store.updateState((draft) => { draft.settings.supervisorIntervalMs = 20_000; });
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.equal(persisted.settings.airGapForced, original);
+    assert.equal(persisted.settings.supervisorIntervalMs, 20_000);
+  });
+});
+
 test('concurrent state updates remain serialized and preserve every update', async () => {
   await inTemporaryDataDirectory('concurrent-state-updates', () => {}, async (store) => {
     const initial = store.loadState().settings.supervisorIntervalMs;

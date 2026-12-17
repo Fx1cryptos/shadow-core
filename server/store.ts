@@ -582,10 +582,11 @@ export function saveState(next: FX1PersistedState): void {
 }
 
 export function updateState(mutator: (draft: FX1PersistedState) => void): FX1PersistedState {
-  const current = loadState();
-  mutator(current);
-  saveState(current);
-  return current;
+  // A throwing mutator must not leave an uncommitted change in the read cache.
+  const draft = structuredClone(loadState());
+  mutator(draft);
+  saveState(draft);
+  return draft;
 }
 
 export function createInitialAdmin(operator: StoredOperator): boolean {
