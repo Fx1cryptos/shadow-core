@@ -675,7 +675,7 @@ export function checkStorageHealth(): { healthy: boolean; bytes: number; error?:
 }
 
 export function purgeExpiredRecords(): number {
-  const state = loadState();
+  const state = structuredClone(loadState());
   const days = Math.max(1, state.settings.dataRetentionDays || 90);
   const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
   let removed = 0;

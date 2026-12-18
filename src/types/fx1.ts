@@ -110,6 +110,8 @@ export type AssessmentModuleId =
 
 export interface TargetScope {
   id: string;
+  /** Trusted server assignment for signed Brain requests; omitted for legacy/local scopes. */
+  accountId?: string;
   name: string;
   target: string;
   authorizationRef: string;

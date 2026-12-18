@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { readFile, writeFile, access } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import express from 'express';
@@ -109,6 +110,16 @@ test('production restart preserves sessions and replay protection after draining
   });
   assert.equal(issued.status, 201);
   await issued.arrayBuffer();
+  const revokedKey = generateKeyPairSync('ed25519');
+  const issuedRevocable = await fetch(url + '/api/settings/service-integrations/white-hacker/keys', {
+    method: 'POST', headers: { ...jsonHeaders, ...auth }, body: JSON.stringify({
+      keyId: 'key-revoked', publicKeyPem: revokedKey.publicKey.export({ type: 'spki', format: 'pem' }),
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }),
+  });
+  assert.equal(issuedRevocable.status, 201);
+  await issuedRevocable.arrayBuffer();
+
   const originalUrl = '/api/integrations/white-hacker/v1/auth/verify';
   const { headers } = signedRequest({ privateKey: pair.privateKey, originalUrl });
   const accepted = await fetch(url + originalUrl, { headers: { ...headers, ...viaProxy } });
@@ -156,6 +167,15 @@ test('production restart preserves sessions and replay protection after draining
   const next = await fetch(url + originalUrl, { headers: { ...fresh.headers, ...viaProxy } });
   assert.equal(next.status, 200);
   await next.arrayBuffer();
+  const requestWithRevocableKey = () => signedRequest({ privateKey: revokedKey.privateKey, originalUrl, keyId: 'key-revoked' }).headers;
+  const beforeKeyRevocation = await fetch(url + originalUrl, { headers: { ...viaProxy, ...requestWithRevocableKey() } });
+  assert.equal(beforeKeyRevocation.status, 200);
+  await beforeKeyRevocation.arrayBuffer();
+  const keyRevocation = await fetch(url + '/api/settings/service-integrations/white-hacker/keys/key-revoked', {
+    method: 'DELETE', headers: auth,
+  });
+  assert.equal(keyRevocation.status, 200);
+  await keyRevocation.arrayBuffer();
   const revoked = await fetch(url + '/api/auth/logout', { method: 'POST', headers: auth });
   assert.equal(revoked.status, 200);
   await revoked.arrayBuffer();
@@ -165,6 +185,84 @@ test('production restart preserves sessions and replay protection after draining
   second.child.kill('SIGTERM');
   assert.equal((await second.exited).code, 0);
   await assert.rejects(access(owner), { code: 'ENOENT' });
+
+  const third = fixture.start(undefined, true);
+  await third.ready();
+  const revokedSessionAfterRestart = await fetch(url + '/api/auth/me', { headers: auth });
+  assert.equal(revokedSessionAfterRestart.status, 401);
+  await revokedSessionAfterRestart.arrayBuffer();
+  const revokedKeyAfterRestart = await fetch(url + originalUrl, { headers: { ...viaProxy, ...requestWithRevocableKey() } });
+  assert.equal(revokedKeyAfterRestart.status, 401);
+  await revokedKeyAfterRestart.arrayBuffer();
+  third.child.kill('SIGTERM');
+  assert.equal((await third.exited).code, 0);
+  await assert.rejects(access(owner), { code: 'ENOENT' });
+});
+
+test('production drain waits for a disconnected handler without releasing its lock', {
+  timeout: 45_000, skip: process.platform === 'win32' && 'requires graceful service-manager shutdown on Windows',
+}, async (t) => {
+  const fixture = await productionFixture(t);
+  await offlineState(fixture.dir);
+  const preload = path.join(fixture.dir, 'delayed-health.mjs');
+  const admitted = path.join(fixture.dir, 'health-admitted');
+  const finish = path.join(fixture.dir, 'finish-health');
+  await writeFile(preload, `
+    import { writeFile, access } from 'node:fs/promises';
+    import { setTimeout } from 'node:timers/promises';
+    globalThis.fetch = async (url) => {
+      if (new URL(url).pathname !== '/api/tags') throw new Error('unexpected fixture egress');
+      await writeFile(${JSON.stringify(admitted)}, '');
+      for (;;) {
+        if (await access(${JSON.stringify(finish)}).then(() => true, () => false)) break;
+        await setTimeout(20);
+      }
+      return Response.json({ models: [] });
+    };
+  `);
+  const server = fixture.start(undefined, true, pathToFileURL(preload).href);
+  await server.ready();
+  const login = await fetch(fixture.url + '/api/auth/login', {
+    method: 'POST', headers: { ...viaProxy, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: fixture.password }),
+  });
+  assert.equal(login.status, 200);
+  const { token } = await login.json();
+  const req = request(fixture.url + '/api/health', {
+    agent: false, headers: { ...viaProxy, authorization: `Bearer ${token}` },
+  });
+  req.on('error', () => {});
+  const disconnected = new Promise<void>((resolve) => req.on('close', resolve));
+  req.end();
+  try {
+    for (let attempts = 0; attempts < 100; attempts++) {
+      if (await access(admitted).then(() => true, () => false)) break;
+      await delay(25);
+    }
+    await access(admitted);
+    req.destroy();
+    await disconnected;
+    const owner = await readFile(fixture.owner, 'utf8');
+    server.child.kill('SIGTERM');
+    let draining = false;
+    for (let attempts = 0; attempts < 50 && !draining; attempts++) {
+      const readiness = await fetch(fixture.url + '/readyz', { signal: AbortSignal.timeout(300) }).catch(() => null);
+      draining = !readiness || readiness.status === 503;
+      await readiness?.arrayBuffer();
+      if (!draining) await delay(20);
+    }
+    assert.equal(draining, true);
+    assert.equal(await readFile(fixture.owner, 'utf8'), owner);
+    assert.equal(server.child.exitCode, null);
+    const competitor = await fixture.start().exited;
+    assert.match(competitor.stderr, /SHADOWCORE_STATE_LOCK_HELD/);
+    await writeFile(finish, '');
+    assert.equal((await server.exited).code, 0);
+    await assert.rejects(access(fixture.owner), { code: 'ENOENT' });
+  } finally {
+    req.destroy();
+    await writeFile(finish, '');
+  }
 });
 
 test('a hanging HTTP request cannot hold the production lock beyond the drain deadline', {
@@ -183,10 +281,52 @@ test('a hanging HTTP request cannot hold the production lock beyond the drain de
   const disconnected = once(req, 'error');
   req.flushHeaders();
   await continued;
+  const owner = await readFile(fixture.owner, 'utf8');
+  const started = performance.now();
   server.child.kill('SIGTERM');
+  const contender = await fixture.start().exited;
+  assert.match(contender.stderr, /SHADOWCORE_STATE_LOCK_HELD/);
+  assert.equal(await readFile(fixture.owner, 'utf8'), owner);
   const { code, stderr } = await server.exited;
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= 14_900 && elapsed < 22_000, `shutdown deadline elapsed: ${elapsed}ms`);
   await disconnected;
   assert.equal(code, 1);
   assert.match(stderr, /shutdown deadline exceeded/);
   await assert.rejects(access(fixture.owner), { code: 'ENOENT' });
+});
+
+test('lock ownership failure makes a production shutdown unsuccessful', {
+  timeout: 45_000, skip: process.platform === 'win32' && 'requires graceful service-manager shutdown on Windows',
+}, async (t) => {
+  const fixture = await productionFixture(t);
+  await offlineState(fixture.dir);
+  const server = fixture.start();
+  await server.ready();
+  const record = JSON.parse(await readFile(fixture.owner, 'utf8'));
+  const changed = JSON.stringify({ ...record, token: 'synthetic-different-owner' });
+  await writeFile(fixture.owner, changed);
+  server.child.kill('SIGTERM');
+  const result = await server.exited;
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Failed to release the SHADOWCORE persistent-state lock/);
+  assert.equal(await readFile(fixture.owner, 'utf8'), changed);
+});
+
+test('hard termination retains ownership and a replacement refuses the stale lock', {
+  timeout: 45_000, skip: process.platform === 'win32' && 'Windows service-manager forced stop is qualified separately',
+}, async (t) => {
+  const fixture = await productionFixture(t);
+  await offlineState(fixture.dir);
+  const server = fixture.start();
+  await server.ready();
+  const record = await readFile(fixture.owner, 'utf8');
+  server.child.kill('SIGKILL');
+  await server.exited;
+  assert.equal(server.child.signalCode, 'SIGKILL');
+  assert.equal(await readFile(fixture.owner, 'utf8'), record);
+  const replacement = await fixture.start().exited;
+  assert.equal(replacement.code, 1);
+  assert.match(replacement.stderr, /SHADOWCORE_STATE_LOCK_HELD/);
+  assert.equal(await readFile(fixture.owner, 'utf8'), record);
 });

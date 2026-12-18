@@ -414,6 +414,31 @@ test('a failed update cannot leak into the cache or a later commit', async () =>
   });
 });
 
+test('retention failure cannot leak a partial purge into cache or disk', async (t) => {
+  await inTemporaryDataDirectory('failed-retention', () => {}, (store, dir) => {
+    store.updateState((draft) => {
+      draft.tasks.push({ id: 'old', updatedAt: '2001-01-01' } as never);
+      draft.tasks.push({ id: 'bad-date', updatedAt: 'trigger-retention-failure' } as never);
+      draft.assessments.push({ id: 'old-assessment', startedAt: '2000-01-01' } as never);
+    });
+    const original = structuredClone(store.loadState());
+    const stateFile = path.join(dir, 'state.json');
+    const disk = fs.readFileSync(stateFile);
+    const parse = Date.parse;
+    const fault = t.mock.method(Date, 'parse', (value: string) => {
+      if (value === 'trigger-retention-failure') throw new Error('synthetic retention failure');
+      return parse(value);
+    });
+    try {
+      assert.throws(() => store.purgeExpiredRecords(), /synthetic retention failure/);
+    } finally {
+      fault.mock.restore();
+    }
+    assert.deepEqual(store.loadState(), original);
+    assert.deepEqual(fs.readFileSync(stateFile), disk);
+  });
+});
+
 test('concurrent state updates remain serialized and preserve every update', async () => {
   await inTemporaryDataDirectory('concurrent-state-updates', () => {}, async (store) => {
     const initial = store.loadState().settings.supervisorIntervalMs;

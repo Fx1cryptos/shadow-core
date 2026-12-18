@@ -12,7 +12,7 @@ function makeProvenanceHash(data: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
-export async function runDnsIntel(host: string): Promise<{
+export async function runDnsIntel(host: string, resolver: Pick<typeof dns, 'resolve4' | 'resolve6' | 'resolveMx' | 'resolveTxt' | 'resolveNs' | 'resolveCname' | 'resolveSoa'> = dns): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
@@ -26,13 +26,13 @@ export async function runDnsIntel(host: string): Promise<{
   };
 
   const [a, aaaa, mx, txt, ns, cname, soa] = await Promise.all([
-    safeSet(() => dns.resolve4(host), [] as string[]),
-    safeSet(() => dns.resolve6(host), [] as string[]),
-    safeSet(() => dns.resolveMx(host), [] as Array<{ exchange: string; priority: number }>),
-    safeSet(() => dns.resolveTxt(host), [] as string[][]),
-    safeSet(() => dns.resolveNs(host), [] as string[]),
-    safeSet(() => dns.resolveCname(host), [] as string[]),
-    safeSet(() => dns.resolveSoa(host), null),
+    safeSet(() => resolver.resolve4(host), [] as string[]),
+    safeSet(() => resolver.resolve6(host), [] as string[]),
+    safeSet(() => resolver.resolveMx(host), [] as Array<{ exchange: string; priority: number }>),
+    safeSet(() => resolver.resolveTxt(host), [] as string[][]),
+    safeSet(() => resolver.resolveNs(host), [] as string[]),
+    safeSet(() => resolver.resolveCname(host), [] as string[]),
+    safeSet(() => resolver.resolveSoa(host), null),
   ]);
 
   const findings: AssessmentFinding[] = [];
@@ -77,17 +77,19 @@ export async function runDnsIntel(host: string): Promise<{
   };
 }
 
-export async function runIpIntel(target: string): Promise<{
+export async function runIpIntel(target: string, resolver: Pick<typeof dns, 'reverse'> = dns, signal?: AbortSignal): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const { host } = normalizeTargetHost(target);
   const resolvedIps = await verifySafePublicResolution(host);
+  signal?.throwIfAborted();
   const reverseLookups: Record<string, string[]> = {};
   for (const ip of resolvedIps.slice(0, 5)) {
+    signal?.throwIfAborted();
     try {
-      reverseLookups[ip] = await dns.reverse(ip);
+      reverseLookups[ip] = await resolver.reverse(ip);
     } catch {
       reverseLookups[ip] = [];
     }
@@ -110,14 +112,15 @@ export async function runIpIntel(target: string): Promise<{
   };
 }
 
-export async function runEmailSecurity(host: string): Promise<{
+export async function runEmailSecurity(host: string, resolver: Pick<typeof dns, 'resolveTxt'> = dns, signal?: AbortSignal): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const safeTxt = async (name: string): Promise<string[]> => {
+    signal?.throwIfAborted();
     try {
-      const rows = await dns.resolveTxt(name);
+      const rows = await resolver.resolveTxt(name);
       return rows.map((parts) => parts.join(''));
     } catch {
       return [];
@@ -253,13 +256,14 @@ export async function runEmailSecurity(host: string): Promise<{
   };
 }
 
-export async function runHttpHeaderAudit(targetInput: string): Promise<{
+export async function runHttpHeaderAudit(targetInput: string, signal?: AbortSignal): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const { host, url } = normalizeTargetHost(targetInput);
   await verifySafePublicResolution(host);
+  signal?.throwIfAborted();
 
   const probeUrl = url ? url.toString() : `https://${host}/`;
   const controller = new AbortController();
@@ -270,7 +274,7 @@ export async function runHttpHeaderAudit(targetInput: string): Promise<{
     response = await fetch(probeUrl, {
       method: 'GET',
       redirect: 'manual',
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers: {
         'User-Agent': 'FX1-WhiteHacker-HeaderAudit/1.0',
       },
@@ -450,25 +454,38 @@ export async function executeAssessmentAdapter(params: {
   moduleId: AssessmentModuleId;
   executedBy: string;
   nmapContent?: string;
+  signal?: AbortSignal;
 }): Promise<AssessmentRecord> {
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
   let result: { summary: string; rawOutput: Record<string, unknown>; findings: AssessmentFinding[] };
 
-  if (params.moduleId === 'dns_intel') {
-    const { host } = normalizeTargetHost(params.target);
-    result = await runDnsIntel(host);
-  } else if (params.moduleId === 'ip_intel') {
-    result = await runIpIntel(params.target);
-  } else if (params.moduleId === 'email_sec') {
-    const { host } = normalizeTargetHost(params.target);
-    result = await runEmailSecurity(host);
-  } else if (params.moduleId === 'http_headers') {
-    result = await runHttpHeaderAudit(params.target);
-  } else if (params.moduleId === 'nmap_import') {
-    result = parseNmapImport(params.nmapContent || '', params.target);
-  } else {
-    throw new Error(`Unsupported assessment module: ${params.moduleId}`);
+  const { signal } = params;
+  signal?.throwIfAborted();
+  // Cancel this task's DNS queries without interrupting other requests.
+  const resolver = signal ? new dns.Resolver() : undefined;
+  resolver?.setServers(dns.getServers());
+  const cancelDns = () => resolver?.cancel();
+  signal?.addEventListener('abort', cancelDns, { once: true });
+  try {
+    if (params.moduleId === 'dns_intel') {
+      const { host } = normalizeTargetHost(params.target);
+      result = await runDnsIntel(host, resolver);
+    } else if (params.moduleId === 'ip_intel') {
+      result = await runIpIntel(params.target, resolver, signal);
+    } else if (params.moduleId === 'email_sec') {
+      const { host } = normalizeTargetHost(params.target);
+      result = await runEmailSecurity(host, resolver, signal);
+    } else if (params.moduleId === 'http_headers') {
+      result = await runHttpHeaderAudit(params.target, signal);
+    } else if (params.moduleId === 'nmap_import') {
+      result = parseNmapImport(params.nmapContent || '', params.target);
+    } else {
+      throw new Error(`Unsupported assessment module: ${params.moduleId}`);
+    }
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener('abort', cancelDns);
   }
 
   const completedAt = new Date().toISOString();

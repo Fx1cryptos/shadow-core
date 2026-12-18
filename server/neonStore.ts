@@ -105,6 +105,26 @@ export function inspectNeonConfiguration(
 }
 
 let pool: Pool | undefined;
+let draining = false;
+
+export function beginNeonDrain(): void {
+  draining = true;
+}
+
+function assertAcquisitionAllowed(): void {
+  if (draining) throw new NeonStoreUnavailableError();
+}
+
+async function acquireClient(): Promise<PoolClient> {
+  // Verification and a queued pool checkout can each straddle the drain boundary.
+  assertAcquisitionAllowed();
+  const client = await getPool().connect();
+  if (draining) {
+    client.release();
+    throw new NeonStoreUnavailableError();
+  }
+  return client;
+}
 let verifiedTargetCache: { key: string; state: NeonTargetVerification; expiresAt: number } | undefined;
 
 function targetCacheKey(): string {
@@ -154,8 +174,9 @@ export async function withAccountTransaction<T>(
   operation: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   assertValidFx1AccountId(accountId);
+  assertAcquisitionAllowed();
   if (await verifiedRuntimeTarget() !== 'verified') throw new NeonStoreUnavailableError();
-  const client = await getPool().connect();
+  const client = await acquireClient();
   let transactionOpen = false;
   try {
     await client.query('BEGIN');
@@ -189,12 +210,13 @@ export async function withAccountTransaction<T>(
 export async function checkNeonConnection(): Promise<{
   state: 'not_configured' | 'target_mismatch' | 'target_unverified' | 'available' | 'schema_missing' | 'unavailable';
 }> {
+  if (draining) return { state: 'unavailable' };
   const target = await verifiedRuntimeTarget();
   if (target === 'not_configured') return { state: 'not_configured' };
   if (target === 'mismatch') return { state: 'target_mismatch' };
   if (target === 'unavailable') return { state: 'target_unverified' };
   try {
-    const client = await getPool().connect();
+    const client = await acquireClient();
     try {
       const result = await client.query<{ learningTable: string | null }>(
         "SELECT to_regclass('public.fx1_learning_records')::text AS \"learningTable\"",
@@ -210,6 +232,7 @@ export async function checkNeonConnection(): Promise<{
 }
 
 export async function closeNeonPool(): Promise<void> {
+  beginNeonDrain();
   const currentPool = pool;
   pool = undefined;
   await currentPool?.end();

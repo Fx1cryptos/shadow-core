@@ -121,8 +121,10 @@ async function processPendingQueue(): Promise<void> {
         moduleId: nextTask.payload.moduleId as AssessmentModuleId,
         executedBy: String(nextTask.payload.executedBy || 'breathing-supervisor'),
         nmapContent: nextTask.payload.nmapContent ? String(nextTask.payload.nmapContent) : undefined,
+        signal: controller.signal,
       });
 
+      controller.signal.throwIfAborted();
       updateState((draft) => {
         draft.assessments.unshift(record);
         const t = draft.tasks.find((item) => item.id === nextTask.id);
@@ -141,6 +143,8 @@ async function processPendingQueue(): Promise<void> {
       });
     }
   } catch (err) {
+    // A stopped supervisor leaves the running task for startup recovery.
+    if (!supervisorTimer && controller.signal.aborted) return;
     const msg = err instanceof Error ? err.message : 'Task execution error';
     updateState((draft) => {
       const t = draft.tasks.find((item) => item.id === nextTask.id);

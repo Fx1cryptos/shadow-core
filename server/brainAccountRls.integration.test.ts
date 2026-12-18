@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { Client } from 'pg';
+
+const databaseUrl = process.env.FX1_DISPOSABLE_POSTGRES_URL;
+const disposable = process.env.FX1_MIGRATION_INTEGRATION_CONFIRM === 'DISPOSABLE_DATABASE_ONLY';
+
+test('learning policies isolate two disposable accounts under a separate runtime role', {
+  skip: !databaseUrl || !disposable, timeout: 20_000,
+}, async () => {
+  const url = new URL(databaseUrl!);
+  assert.ok(['postgresql:', 'postgres:'].includes(url.protocol));
+  const socket = url.searchParams.get('host');
+  assert.ok(socket ? socket.startsWith('/') : ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+  assert.ok(!url.searchParams.has('hostaddr') && !url.searchParams.has('service'));
+  const suffix = randomBytes(8).toString('hex');
+  const schema = `phase8_${suffix}`;
+  const role = `phase8_runtime_${suffix}`;
+  const a = 'fx1_' + 'a'.repeat(64);
+  const b = 'fx1_' + 'b'.repeat(64);
+  const deviceId = randomUUID();
+  const client = new Client({ connectionString: databaseUrl });
+  await client.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`CREATE SCHEMA ${schema}; SET LOCAL search_path = ${schema}, pg_catalog`);
+    await client.query(await readFile(new URL('./migrations/001_learning.sql', import.meta.url), 'utf8'));
+    await client.query(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${schema} TO ${role};
+      GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA ${schema} TO ${role};
+      SET LOCAL ROLE ${role}`);
+    const setAccount = (id: string) => client.query("SELECT set_config('app.fx1_account_id', $1, true)", [id]);
+    const insertDevice = (id: string, label: string) =>
+      client.query('INSERT INTO fx1_devices (account_id, device_id, label, credential_hash) VALUES ($1, $2, $3, $4)',
+        [id, deviceId, label, 'a'.repeat(64)]);
+    for (const [id, label] of [[a, 'Account A'], [b, 'Account B']]) {
+      await setAccount(id);
+      await client.query('INSERT INTO fx1_accounts (account_id) VALUES ($1)', [id]);
+      await insertDevice(id, label);
+    }
+    for (const [id, ownLabel, other] of [[a, 'Account A', b], [b, 'Account B', a]]) {
+      await setAccount(id);
+      assert.deepEqual((await client.query('SELECT label FROM fx1_devices')).rows, [{ label: ownLabel }]);
+      assert.equal((await client.query('UPDATE fx1_devices SET revoked_at=now() WHERE account_id=$1', [other])).rowCount, 0);
+      await client.query('SAVEPOINT before_denial');
+      await assert.rejects(insertDevice(other, 'cross-account'), { code: '42501' });
+      await client.query('ROLLBACK TO SAVEPOINT before_denial');
+    }
+  } finally {
+    try { await client.query('ROLLBACK'); } finally { await client.end(); }
+  }
+});

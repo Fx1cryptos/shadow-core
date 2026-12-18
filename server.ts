@@ -32,7 +32,7 @@ import {
   type DeviceCredential,
   type LearningKind,
 } from './server/learning.ts';
-import { checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
+import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -106,6 +106,7 @@ import {
 import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
 import { validateOllamaBaseUrl } from './server/brainProviders.ts';
 import { registerProbes } from './server/probes.ts';
+import { createApplicationWork } from './server/applicationWork.ts';
 
 function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknown> {
   return typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
@@ -186,17 +187,26 @@ function isLoopbackAddress(address: string | undefined): boolean {
 async function startServer() {
   const { mode: startupMode, host, port } = resolveStartupConfig(process.argv.slice(2), process.env);
   if (startupMode === 'development') process.env.NODE_ENV = 'development';
+  const scopeAccountId = process.env.FX1_WORKSTATION_ACCOUNT_ID;
+  if (scopeAccountId !== undefined) assertValidFx1AccountId(scopeAccountId);
   const releaseProcessLock = acquireSingleProcessLock();
-  process.once('exit', () => {
+  let lockReleaseResult: boolean | undefined;
+  function releaseOwnedLock(): boolean {
+    if (lockReleaseResult !== undefined) return lockReleaseResult;
     try {
       releaseProcessLock();
+      return lockReleaseResult = true;
     } catch {
       console.error('Failed to release the SHADOWCORE persistent-state lock; manual recovery is required.');
+      return lockReleaseResult = false;
     }
-  });
+  }
+  process.once('exit', releaseOwnedLock);
   // Detect damaged or unreadable persisted state before the process can listen.
   loadState();
   const app = express();
+  const applicationWork = createApplicationWork();
+  const track = applicationWork.track;
   app.disable('x-powered-by');
   const trustedProxies = (process.env.FX1_TRUSTED_PROXY || '').split(',').map((value) => value.trim()).filter(Boolean);
   if (trustedProxies.length) app.set('trust proxy', trustedProxies);
@@ -300,13 +310,13 @@ async function startServer() {
   });
 
   // 2. Heart Health & Module Registry
-  app.get('/api/health', requireAuth(), async (req, res, next) => {
+  app.get('/api/health', requireAuth(), track(async (req, res, next) => {
     try {
       res.set('Cache-Control', 'no-store').json(await buildSystemHealthSnapshot(req.query.probe === '1'));
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   app.get(
     '/api/integrations/white-hacker/v1/auth/verify',
@@ -336,81 +346,81 @@ async function startServer() {
   app.get(
     '/api/integrations/white-hacker/v1/learning/status',
     requireServiceAuth('service:status:read'),
-    async (_req: AuthenticatedServiceRequest, res) => {
+    track(async (_req: AuthenticatedServiceRequest, res) => {
       const storage = await checkNeonConnection();
       res.json({
         serviceId: 'white-hacker',
         learningStorage: storage.state,
         checkedAt: new Date().toISOString(),
       });
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/read',
     requireServiceAuth('learning:read'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
-    }
+      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/register',
     requireServiceAuth('devices:manage'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => registerDevice({
+      await respondLearning(res, () => registerDevice({
         accountId: stringField(body, 'accountId'),
         deviceId: stringField(body, 'deviceId'),
         deviceToken: stringField(body, 'deviceToken'),
         label: stringField(body, 'label'),
       }), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/revoke',
     requireServiceAuth('devices:manage'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, async () => {
+      await respondLearning(res, async () => {
         await revokeDevice(serviceDeviceCredential(body), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/lesson',
     requireServiceAuth('learning:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body),
         createLearningInput(body, 'lesson'),
       ), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/observations',
     requireServiceAuth('observations:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body),
         createLearningInput(body, 'observation'),
       ), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/feedback',
     requireServiceAuth('feedback:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => submitFeedback({
+      await respondLearning(res, () => submitFeedback({
         credential: serviceDeviceCredential(body),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
@@ -418,27 +428,27 @@ async function startServer() {
           ? { correction: createLearningInput(body.correction as Record<string, unknown>, 'correction') }
           : {}),
       }), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/review',
     requireServiceAuth('learning:review'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       if (body.decision !== 'approve' && body.decision !== 'reject') {
         res.status(400).json({ error: 'Knowledge review decision must be approve or reject.' });
         return;
       }
-      void respondLearning(res, () => reviewLearningRecord(
+      await respondLearning(res, () => reviewLearningRecord(
         serviceDeviceCredential(body),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
       ));
-    }
+    })
   );
 
-  registerWhiteHackerBrainRoute(app);
+  registerWhiteHackerBrainRoute(app, { track });
 
   app.post(
     '/api/settings/service-integrations/white-hacker/keys',
@@ -539,6 +549,7 @@ async function startServer() {
 
     const scope: TargetScope = {
       id: crypto.randomUUID(),
+      ...(scopeAccountId === undefined ? {} : { accountId: scopeAccountId }),
       name,
       target: normalizedTarget,
       authorizationRef,
@@ -599,7 +610,7 @@ async function startServer() {
     res.json({ assessments: state.assessments });
   });
 
-  app.post('/api/assessments/run', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/assessments/run', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const scopeId = typeof req.body?.scopeId === 'string' ? req.body.scopeId : '';
     const target = typeof req.body?.target === 'string' ? req.body.target : '';
     const moduleId = req.body?.moduleId as AssessmentModuleId;
@@ -665,7 +676,7 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Assessment execution failed.',
       });
     }
-  });
+  }));
 
   app.patch(
     '/api/assessments/:assessmentId/findings/:findingId',
@@ -775,7 +786,7 @@ async function startServer() {
     res.json({ evidence: filterAccessibleEvidence(req.operator!.id, state.evidence) });
   });
 
-  app.post('/api/eyes/analyze', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/eyes/analyze', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     try {
       const internetConnected = await checkInternetConnectivity(false);
       const cameraSourceId = typeof req.body?.cameraSourceId === 'string' ? req.body.cameraSourceId : '';
@@ -828,9 +839,9 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Visual analysis failed' });
     }
-  });
+  }));
 
-  app.post('/api/eyes/compare', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/eyes/compare', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const state = loadState();
     const first = state.evidence.find((e) => e.id === req.body?.firstId);
     const second = state.evidence.find((e) => e.id === req.body?.secondId);
@@ -846,7 +857,7 @@ async function startServer() {
       useCloudVision: Boolean(req.body?.useCloudVision),
     });
     res.json(comparison);
-  });
+  }));
 
   app.patch('/api/evidence/:id/validate', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
     const status = req.body?.validationStatus as ValidationStatus;
@@ -921,7 +932,7 @@ async function startServer() {
     res.json({ consentToken });
   });
 
-  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const base64Audio = typeof req.body?.base64Audio === 'string' ? req.body.base64Audio : '';
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
     try {
@@ -951,7 +962,7 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({ error: 'Cloud transcription is unavailable.' });
     }
-  });
+  }));
 
   // 7. Brain — Multi-Provider Intelligence Core
   app.get('/api/brain/messages', requireAuth(), (req: AuthenticatedRequest, res) => {
@@ -963,7 +974,7 @@ async function startServer() {
     res.json({ messages });
   });
 
-  app.post('/api/brain/query', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/brain/query', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) {
       res.status(400).json({ error: 'Prompt is required.' });
@@ -1033,7 +1044,7 @@ async function startServer() {
     });
 
     res.json({ userMessage: userMsg, brainMessage: brainMsg });
-  });
+  }));
 
   // 8. Security Reports
   app.get('/api/reports', requireAuth(), (req: AuthenticatedRequest, res) => {
@@ -1131,7 +1142,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/sync/reconcile', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/sync/reconcile', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const items = Array.isArray(req.body?.items) ? (req.body.items as SyncQueueItem[]) : [];
     const results: Array<{ clientMutationId: string; status: 'synced' | 'conflict' | 'failed'; detail?: string }> = [];
 
@@ -1224,7 +1235,7 @@ async function startServer() {
     });
 
     res.json({ results, syncedAt: new Date().toISOString() });
-  });
+  }));
 
   // 10. Local Worker Control Plane (Admin UI + Worker Outbound HTTPS Endpoints)
   app.get('/api/workers', requireAuth(), (_req, res) => {
@@ -1567,18 +1578,20 @@ async function startServer() {
     if (draining) return;
     draining = true;
     probes.stop();
-    const supervisorStopped = stopBreathingSupervisor();
+    const applicationDrained = applicationWork.drain();
+    beginNeonDrain();
     const deadline = setTimeout(() => {
       console.error('SHADOWCORE shutdown deadline exceeded.');
       httpServer.closeAllConnections();
       process.exit(1);
     }, 15_000);
-    const devClosed = closeDevServer?.();
+    const supervisorStopped = stopBreathingSupervisor();
+    const devClosed = Promise.resolve().then(() => closeDevServer?.());
     const httpClosed = new Promise<void>((resolve, reject) => {
       httpServer.close((error) => { if (error) reject(error); else resolve(); });
     });
     void (async () => {
-      const results = await Promise.allSettled([httpClosed, supervisorStopped, devClosed]);
+      const results = await Promise.allSettled([httpClosed, applicationDrained, supervisorStopped, devClosed]);
       const failed = results.some((result) => result.status === 'rejected');
       let code = failed || process.exitCode ? 1 : 0;
       try {
@@ -1587,6 +1600,7 @@ async function startServer() {
         code = 1;
       }
       clearTimeout(deadline);
+      if (!releaseOwnedLock()) code = 1;
       if (code) console.error('SHADOWCORE shutdown cleanup failed.');
       process.exit(code);
     })();

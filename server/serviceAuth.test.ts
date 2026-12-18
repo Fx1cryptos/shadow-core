@@ -56,7 +56,7 @@ async function removeTemporaryDirectory(directory: string): Promise<void> {
   }
 }
 
-test('service authentication verifies Ed25519 requests and fails closed', async () => {
+test('service authentication verifies Ed25519 requests and fails closed', async (testContext) => {
   const originalCwd = process.cwd();
   const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-service-auth-'));
   const originalNodeEnv = process.env.NODE_ENV;
@@ -162,6 +162,23 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     const replay = signedRequest({ privateKey: pair.privateKey });
     assert.equal(invoke(replay.request).nextCalled, true);
     assert.equal(invoke(replay.request).statusCode, 401);
+
+    // A timestamp accepted at the future edge stays verifiable for the full nonce window.
+    const clock = Math.floor(Date.now() / 1000) * 1000;
+    const exactBoundary = signedRequest({
+      privateKey: pair.privateKey, timestamp: String(clock / 1000 + 60),
+    });
+    const frozen = testContext.mock.method(Date, 'now', () => clock);
+    try {
+      assert.equal(invoke(exactBoundary.request).nextCalled, true);
+      frozen.mock.mockImplementation(() => clock + 120_000);
+      assert.equal(invoke(exactBoundary.request).statusCode, 401);
+      assert.ok(store.loadState().serviceReplayRecords.some((entry) => entry.nonce === exactBoundary.headers['x-fx1-nonce']));
+      frozen.mock.mockImplementation(() => clock + 120_001);
+      assert.equal(invoke(exactBoundary.request).statusCode, 401);
+    } finally {
+      frozen.mock.restore();
+    }
 
     const app = express();
     const route = '/api/integrations/white-hacker/v1/auth/verify';

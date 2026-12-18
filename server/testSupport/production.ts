@@ -42,8 +42,9 @@ export async function productionFixture(t: TestContext) {
 
   return {
     dir, owner, port, url, password,
-    start(portValue = String(port), trustProxy = false) {
-      const child = spawn(process.execPath, args, {
+    start(portValue = String(port), trustProxy = false, fixturePreload?: string) {
+      const launchArgs = fixturePreload ? ['--import', fixturePreload, ...args] : args;
+      const child = spawn(process.execPath, launchArgs, {
         windowsHide: true,
         env: {
           PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,

@@ -219,7 +219,7 @@ export function requireServiceAuth(
       const replayPersistenceStartedAt = performance.now();
       updateState((draft) => {
         draft.serviceReplayRecords = draft.serviceReplayRecords.filter(
-          (entry) => Date.parse(entry.expiresAt) > now
+          (entry) => Date.parse(entry.expiresAt) >= now
         );
         replayed = draft.serviceReplayRecords.some(
           (entry) => entry.serviceId === SERVICE_ID && entry.keyId === keyId && entry.nonce === nonce

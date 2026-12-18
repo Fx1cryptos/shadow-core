@@ -350,11 +350,22 @@ export async function queryBrain(params: {
   internetConnected: boolean;
   contextEvidenceIds?: string[];
   operatorId: string;
+  /** Set by the signed route only after account/device authentication. */
+  accountId?: string;
   learningContext?: ApprovedKnowledge[];
   signal?: AbortSignal;
 }): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
   const state = loadState();
-  const visibleEvidence = filterAccessibleEvidence(params.operatorId, state.evidence);
+  const isAccountRequest = params.accountId !== undefined;
+  const scopes = isAccountRequest
+    ? state.scopes.filter((scope) => scope.accountId === params.accountId)
+    : state.scopes;
+  const scopeIds = new Set(scopes.map((scope) => scope.id));
+  const assessments = isAccountRequest
+    ? state.assessments.filter((assessment) => scopeIds.has(assessment.scopeId))
+    : state.assessments;
+  // Workstation evidence is operator-owned; the signed account has no operator binding.
+  const visibleEvidence = isAccountRequest ? [] : filterAccessibleEvidence(params.operatorId, state.evidence);
   const selectedEvidence =
     params.contextEvidenceIds && params.contextEvidenceIds.length > 0
       ? visibleEvidence.filter((e) => params.contextEvidenceIds!.includes(e.id))
@@ -362,8 +373,8 @@ export async function queryBrain(params: {
 
   const cloudEligibleEvidence = filterEvidenceForBrainCloud(selectedEvidence);
   const { promptContext, inconsistencies } = buildContextSummary(
-    state.scopes,
-    state.assessments,
+    scopes,
+    assessments,
     cloudEligibleEvidence
   );
 
@@ -395,8 +406,8 @@ export async function queryBrain(params: {
       : 'No cloud or local LLM provider is currently configured/reachable. Running FX1 Deterministic Local Engine.';
     return runDeterministicBrain(
       params.prompt,
-      state.scopes,
-      state.assessments,
+      scopes,
+      assessments,
       selectedEvidence,
       relevantKnowledge,
       inconsistencies,
@@ -412,8 +423,8 @@ export async function queryBrain(params: {
     ),
     (reason) => runDeterministicBrain(
       params.prompt,
-      state.scopes,
-      state.assessments,
+      scopes,
+      assessments,
       selectedEvidence,
       relevantKnowledge,
       inconsistencies,
@@ -440,7 +451,7 @@ export async function queryBrain(params: {
   const proposals: BrainActionProposal[] = [];
   const validMods = new Set(['dns_intel', 'http_headers', 'email_sec', 'ip_intel']);
   if (parsed.recommendedModule && validMods.has(parsed.recommendedModule) && parsed.recommendedTarget) {
-    const matchedScope = state.scopes.find(
+    const matchedScope = scopes.find(
       (scope) => scope.approved && scope.target.toLowerCase() === parsed.recommendedTarget!.toLowerCase(),
     );
     if (matchedScope) {
