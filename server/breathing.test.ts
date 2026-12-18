@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -82,6 +83,36 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
     const persisted = JSON.parse(await readFile(path.join(dataDirectory, 'state.json'), 'utf8'));
     assert.equal(persisted.tasks.find((entry: { idempotencyKey: string }) =>
       entry.idempotencyKey === 'stop-during-assessment').status, 'failed');
+    await stopBreathingSupervisor();
+
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookupDone = Promise.withResolvers<Array<{ address: string; family: number }>>();
+    t.mock.method(dns, 'lookup', () => {
+      lookupStarted.resolve();
+      return lookupDone.promise;
+    });
+    let attemptedHttp = 0;
+    probeFetch.mock.mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('https://dns.google/')) return new Response(null, { status: 200 });
+      attemptedHttp++;
+      return new Response(null, { status: 200 });
+    });
+    updateState((draft) => { draft.scopes[0].target = 'synthetic.example'; });
+    const revoked = enqueueTask({ idempotencyKey: 'revoke-during-dns', kind: 'assessment', title: 'Synthetic delayed assessment',
+      authorization: { operatorId: 'operator', sessionId: 'session' },
+      payload: { scopeId: 'test-scope', target: 'synthetic.example', moduleId: 'http_headers' } }).task;
+    startBreathingSupervisor();
+    t.mock.timers.tick(3000);
+    await lookupStarted.promise;
+    assert.equal(loadState().tasks.find((task) => task.id === revoked.id)?.status, 'running');
+    updateState((draft) => { draft.sessions = []; });
+    lookupDone.resolve([{ address: '93.184.216.34', family: 4 }]);
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    assert.equal(attemptedHttp, 0);
+    assert.equal(loadState().assessments.length, 0);
+    const failed = loadState().tasks.find((task) => task.id === revoked.id);
+    assert.equal(failed?.status, 'failed');
+    assert.equal(failed?.claim, undefined);
     await stopBreathingSupervisor();
   } finally {
     probe.resolve(new Response(null, { status: 200 }));

@@ -3,6 +3,7 @@ import type { AssessmentModuleId, QueuedTask } from '../src/types/fx1.ts';
 import { checkInternetConnectivity, recordHeartbeatBeat, setSupervisorStatus } from './heart.ts';
 import { authorizeLocalQueuedAssessment } from './queuedAuthorization.ts';
 import { executeAssessmentAdapter } from './scanners.ts';
+import { addQueuedTask, claimQueuedTask, findLiveClaim, finishAssessmentClaim, CLAIM_MS } from './queueClaims.ts';
 import { appendAuditLog, loadState, purgeExpiredRecords, updateState } from './store.ts';
 
 let supervisorTimer: ReturnType<typeof setInterval> | null = null;
@@ -44,12 +45,7 @@ export function enqueueTask(params: {
     updatedAt: now,
   };
 
-  updateState((draft) => {
-    draft.tasks.unshift(task);
-    if (draft.tasks.length > 200) {
-      draft.tasks = draft.tasks.slice(0, 200);
-    }
-  });
+  updateState((draft) => { addQueuedTask(draft, task); });
 
   return { task, deduplicated: false };
 }
@@ -66,6 +62,7 @@ export function cancelTask(taskId: string, operatorId: string, actor: string): b
     const task = draft.tasks.find((t) => t.id === taskId);
     if (task && (task.status === 'queued' || task.status === 'running')) {
       task.status = 'cancelled';
+      delete task.claim;
       task.updatedAt = new Date().toISOString();
       cancelled = true;
     }
@@ -121,60 +118,58 @@ async function processPendingQueue(): Promise<void> {
     return;
   }
 
+  const now = Date.now();
+  const claim = { id: crypto.randomUUID(), expiresAt: now + CLAIM_MS };
   updateState((draft) => {
-    const t = draft.tasks.find((item) => item.id === nextTask.id);
-    if (t) {
-      t.status = 'running';
-      t.attempts += 1;
-      t.updatedAt = new Date().toISOString();
-    }
+    if (!claimQueuedTask(draft.tasks, nextTask.id, claim, now)) throw new Error('Task claim is no longer available.');
   });
 
   const controller = new AbortController();
   activeControllers.set(nextTask.id, controller);
-  const timeoutTimer = setTimeout(() => controller.abort(), 15_000);
+  const timeoutTimer = setTimeout(() => controller.abort(), Math.max(0, claim.expiresAt - Date.now()));
+  const assertAuthority = () => {
+    controller.signal.throwIfAborted();
+    const task = findLiveClaim(loadState().tasks, nextTask.id, claim, Date.now());
+    if (!task || !authorizeLocalQueuedAssessment(task, false)) {
+      controller.abort();
+      throw new Error('Queued work authorization or claim is no longer valid.');
+    }
+  };
+  // Cancel supported in-flight work even if it has not reached its next stage yet.
+  const authorityTimer = setInterval(() => {
+    try { assertAuthority(); } catch { controller.abort(); }
+  }, 250);
 
   try {
-    if (nextTask.kind === 'assessment') {
-      if (!authorizeLocalQueuedAssessment(nextTask, false)) throw new Error('Queued work is no longer authorized.');
-      const record = await executeAssessmentAdapter({
-        scopeId: String(nextTask.payload.scopeId),
-        target: String(nextTask.payload.target),
-        moduleId: nextTask.payload.moduleId as AssessmentModuleId,
-        executedBy: String(nextTask.payload.executedBy || 'breathing-supervisor'),
-        nmapContent: nextTask.payload.nmapContent ? String(nextTask.payload.nmapContent) : undefined,
-        signal: controller.signal,
-      });
+    assertAuthority();
+    const record = await executeAssessmentAdapter({
+      scopeId: String(nextTask.payload.scopeId),
+      target: String(nextTask.payload.target),
+      moduleId: nextTask.payload.moduleId as AssessmentModuleId,
+      executedBy: String(nextTask.payload.executedBy || 'breathing-supervisor'),
+      nmapContent: nextTask.payload.nmapContent ? String(nextTask.payload.nmapContent) : undefined,
+      signal: controller.signal,
+      assertAuthority,
+    });
 
-      controller.signal.throwIfAborted();
-      if (!authorizeLocalQueuedAssessment(nextTask, false)) throw new Error('Assessment authorization changed during execution.');
-      updateState((draft) => {
-        draft.assessments.unshift(record);
-        const t = draft.tasks.find((item) => item.id === nextTask.id);
-        if (t && t.status !== 'cancelled') {
-          t.status = 'completed';
-          t.updatedAt = new Date().toISOString();
-        }
-      });
-    } else {
-      updateState((draft) => {
-        const t = draft.tasks.find((item) => item.id === nextTask.id);
-        if (t && t.status !== 'cancelled') {
-          t.status = 'completed';
-          t.updatedAt = new Date().toISOString();
-        }
-      });
-    }
+    updateState((draft) => {
+      assertAuthority();
+      if (!finishAssessmentClaim(draft, nextTask.id, claim, record, Date.now())) {
+        throw new Error('Assessment claim expired before completion.');
+      }
+    });
   } catch (err) {
     // A stopped supervisor leaves the running task for startup recovery.
     if (!supervisorTimer && controller.signal.aborted) return;
     const msg = err instanceof Error ? err.message : 'Task execution error';
     updateState((draft) => {
-      const t = draft.tasks.find((item) => item.id === nextTask.id);
-      if (!t || t.status === 'cancelled') return;
-      t.lastError = msg;
-      t.updatedAt = new Date().toISOString();
-      t.status = 'failed';
+      const task = draft.tasks.find((item) => item.id === nextTask.id);
+      if (!task || task.status !== 'running' || task.claim?.id !== claim.id ||
+          task.claim.expiresAt !== claim.expiresAt) return;
+      task.lastError = msg;
+      task.updatedAt = new Date().toISOString();
+      task.status = 'failed';
+      delete task.claim;
     });
     appendAuditLog({
       actor: 'fx1.breathing',
@@ -186,6 +181,7 @@ async function processPendingQueue(): Promise<void> {
     });
   } finally {
     clearTimeout(timeoutTimer);
+    clearInterval(authorityTimer);
     activeControllers.delete(nextTask.id);
   }
 }
@@ -236,6 +232,7 @@ export function startBreathingSupervisor(): void {
     for (const task of draft.tasks) {
       if (task.status === 'running') {
         task.status = 'failed';
+        delete task.claim;
         task.lastError = 'Interrupted work requires review before a fresh request.';
         task.updatedAt = new Date().toISOString();
         recovered++;

@@ -26,7 +26,7 @@ export function authorizeLocalQueuedAssessment(task: QueuedTask, consumeRateLimi
   }).allowed;
 }
 
-export function publicQueuedTask(task: QueuedTask): Omit<QueuedTask, 'authorization'> {
-  const { authorization: _authorization, ...visible } = task;
+export function publicQueuedTask(task: QueuedTask): Omit<QueuedTask, 'authorization' | 'claim'> {
+  const { authorization: _authorization, claim: _claim, ...visible } = task;
   return visible;
 }

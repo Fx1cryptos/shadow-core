@@ -256,6 +256,7 @@ export interface WorkerJob {
 export interface QueuedTask {
   id: string;
   authorization?: { operatorId: string; sessionId: string };
+  claim?: { id: string; expiresAt: number };
   idempotencyKey: string;
   kind: 'assessment' | 'brain_digest' | 'worker_dispatch' | 'sync_reconcile';
   title: string;

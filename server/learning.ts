@@ -74,7 +74,8 @@ export interface LearningSnapshot {
   devices: RegisteredDevice[];
   events: Array<{ eventId: string; action: string; detail: Record<string, unknown>; createdAt: string }>;
   feedback: Array<{ feedbackId: string; category: string; note: string; correctionRecordId: string | null; createdAt: string }>;
-  interactions: Array<{ interactionId: string; prompt: string; answer: string; provider: string; model: string; createdAt: string }>;
+  /** Legacy response field; private interactions are not exported account-wide. */
+  interactions: [];
   metrics: {
     proposed: number;
     approved: number;
@@ -277,35 +278,6 @@ export async function nextLearningVersion(
   return Number(previous.rows[0].version) + 1;
 }
 
-export async function registerDevice(params: {
-  accountId: string;
-  deviceId: string;
-  deviceToken: string;
-  label: string;
-}): Promise<RegisteredDevice> {
-  if (!isUuid(params.deviceId) || !DEVICE_TOKEN_PATTERN.test(params.deviceToken)) {
-    throw new LearningRequestError('Device enrollment details are invalid.', 400);
-  }
-  const label = requiredText(params.label, 'Device name', 80);
-  return withAccountTransaction(params.accountId, async (client) => {
-    const created = await client.query(
-      `INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING device_id, label, created_at, last_seen_at, revoked_at`,
-      [params.accountId, params.deviceId, label, tokenHash(params.deviceToken)],
-    );
-    await appendEvent(client, params.accountId, params.deviceId, 'device.registered');
-    const row = created.rows[0];
-    return {
-      deviceId: String(row.device_id),
-      label: String(row.label),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-      lastSeenAt: null,
-      revokedAt: null,
-    };
-  });
-}
-
 export async function revokeDevice(
   credential: DeviceCredential,
   targetDeviceId: string,
@@ -404,8 +376,9 @@ export async function submitFeedback(params: {
 
 export async function loadLearningSnapshot(
   credential: DeviceCredential,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningSnapshot> {
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const records = await client.query(
       `SELECT * FROM fx1_learning_records
@@ -427,12 +400,6 @@ export async function loadLearningSnapshot(
       `SELECT feedback_id, category, note, correction_record_id, created_at
          FROM fx1_learning_feedback WHERE account_id = $1
         ORDER BY created_at DESC LIMIT 100`,
-      [credential.accountId],
-    );
-    const interactions = await client.query(
-      `SELECT interaction_id, prompt, answer, provider, model, created_at
-         FROM fx1_brain_interactions WHERE account_id = $1
-        ORDER BY created_at DESC LIMIT 20`,
       [credential.accountId],
     );
     const metrics = await client.query(
@@ -468,14 +435,7 @@ export async function loadLearningSnapshot(
         correctionRecordId: row.correction_record_id ? String(row.correction_record_id) : null,
         createdAt: new Date(String(row.created_at)).toISOString(),
       })),
-      interactions: interactions.rows.map((row) => ({
-        interactionId: String(row.interaction_id),
-        prompt: String(row.prompt),
-        answer: String(row.answer),
-        provider: String(row.provider),
-        model: String(row.model),
-        createdAt: new Date(String(row.created_at)).toISOString(),
-      })),
+      interactions: [],
       metrics: {
         proposed: Number(metrics.rows[0].proposed),
         approved: Number(metrics.rows[0].approved),

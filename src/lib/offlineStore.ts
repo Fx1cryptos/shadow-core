@@ -1,6 +1,5 @@
 import type {
   AssessmentRecord,
-  BrainMessage,
   EvidenceItem,
   SecurityReport,
   SyncQueueItem,
@@ -10,6 +9,7 @@ import type {
 
 const DB_NAME = 'fx1-local-db';
 const DB_VERSION = 1;
+const LEGACY_BRAIN_KEY = 'brainMessages';
 
 const STORES = {
   CACHE: 'cache',
@@ -38,6 +38,7 @@ function openDb(): Promise<IDBDatabase> {
 }
 
 export async function cacheSet<T>(key: string, value: T): Promise<void> {
+  if (key === LEGACY_BRAIN_KEY) return;
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -56,6 +57,7 @@ export async function cacheSet<T>(key: string, value: T): Promise<void> {
 }
 
 export async function cacheGet<T>(key: string): Promise<T | null> {
+  if (key === LEGACY_BRAIN_KEY) return null;
   try {
     const db = await openDb();
     return await new Promise<T | null>((resolve, reject) => {
@@ -72,13 +74,31 @@ export async function cacheGet<T>(key: string): Promise<T | null> {
   }
 }
 
+export async function purgeLegacyBrainHistory(): Promise<void> {
+  try {
+    const db = await openDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORES.CACHE, 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error);
+        tx.objectStore(STORES.CACHE).delete(LEGACY_BRAIN_KEY);
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Restricted storage does not make legacy history eligible for display.
+  }
+}
+
 export interface OfflineWorkspaceSnapshot {
   health: SystemHealthSnapshot | null;
   scopes: TargetScope[];
   assessments: AssessmentRecord[];
   evidence: EvidenceItem[];
   reports: SecurityReport[];
-  brainMessages: BrainMessage[];
 }
 
 export async function saveWorkspaceSnapshot(snapshot: Partial<OfflineWorkspaceSnapshot>): Promise<void> {
@@ -90,13 +110,13 @@ export async function saveWorkspaceSnapshot(snapshot: Partial<OfflineWorkspaceSn
 }
 
 export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot> {
-  const [health, scopes, assessments, evidence, reports, brainMessages] = await Promise.all([
+  const [health, scopes, assessments, evidence, reports] = await Promise.all([
     cacheGet<SystemHealthSnapshot>('health'),
     cacheGet<TargetScope[]>('scopes'),
     cacheGet<AssessmentRecord[]>('assessments'),
     cacheGet<EvidenceItem[]>('evidence'),
     cacheGet<SecurityReport[]>('reports'),
-    cacheGet<BrainMessage[]>('brainMessages'),
+    purgeLegacyBrainHistory(),
   ]);
   return {
     health,
@@ -104,7 +124,6 @@ export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot>
     assessments: assessments || [],
     evidence: evidence || [],
     reports: reports || [],
-    brainMessages: brainMessages || [],
   };
 }
 

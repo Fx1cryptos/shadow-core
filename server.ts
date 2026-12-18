@@ -21,6 +21,7 @@ import type {
 import { queryBrain } from './server/brain.ts';
 import { workstationBrainEvidence, visibleBrainHistory } from './server/brainHistory.ts';
 import { publicQueuedTask } from './server/queuedAuthorization.ts';
+import { QueueCapacityError } from './server/queueClaims.ts';
 import {
   createLearningRecord,
   isNeonUnavailable,
@@ -77,7 +78,7 @@ import {
   verifySessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
-import { resolveStartupConfig } from './server/startupConfig.ts';
+import { resolveStartupConfig, RestoreAuthorizationHoldError } from './server/startupConfig.ts';
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
@@ -1496,6 +1497,10 @@ async function startServer() {
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) return next(err);
+    if (err instanceof QueueCapacityError) {
+      res.status(429).json({ error: err.message });
+      return;
+    }
     if (err instanceof PersistentStateError) {
       res.status(503).json({ error: 'Persistent application state is unavailable. Administrator recovery is required.' });
       return;
@@ -1583,7 +1588,9 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  if (err instanceof PersistentStateLockError) {
+  if (err instanceof RestoreAuthorizationHoldError) {
+    console.error('SHADOWCORE_AUTH_RESTORE_HOLD: Independent authorization reconciliation is required; startup stopped.');
+  } else if (err instanceof PersistentStateLockError) {
     console.error('SHADOWCORE_STATE_LOCK_HELD: Another SHADOWCORE process holds the persistent-state lock.');
   } else if (err instanceof PersistentStateError) {
     console.error('Failed to start FX1 server: persisted application state is unavailable or invalid; startup stopped.');
