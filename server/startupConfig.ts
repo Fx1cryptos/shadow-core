@@ -37,3 +37,12 @@ export function resolveStartupMode(args: string[], env: NodeJS.ProcessEnv): Star
   }
   return 'development';
 }
+
+export function resolveStartupConfig(args: string[], env: NodeJS.ProcessEnv) {
+  const mode = resolveStartupMode(args, env);
+  const rawPort = env.PORT ?? '3000';
+  if (!/^[1-9][0-9]{0,4}$/.test(rawPort) || Number(rawPort) > 65535) {
+    throw new Error('PORT must be a decimal integer from 1 to 65535.');
+  }
+  return { mode, port: Number(rawPort), host: '127.0.0.1' };
+}

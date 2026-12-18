@@ -475,6 +475,13 @@ function replaceStateFileDurably(temporaryFile: string): void {
   }
 }
 
+export class PersistentStateLockError extends Error {
+  constructor() {
+    super('Another SHADOWCORE process holds the persistent-state lock.');
+    this.name = 'PersistentStateLockError';
+  }
+}
+
 export function acquireSingleProcessLock(): () => void {
   ensureDataDir();
   fs.mkdirSync(PROCESS_LOCK_DIR, { recursive: true, mode: 0o700 });
@@ -488,7 +495,7 @@ export function acquireSingleProcessLock(): () => void {
     descriptor = fs.openSync(ownerFile, 'wx', 0o600);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error('Another SHADOWCORE process holds the persistent-state lock.');
+      throw new PersistentStateLockError();
     }
     throw err;
   }

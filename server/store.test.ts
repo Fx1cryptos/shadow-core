@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -14,13 +15,13 @@ async function inTemporaryDataDirectory<T>(
   run: (store: typeof import('./store.ts'), dataDir: string) => T | Promise<T>,
   useBaseModule = false
 ): Promise<T> {
-  const testRoot = path.join(originalCwd, '.test-tmp');
-  fs.mkdirSync(testRoot, { recursive: true });
-  const root = fs.mkdtempSync(path.join(testRoot, 'fx1-store-test-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-store-test-'));
+  const originalDataDir = process.env.FX1_DATA_DIR;
   const dataDir = path.join(root, '.fx1-data');
   fs.mkdirSync(dataDir, { recursive: true });
   const stateFile = path.join(dataDir, 'state.json');
   initialize(stateFile);
+  process.env.FX1_DATA_DIR = dataDir;
   process.chdir(root);
   try {
     const store = useBaseModule
@@ -30,12 +31,8 @@ async function inTemporaryDataDirectory<T>(
   } finally {
     process.chdir(originalCwd);
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    try {
-      fs.rmdirSync(testRoot);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY' &&
-          (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    if (originalDataDir === undefined) delete process.env.FX1_DATA_DIR;
+    else process.env.FX1_DATA_DIR = originalDataDir;
   }
 }
 
@@ -369,6 +366,36 @@ test('a failed atomic replacement preserves the previous state and removes the t
     assert.equal(fs.readFileSync(statePath, 'utf8'), lastValidContents);
     assert.deepEqual(fs.readdirSync(dataDir).filter((entry) => entry.includes('.tmp')), []);
     assert.equal(store.loadState().settings.supervisorIntervalMs, 10_000);
+  });
+});
+
+test('post-replacement fsync failure reports an error but the new state can be visible', {
+  skip: process.platform === 'win32' && 'POSIX directory fsync path',
+}, async () => {
+  await inTemporaryDataDirectory('post-replacement-failure', () => {}, async (store) => {
+    store.loadState();
+    const rename = fs.renameSync;
+    const fsync = fs.fsyncSync;
+    let replaced = false;
+    fs.renameSync = (source, dest) => {
+      rename(source, dest);
+      replaced = true;
+    };
+    fs.fsyncSync = (fd) => {
+      if (replaced) throw new Error('Synthetic directory fsync failure');
+      fsync(fd);
+    };
+    try {
+      assert.throws(() => store.updateState((draft) => {
+        draft.settings.supervisorIntervalMs = 40_000;
+      }), store.PersistentStateError);
+      assert.equal(replaced, true);
+    } finally {
+      fs.renameSync = rename;
+      fs.fsyncSync = fsync;
+    }
+    const restarted = await import(`./store.ts?store-test=${'post-replacement-reader'}`);
+    assert.equal(restarted.loadState().settings.supervisorIntervalMs, 40_000);
   });
 });
 

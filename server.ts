@@ -32,7 +32,7 @@ import {
   type DeviceCredential,
   type LearningKind,
 } from './server/learning.ts';
-import { checkNeonConnection } from './server/neonStore.ts';
+import { checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -76,10 +76,11 @@ import {
   signSessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
-import { resolveStartupMode } from './server/startupConfig.ts';
+import { resolveStartupConfig } from './server/startupConfig.ts';
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
+  PersistentStateLockError,
   appendAuditLog,
   loadState,
   PersistentStateError,
@@ -104,8 +105,7 @@ import {
 } from './server/serviceAuth.ts';
 import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
 import { validateOllamaBaseUrl } from './server/brainProviders.ts';
-
-const PORT = 3000;
+import { registerProbes } from './server/probes.ts';
 
 function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknown> {
   return typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
@@ -184,7 +184,7 @@ function isLoopbackAddress(address: string | undefined): boolean {
 }
 
 async function startServer() {
-  const startupMode = resolveStartupMode(process.argv.slice(2), process.env);
+  const { mode: startupMode, host, port } = resolveStartupConfig(process.argv.slice(2), process.env);
   if (startupMode === 'development') process.env.NODE_ENV = 'development';
   const releaseProcessLock = acquireSingleProcessLock();
   process.once('exit', () => {
@@ -200,7 +200,9 @@ async function startServer() {
   app.disable('x-powered-by');
   const trustedProxies = (process.env.FX1_TRUSTED_PROXY || '').split(',').map((value) => value.trim()).filter(Boolean);
   if (trustedProxies.length) app.set('trust proxy', trustedProxies);
+  const probes = registerProbes(app);
   app.use(applyHttpSecurityHeaders);
+  app.use(probes.gate);
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -298,10 +300,12 @@ async function startServer() {
   });
 
   // 2. Heart Health & Module Registry
-  app.get('/api/health', async (req, res) => {
-    const force = req.query.probe === '1';
-    const snapshot = await buildSystemHealthSnapshot(force);
-    res.json(snapshot);
+  app.get('/api/health', requireAuth(), async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store').json(await buildSystemHealthSnapshot(req.query.probe === '1'));
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.get(
@@ -1518,17 +1522,21 @@ async function startServer() {
   });
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
     if (err instanceof PersistentStateError) {
       res.status(503).json({ error: 'Persistent application state is unavailable. Administrator recovery is required.' });
       return;
     }
-    next(err);
+    const status = (err as { status?: number } | null)?.status;
+    if (status && Number.isInteger(status) && status >= 400 && status < 500) {
+      res.status(status).json({ error: 'Request rejected.' });
+      return;
+    }
+    res.status(500).json({ error: 'Request failed.' });
   });
 
-  // Start Breathing Supervisor
-  startBreathingSupervisor();
-
-  const httpServer = http.createServer(app);
+  const httpServer = http.createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, app);
+  let closeDevServer: (() => Promise<void>) | undefined;
 
   // Mount Vite Dev Middleware or Static Production Build
   const isProd = process.env.NODE_ENV === 'production';
@@ -1542,6 +1550,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    closeDevServer = () => vite.close();
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -1553,24 +1562,57 @@ async function startServer() {
     }
   }
 
-  const listenHost = process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0';
-  httpServer.listen(PORT, listenHost, () => {
-    console.log(`[FX1] Living Intelligence Control Plane listening on ${listenHost}:${PORT}`);
-  });
-
-  const shutdown = () => {
-    stopBreathingSupervisor();
-    httpServer.close(() => process.exit(0));
-  };
+  let draining = false;
+  function shutdown() {
+    if (draining) return;
+    draining = true;
+    probes.stop();
+    const supervisorStopped = stopBreathingSupervisor();
+    const deadline = setTimeout(() => {
+      console.error('SHADOWCORE shutdown deadline exceeded.');
+      httpServer.closeAllConnections();
+      process.exit(1);
+    }, 15_000);
+    const devClosed = closeDevServer?.();
+    const httpClosed = new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => { if (error) reject(error); else resolve(); });
+    });
+    void (async () => {
+      const results = await Promise.allSettled([httpClosed, supervisorStopped, devClosed]);
+      const failed = results.some((result) => result.status === 'rejected');
+      let code = failed || process.exitCode ? 1 : 0;
+      try {
+        await closeNeonPool();
+      } catch {
+        code = 1;
+      }
+      clearTimeout(deadline);
+      if (code) console.error('SHADOWCORE shutdown cleanup failed.');
+      process.exit(code);
+    })();
+  }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  httpServer.on('error', () => {
+    console.error('SHADOWCORE HTTP listener failed.');
+    process.exitCode = 1;
+    shutdown();
+  });
+  startBreathingSupervisor();
+  httpServer.listen(port, host, () => {
+    if (draining) return;
+    probes.ready();
+    console.log('SHADOWCORE HTTP listener ready.');
+  });
 }
 
 startServer().catch((err) => {
-  if (err instanceof PersistentStateError) {
+  if (err instanceof PersistentStateLockError) {
+    console.error('SHADOWCORE_STATE_LOCK_HELD: Another SHADOWCORE process holds the persistent-state lock.');
+  } else if (err instanceof PersistentStateError) {
     console.error('Failed to start FX1 server: persisted application state is unavailable or invalid; startup stopped.');
   } else {
-    console.error('Failed to start FX1 server:', err);
+    console.error('SHADOWCORE startup failed. Check startup mode, PORT, session settings and persistent volume.');
   }
   process.exit(1);
 });

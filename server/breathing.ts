@@ -5,7 +5,7 @@ import { executeAssessmentAdapter } from './scanners.ts';
 import { appendAuditLog, loadState, purgeExpiredRecords, updateState } from './store.ts';
 
 let supervisorTimer: ReturnType<typeof setInterval> | null = null;
-let isTicking = false;
+let activeTick: Promise<void> | null = null;
 const activeControllers = new Map<string, AbortController>();
 
 export function enqueueTask(params: {
@@ -77,11 +77,13 @@ export function cancelTask(taskId: string, actor: string): boolean {
 }
 
 async function processPendingQueue(): Promise<void> {
+  const internetConnected = await checkInternetConnectivity(false);
+  if (!supervisorTimer) return;
+
   const state = loadState();
   const runningCount = state.tasks.filter((t) => t.status === 'running').length;
   if (runningCount >= 2) return;
 
-  const internetConnected = await checkInternetConnectivity(false);
   const nextTask = state.tasks
     .slice()
     .reverse()
@@ -184,14 +186,13 @@ function reconcileWorkerStaleness(): void {
 }
 
 async function breathingTick(): Promise<void> {
-  if (isTicking) return;
-  isTicking = true;
   try {
     recordHeartbeatBeat();
     reconcileWorkerStaleness();
     await checkInternetConnectivity(true);
+    if (!supervisorTimer) return;
     await processPendingQueue();
-    purgeExpiredRecords();
+    if (supervisorTimer) purgeExpiredRecords();
   } catch (err) {
     appendAuditLog({
       actor: 'fx1.breathing',
@@ -200,13 +201,11 @@ async function breathingTick(): Promise<void> {
       outcome: 'error',
       detail: err instanceof Error ? err.message : 'Supervisor tick error',
     });
-  } finally {
-    isTicking = false;
   }
 }
 
 export function startBreathingSupervisor(): void {
-  if (supervisorTimer) return;
+  if (supervisorTimer || activeTick) return;
 
   // Recover any tasks left in 'running' state after a restart
   let recovered = 0;
@@ -235,11 +234,15 @@ export function startBreathingSupervisor(): void {
   setSupervisorStatus(true);
   recordHeartbeatBeat();
   supervisorTimer = setInterval(() => {
-    void breathingTick();
+    if (!supervisorTimer || activeTick) return;
+    activeTick = breathingTick().catch(() => {
+      // Even the audit write can fail when the state volume is unavailable.
+      console.error('SHADOWCORE supervisor tick failed; audit storage unavailable.');
+    }).finally(() => { activeTick = null; });
   }, intervalMs);
 }
 
-export function stopBreathingSupervisor(): void {
+export async function stopBreathingSupervisor(): Promise<void> {
   if (supervisorTimer) {
     clearInterval(supervisorTimer);
     supervisorTimer = null;
@@ -249,4 +252,5 @@ export function stopBreathingSupervisor(): void {
   }
   activeControllers.clear();
   setSupervisorStatus(false);
+  await activeTick;
 }

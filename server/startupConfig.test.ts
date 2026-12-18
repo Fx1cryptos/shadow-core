@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { resolveStartupMode } from './startupConfig.ts';
+import { resolveStartupConfig, resolveStartupMode } from './startupConfig.ts';
 
 const productionArgs = ['--start-mode=production'];
 const developmentArgs = ['--start-mode=development'];
@@ -76,4 +76,18 @@ test('startup rejects a missing or duplicate explicit mode argument', () => {
     }),
     /explicit --start-mode/
   );
+});
+
+test('only an absent PORT defaults; both modes stay on loopback', () => {
+  assert.deepEqual(resolveStartupConfig(developmentArgs, {}), { mode: 'development', port: 3000, host: '127.0.0.1' });
+  const env = { NODE_ENV: 'production', FX1_SESSION_SECRET: validProductionSecret, FX1_DATA_DIR: validDataDirectory };
+  for (const port of [1, 8080, 65535]) {
+    assert.deepEqual(resolveStartupConfig(productionArgs, { ...env, PORT: String(port) }), { mode: 'production', port, host: '127.0.0.1' });
+  }
+});
+
+test('malformed PORT fails without echoing the rejected value', () => {
+  for (const PORT of ['', ' ', '0', '01', ' 123', '123 ', '1\n', '-1', '+1', '2.5', '1e3', '0xFF', '123abc', '65536', '9007199254740993']) {
+    assert.throws(() => resolveStartupConfig(developmentArgs, { PORT }), /^Error: PORT must be a decimal integer from 1 to 65535\.$/);
+  }
 });
