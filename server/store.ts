@@ -29,6 +29,7 @@ export interface StoredWorker extends WorkerRecord {
 }
 
 export interface StoredSession {
+  id?: string;
   tokenHash: string;
   operatorId: string;
   expiresAt: string;

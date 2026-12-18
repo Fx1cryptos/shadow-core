@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -52,8 +52,17 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
         running.resolve(signal);
       });
     });
-    updateState((draft) => { draft.tasks = []; });
+    updateState((draft) => {
+      draft.tasks = [];
+      draft.operators.push({ id: 'operator', username: 'fixture', role: 'analyst',
+        createdAt: '2026-01-01', passwordHash: 'unused-fixture' });
+      draft.sessions.push({ id: 'session', operatorId: 'operator', expiresAt: '2099-01-01', tokenHash: 'unused-fixture' });
+      draft.scopes.push({ id: 'test-scope', name: 'fixture', target: '93.184.216.34', authorizationRef: 'fixture',
+        ownerContact: 'test', approved: true, allowedModules: ['http_headers'], permittedPorts: [443],
+        rateLimitPerMinute: 2, validUntil: '2099-01-01', createdAt: '2026-01-01', createdBy: 'fixture' });
+    });
     enqueueTask({ idempotencyKey: 'stop-during-assessment', kind: 'assessment', title: 'Active synthetic assessment',
+      authorization: { operatorId: 'operator', sessionId: 'session' },
       payload: { scopeId: 'test-scope', target: '93.184.216.34', moduleId: 'http_headers' } });
     startBreathingSupervisor();
     t.mock.timers.tick(3000);
@@ -67,8 +76,12 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
     assert.equal(loadState().assessments.length, 0);
     assert.equal(inFlight()?.status, 'running');
     startBreathingSupervisor();
-    assert.equal(inFlight()?.status, 'queued');
+    assert.equal(inFlight()?.status, 'failed');
+    assert.match(inFlight()?.lastError ?? '', /review/);
     assert.equal(inFlight()?.attempts, 1);
+    const persisted = JSON.parse(await readFile(path.join(dataDirectory, 'state.json'), 'utf8'));
+    assert.equal(persisted.tasks.find((entry: { idempotencyKey: string }) =>
+      entry.idempotencyKey === 'stop-during-assessment').status, 'failed');
     await stopBreathingSupervisor();
   } finally {
     probe.resolve(new Response(null, { status: 200 }));

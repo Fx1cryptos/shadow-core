@@ -11,7 +11,7 @@ import type {
 import { loadState } from './store.ts';
 import type { ApprovedKnowledge } from './learning.ts';
 import { filterEvidenceForBrainCloud } from './evidencePrivacy.ts';
-import { filterAccessibleEvidence } from './cameraAuthorization.ts';
+import { workstationBrainEvidence } from './brainHistory.ts';
 import { requestBrainProvider, validateOllamaBaseUrl, withDeterministicFallback } from './brainProviders.ts';
 export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean; models: string[] }> {
   try {
@@ -352,22 +352,21 @@ export async function queryBrain(params: {
   operatorId: string;
   /** Set by the signed route only after account/device authentication. */
   accountId?: string;
+  workstationAccountId?: string;
+  assertWorkstationAccess?: () => void;
   learningContext?: ApprovedKnowledge[];
   signal?: AbortSignal;
 }): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
   const state = loadState();
   const isAccountRequest = params.accountId !== undefined;
-  const scopes = isAccountRequest
-    ? state.scopes.filter((scope) => scope.accountId === params.accountId)
-    : state.scopes;
+  const accountId = isAccountRequest ? params.accountId : params.workstationAccountId;
+  const scopes = state.scopes.filter((scope) => scope.accountId === accountId);
   const scopeIds = new Set(scopes.map((scope) => scope.id));
-  const assessments = isAccountRequest
-    ? state.assessments.filter((assessment) => scopeIds.has(assessment.scopeId))
-    : state.assessments;
+  const assessments = state.assessments.filter((assessment) => scopeIds.has(assessment.scopeId));
   // Workstation evidence is operator-owned; the signed account has no operator binding.
-  const visibleEvidence = isAccountRequest ? [] : filterAccessibleEvidence(params.operatorId, state.evidence);
+  const visibleEvidence = isAccountRequest ? [] : workstationBrainEvidence(state, params.operatorId, accountId);
   const selectedEvidence =
-    params.contextEvidenceIds && params.contextEvidenceIds.length > 0
+    params.contextEvidenceIds !== undefined
       ? visibleEvidence.filter((e) => params.contextEvidenceIds!.includes(e.id))
       : visibleEvidence;
 
@@ -399,6 +398,7 @@ export async function queryBrain(params: {
   if (params.signal?.aborted) throw new Error('Brain request was cancelled.');
   const statuses = await getProviderStatuses(params.internetConnected);
   const chosen = selectBrainProvider(statuses, params.preferredProvider, params.internetConnected);
+  params.assertWorkstationAccess?.();
 
   if (chosen.id === 'deterministic') {
     const reason = !params.internetConnected

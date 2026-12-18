@@ -17,15 +17,15 @@ import type {
   UserRole,
   ValidationStatus,
   PrivateCameraRegistration,
-  WorkerJob,
 } from './src/types/fx1.ts';
 import { queryBrain } from './server/brain.ts';
+import { workstationBrainEvidence, visibleBrainHistory } from './server/brainHistory.ts';
+import { publicQueuedTask } from './server/queuedAuthorization.ts';
 import {
   createLearningRecord,
   isNeonUnavailable,
   LearningRequestError,
   loadLearningSnapshot,
-  registerDevice,
   revokeDevice,
   reviewLearningRecord,
   submitFeedback,
@@ -74,6 +74,7 @@ import {
   revokeOperatorSessions,
   revokeSessionToken,
   signSessionToken,
+  verifySessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
 import { resolveStartupConfig } from './server/startupConfig.ts';
@@ -368,15 +369,14 @@ async function startServer() {
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/register',
     requireServiceAuth('devices:manage'),
-    track(async (req: AuthenticatedServiceRequest, res) => {
-      const body = servicePayload(req);
-      await respondLearning(res, () => registerDevice({
-        accountId: stringField(body, 'accountId'),
-        deviceId: stringField(body, 'deviceId'),
-        deviceToken: stringField(body, 'deviceToken'),
-        label: stringField(body, 'label'),
-      }), 201);
-    })
+    (req: AuthenticatedServiceRequest, res) => {
+      appendAuditLog({
+        actor: req.service!.id, role: 'service', actorType: 'service', serviceId: req.service!.id,
+        serviceKeyId: req.service!.keyId, action: 'device:enrollment', outcome: 'denied',
+        detail: 'Independent account approval is unavailable.',
+      });
+      res.set('Cache-Control', 'no-store').status(403).json({ error: 'Device enrollment requires independent account approval.' });
+    }
   );
 
   app.post(
@@ -617,13 +617,14 @@ async function startServer() {
     const nmapContent = typeof req.body?.nmapContent === 'string' ? req.body.nmapContent : undefined;
     const queueIfOffline = Boolean(req.body?.queueIfOffline);
 
-    const authz = authorizeAssessmentRequest({
+    const assessRequest = {
       scopeId,
       target,
       moduleId,
-      actor: req.operator?.username || 'operator',
-      role: req.operator?.role || 'analyst',
-    });
+      actor: req.operator!.username,
+      role: req.operator!.role,
+    };
+    const authz = authorizeAssessmentRequest({ ...assessRequest, consumeRateLimit: false });
 
     if (!authz.allowed) {
       res.status(403).json({ error: authz.reason || 'Assessment denied by policy engine.' });
@@ -633,7 +634,12 @@ async function startServer() {
     const internetConnected = await checkInternetConnectivity(false);
     if (!internetConnected && moduleId !== 'nmap_import') {
       if (queueIfOffline) {
+        if (!req.sessionId || scopeAccountId !== undefined || authz.scope?.accountId !== undefined) {
+          res.status(403).json({ error: 'Queued assessments require a current local workstation session and local scope.' });
+          return;
+        }
         const queued = enqueueTask({
+          authorization: { operatorId: req.operator!.id, sessionId: req.sessionId },
           idempotencyKey: `assess:${scopeId}:${moduleId}:${authz.normalizedHost}:${Math.floor(Date.now() / 60000)}`,
           kind: 'assessment',
           title: `${moduleId} on ${authz.normalizedHost}`,
@@ -646,7 +652,7 @@ async function startServer() {
         });
         res.status(202).json({
           queued: true,
-          task: queued.task,
+          task: publicQueuedTask(queued.task),
           message: 'Offline mode active: network assessment queued in Breathing supervisor for execution upon reconnection.',
         });
         return;
@@ -657,6 +663,12 @@ async function startServer() {
       return;
     }
 
+    const currentOperator = verifySessionToken(req.headers.authorization!.slice(7).trim());
+    if (currentOperator?.id !== req.operator!.id || !['admin', 'analyst'].includes(currentOperator.role) ||
+        !authorizeAssessmentRequest({ ...assessRequest, role: currentOperator.role }).allowed) {
+      res.status(403).json({ error: 'Assessment is no longer authorized.' });
+      return;
+    }
     try {
       const record = await executeAssessmentAdapter({
         scopeId,
@@ -967,11 +979,9 @@ async function startServer() {
   // 7. Brain — Multi-Provider Intelligence Core
   app.get('/api/brain/messages', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    const allowedEvidenceIds = new Set(filterAccessibleEvidence(req.operator!.id, state.evidence).map((item) => item.id));
-    const messages = state.brainMessages.filter((message) =>
-      Array.isArray(message.contextEvidenceIds) && message.contextEvidenceIds.every((id) => allowedEvidenceIds.has(id))
-    );
-    res.json({ messages });
+    const allowedEvidenceIds = new Set(workstationBrainEvidence(state, req.operator!.id, scopeAccountId).map((item) => item.id));
+    const messages = visibleBrainHistory(state.brainMessages, req.operator!.id, scopeAccountId, allowedEvidenceIds);
+    res.set('Cache-Control', 'no-store').json({ messages });
   });
 
   app.post('/api/brain/query', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
@@ -996,28 +1006,49 @@ async function startServer() {
       }
     }
 
+    const internetConnected = await checkInternetConnectivity(false);
+    const stillAuthorized = () => {
+      const operator = verifySessionToken(req.headers.authorization!.slice(7).trim());
+      return operator?.id === req.operator!.id && ['admin', 'analyst'].includes(operator.role);
+    };
+    if (!stillAuthorized()) {
+      res.status(403).json({ error: 'Brain access is no longer authorized.' });
+      return;
+    }
     const requestedEvidenceIds = Array.isArray(req.body?.contextEvidenceIds)
       ? req.body.contextEvidenceIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    const availableEvidence = filterAccessibleEvidence(req.operator!.id, loadState().evidence);
-    const contextEvidenceIds = availableEvidence
-      .filter((item) => requestedEvidenceIds.length === 0 || requestedEvidenceIds.includes(item.id))
-      .map((item) => item.id);
+      : undefined;
+    const availableEvidence = workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId);
+    const allowedEvidence = new Set(availableEvidence.map((item) => item.id));
+    if (requestedEvidenceIds?.some((id: string) => !allowedEvidence.has(id))) {
+      res.status(403).json({ error: 'Requested Brain evidence is unavailable.' });
+      return;
+    }
+    const contextEvidenceIds = requestedEvidenceIds ?? [...allowedEvidence];
+    const owner = { ownerOperatorId: req.operator!.id, ownerAccountId: scopeAccountId };
+    const assertWorkstationAccess = () => {
+      const current = new Set(workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId).map((item) => item.id));
+      if (req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
+        throw Object.assign(new Error('Brain access or evidence is no longer authorized.'), { status: 403 });
+      }
+    };
     const userMsg: BrainMessage = {
       id: crypto.randomUUID(),
       role: 'user',
+      ...owner,
       content: prompt,
       contextEvidenceIds,
       createdAt: new Date().toISOString(),
     };
 
-    const internetConnected = await checkInternetConnectivity(false);
     const reply = await queryBrain({
       prompt,
       preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
       internetConnected,
       contextEvidenceIds,
       operatorId: req.operator!.id,
+      workstationAccountId: scopeAccountId,
+      assertWorkstationAccess,
     });
 
     const brainMsg: BrainMessage = {
@@ -1026,8 +1057,11 @@ async function startServer() {
       createdAt: new Date().toISOString(),
       contextEvidenceIds,
       ...reply,
+      ...owner,
     };
 
+    if (req.aborted || res.destroyed) return;
+    assertWorkstationAccess();
     updateState((draft) => {
       draft.brainMessages.push(userMsg, brainMsg);
       if (draft.brainMessages.length > 100) {
@@ -1128,13 +1162,13 @@ async function startServer() {
   });
 
   // 9. Breathing Task Queue & Offline Sync Reconciliation
-  app.get('/api/queue', requireAuth(), (_req, res) => {
-    const state = loadState();
-    res.json({ tasks: state.tasks });
+  app.get('/api/queue', requireAuth(), (req: AuthenticatedRequest, res) => {
+    const tasks = loadState().tasks.filter((task) => task.authorization?.operatorId === req.operator!.id);
+    res.set('Cache-Control', 'no-store').json({ tasks: tasks.map(publicQueuedTask) });
   });
 
   app.post('/api/queue/:id/cancel', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
-    const ok = cancelTask(req.params.id, req.operator?.username || 'operator');
+    const ok = cancelTask(req.params.id, req.operator!.id, req.operator!.username);
     if (!ok) {
       res.status(404).json({ error: 'Task not found or already finalized.' });
       return;
@@ -1192,12 +1226,18 @@ async function startServer() {
             moduleId: item.payload.moduleId as AssessmentModuleId,
             actor: req.operator?.username || 'offline-sync',
             role: req.operator?.role || 'analyst',
+            consumeRateLimit: false,
           });
           if (!authz.allowed) {
             results.push({ clientMutationId: item.clientMutationId, status: 'conflict', detail: authz.reason });
             continue;
           }
+          if (!req.sessionId || scopeAccountId !== undefined || authz.scope?.accountId !== undefined) {
+            results.push({ clientMutationId: item.clientMutationId, status: 'conflict', detail: 'A current local session and local scope are required.' });
+            continue;
+          }
           enqueueTask({
+            authorization: { operatorId: req.operator!.id, sessionId: req.sessionId },
             idempotencyKey: `sync:${item.clientMutationId}`,
             kind: 'assessment',
             title: `${item.payload.moduleId} on ${authz.normalizedHost}`,
@@ -1279,55 +1319,11 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/workers/:id/jobs', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
-    const state = loadState();
-    const worker = state.workers.find((w) => w.id === req.params.id && w.status !== 'revoked');
-    if (!worker) {
-      res.status(404).json({ error: 'Active worker not found.' });
-      return;
-    }
-    const scopeId = String(req.body?.scopeId || '');
-    const target = String(req.body?.target || '');
-    const adapter = req.body?.adapter as WorkerJob['adapter'];
-    if (!['dns_lookup', 'http_headers', 'nmap_parse', 'tls_inspect'].includes(adapter)) {
-      res.status(400).json({ error: 'Invalid worker adapter.' });
-      return;
-    }
+  function remoteDispatchUnavailable(_req: Request, res: Response): void {
+    res.set('Cache-Control', 'no-store').status(503).json({ error: 'Remote dispatch requires verified claim and lease authorization.' });
+  }
 
-    const mappedModule: AssessmentModuleId =
-      adapter === 'dns_lookup' ? 'dns_intel' : adapter === 'http_headers' ? 'http_headers' : 'nmap_import';
-    const authz = authorizeAssessmentRequest({
-      scopeId,
-      target,
-      moduleId: mappedModule,
-      actor: req.operator?.username || 'operator',
-      role: req.operator?.role || 'analyst',
-    });
-    if (!authz.allowed) {
-      res.status(403).json({ error: authz.reason });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const job: WorkerJob = {
-      id: crypto.randomUUID(),
-      workerId: worker.id,
-      scopeId,
-      target: authz.normalizedHost || target,
-      adapter,
-      params: {},
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      createdBy: req.operator?.username || 'operator',
-      timeoutSec: 30,
-    };
-
-    updateState((draft) => {
-      draft.workerJobs.unshift(job);
-    });
-    res.status(201).json({ job });
-  });
+  app.post('/api/workers/:id/jobs', requireAuth(['admin', 'analyst']), remoteDispatchUnavailable);
 
   app.get('/api/workers/script', ...createWorkerScriptRoute(process.env.FX1_CONTROL_PLANE_ORIGIN));
 
@@ -1350,42 +1346,8 @@ async function startServer() {
     res.json({ ok: true, serverTime: now });
   });
 
-  app.get('/api/worker/jobs', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
-    const worker = req.worker!;
-    const assigned: WorkerJob[] = [];
-    updateState((draft) => {
-      for (const job of draft.workerJobs) {
-        if (job.workerId === worker.id && job.status === 'queued') {
-          job.status = 'assigned';
-          job.updatedAt = new Date().toISOString();
-          assigned.push(job);
-        }
-      }
-    });
-    res.json({ jobs: assigned });
-  });
-
-  app.post('/api/worker/jobs/:jobId/result', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
-    const worker = req.worker!;
-    let found = false;
-    updateState((draft) => {
-      const job = draft.workerJobs.find(
-        (j) => j.id === req.params.jobId && j.workerId === worker.id
-      );
-      if (job) {
-        job.status = req.body?.status === 'failed' ? 'failed' : 'completed';
-        job.result = typeof req.body?.result === 'object' ? req.body.result : undefined;
-        job.error = typeof req.body?.error === 'string' ? req.body.error : undefined;
-        job.updatedAt = new Date().toISOString();
-        found = true;
-      }
-    });
-    if (!found) {
-      res.status(404).json({ error: 'Assigned worker job not found.' });
-      return;
-    }
-    res.json({ ok: true });
-  });
+  app.get('/api/worker/jobs', requireWorkerAuth, remoteDispatchUnavailable);
+  app.post('/api/worker/jobs/:jobId/result', requireWorkerAuth, remoteDispatchUnavailable);
 
   // 11. Settings, Operator Management & Audit Logs
   app.get('/api/audit', requireAuth(['admin', 'analyst']), (_req, res) => {

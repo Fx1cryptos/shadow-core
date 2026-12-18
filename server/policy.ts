@@ -93,6 +93,7 @@ export function authorizeAssessmentRequest(params: {
   moduleId: AssessmentModuleId;
   actor: string;
   role: string;
+  consumeRateLimit?: boolean;
 }): { allowed: boolean; scope?: TargetScope; normalizedHost?: string; reason?: string } {
   const state = loadState();
   const scope = state.scopes.find((s) => s.id === params.scopeId);
@@ -120,7 +121,7 @@ export function authorizeAssessmentRequest(params: {
     return { allowed: false, reason: 'Target Scope is marked unapproved.' };
   }
 
-  if (Date.parse(scope.validUntil) < Date.now()) {
+  if (!(Date.parse(scope.validUntil) > Date.now())) {
     appendAuditLog({
       actor: params.actor,
       role: params.role,
@@ -178,6 +179,8 @@ export function authorizeAssessmentRequest(params: {
       return { allowed: false, reason: msg };
     }
   }
+
+  if (params.consumeRateLimit === false) return { allowed: true, scope, normalizedHost };
 
   // Sliding window rate limit enforcement
   const now = Date.now();

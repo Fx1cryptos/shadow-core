@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { AssessmentModuleId, QueuedTask } from '../src/types/fx1.ts';
 import { checkInternetConnectivity, recordHeartbeatBeat, setSupervisorStatus } from './heart.ts';
+import { authorizeLocalQueuedAssessment } from './queuedAuthorization.ts';
 import { executeAssessmentAdapter } from './scanners.ts';
 import { appendAuditLog, loadState, purgeExpiredRecords, updateState } from './store.ts';
 
@@ -14,11 +15,14 @@ export function enqueueTask(params: {
   title: string;
   payload: Record<string, unknown>;
   maxAttempts?: number;
+  authorization?: QueuedTask['authorization'];
 }): { task: QueuedTask; deduplicated: boolean } {
   const state = loadState();
   const existing = state.tasks.find(
     (t) =>
       t.idempotencyKey === params.idempotencyKey &&
+      t.authorization?.operatorId === params.authorization?.operatorId &&
+      t.authorization?.sessionId === params.authorization?.sessionId &&
       (t.status === 'queued' || t.status === 'running')
   );
   if (existing) {
@@ -30,6 +34,7 @@ export function enqueueTask(params: {
     id: crypto.randomUUID(),
     idempotencyKey: params.idempotencyKey,
     kind: params.kind,
+    authorization: params.authorization,
     title: params.title,
     payload: params.payload,
     status: 'queued',
@@ -49,7 +54,9 @@ export function enqueueTask(params: {
   return { task, deduplicated: false };
 }
 
-export function cancelTask(taskId: string, actor: string): boolean {
+export function cancelTask(taskId: string, operatorId: string, actor: string): boolean {
+  const owned = loadState().tasks.some((task) => task.id === taskId && task.authorization?.operatorId === operatorId);
+  if (!owned) return false;
   const controller = activeControllers.get(taskId);
   if (controller) {
     controller.abort();
@@ -100,6 +107,20 @@ async function processPendingQueue(): Promise<void> {
     return;
   }
 
+  if (!authorizeLocalQueuedAssessment(nextTask, true)) {
+    updateState((draft) => {
+      const task = draft.tasks.find((item) => item.id === nextTask.id && item.status === 'queued');
+      if (task) {
+        task.status = 'failed';
+        task.lastError = 'Queued work is no longer authorized or requires a fresh request.';
+        task.updatedAt = new Date().toISOString();
+      }
+    });
+    appendAuditLog({ actor: 'fx1.breathing', role: 'system', action: 'breathing:task:claim',
+      target: nextTask.id, outcome: 'denied', detail: 'Queued work failed authorization at claim.' });
+    return;
+  }
+
   updateState((draft) => {
     const t = draft.tasks.find((item) => item.id === nextTask.id);
     if (t) {
@@ -115,6 +136,7 @@ async function processPendingQueue(): Promise<void> {
 
   try {
     if (nextTask.kind === 'assessment') {
+      if (!authorizeLocalQueuedAssessment(nextTask, false)) throw new Error('Queued work is no longer authorized.');
       const record = await executeAssessmentAdapter({
         scopeId: String(nextTask.payload.scopeId),
         target: String(nextTask.payload.target),
@@ -125,6 +147,7 @@ async function processPendingQueue(): Promise<void> {
       });
 
       controller.signal.throwIfAborted();
+      if (!authorizeLocalQueuedAssessment(nextTask, false)) throw new Error('Assessment authorization changed during execution.');
       updateState((draft) => {
         draft.assessments.unshift(record);
         const t = draft.tasks.find((item) => item.id === nextTask.id);
@@ -151,11 +174,7 @@ async function processPendingQueue(): Promise<void> {
       if (!t || t.status === 'cancelled') return;
       t.lastError = msg;
       t.updatedAt = new Date().toISOString();
-      if (t.attempts < t.maxAttempts) {
-        t.status = 'queued';
-      } else {
-        t.status = 'failed';
-      }
+      t.status = 'failed';
     });
     appendAuditLog({
       actor: 'fx1.breathing',
@@ -211,12 +230,13 @@ async function breathingTick(): Promise<void> {
 export function startBreathingSupervisor(): void {
   if (supervisorTimer || activeTick) return;
 
-  // Recover any tasks left in 'running' state after a restart
+  // Preserve interrupted work for review; execution outcome and retry safety are unknown.
   let recovered = 0;
   updateState((draft) => {
     for (const task of draft.tasks) {
       if (task.status === 'running') {
-        task.status = 'queued';
+        task.status = 'failed';
+        task.lastError = 'Interrupted work requires review before a fresh request.';
         task.updatedAt = new Date().toISOString();
         recovered++;
       }
@@ -229,7 +249,7 @@ export function startBreathingSupervisor(): void {
       role: 'system',
       action: 'breathing:startup:recover',
       outcome: 'success',
-      detail: `Recovered ${recovered} interrupted task(s) back into the local queue.`,
+      detail: `Recovered ${recovered} interrupted task(s) for manual review.`,
     });
   }
 

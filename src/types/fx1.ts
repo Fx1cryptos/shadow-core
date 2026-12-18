@@ -209,6 +209,8 @@ export interface BrainActionProposal {
 
 export interface BrainMessage {
   id: string;
+  ownerOperatorId?: string;
+  ownerAccountId?: string;
   role: 'user' | 'brain';
   content: string;
   providerUsed?: AIProviderId;
@@ -253,6 +255,7 @@ export interface WorkerJob {
 
 export interface QueuedTask {
   id: string;
+  authorization?: { operatorId: string; sessionId: string };
   idempotencyKey: string;
   kind: 'assessment' | 'brain_digest' | 'worker_dispatch' | 'sync_reconcile';
   title: string;

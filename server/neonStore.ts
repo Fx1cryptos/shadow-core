@@ -177,10 +177,10 @@ export async function withAccountTransaction<T>(
   assertAcquisitionAllowed();
   if (await verifiedRuntimeTarget() !== 'verified') throw new NeonStoreUnavailableError();
   const client = await acquireClient();
-  let transactionOpen = false;
+  // A failed BEGIN acknowledgment can leave the connection in an unknown state.
+  let discardClient = false;
   try {
     await client.query('BEGIN');
-    transactionOpen = true;
     await client.query("SELECT set_config('app.fx1_account_id', $1, true)", [accountId]);
     await client.query(
       'INSERT INTO fx1_accounts (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING',
@@ -188,22 +188,20 @@ export async function withAccountTransaction<T>(
     );
     const result = await operation(client);
     await client.query('COMMIT');
-    transactionOpen = false;
     return result;
   } catch (error) {
-    if (transactionOpen) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError(
-          [error, rollbackError],
-          'Neon transaction failed and could not be rolled back.',
-        );
-      }
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      discardClient = true;
+      throw new AggregateError(
+        [error, rollbackError],
+        'Neon transaction failed and could not be rolled back.',
+      );
     }
     throw error;
   } finally {
-    client.release();
+    client.release(discardClient);
   }
 }
 
