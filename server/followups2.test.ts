@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import https from 'node:https';
 import dns from 'node:dns/promises';
 import { test } from 'node:test';
 import type { PoolClient } from 'pg';
@@ -8,7 +9,7 @@ import { addQueuedTask, claimQueuedTask, finishAssessmentClaim, MAX_QUEUE_RECORD
 import { runEmailSecurity, runHttpHeaderAudit } from './scanners.ts';
 import { resolveStartupConfig, RestoreAuthorizationHoldError } from './startupConfig.ts';
 
-test('account-wide snapshot preserves learning metadata but neither device gets any private interaction', async () => {
+test('account-wide snapshot withholds metadata and private interactions from both devices', async () => {
   const accountId = 'fx1_' + 'a'.repeat(64);
   const devices = ['12345678-1234-4234-8234-123456789abc', '12345678-1234-4234-8234-123456789abd'];
   const owners = new Map<string, { prompt: string; answer: string }>();
@@ -41,7 +42,7 @@ test('account-wide snapshot preserves learning metadata but neither device gets 
   for (const credential of credentials) {
     const snapshot = await loadLearningSnapshot(credential, run);
     assert.deepEqual(snapshot.interactions, []);
-    assert.equal(snapshot.devices.length, 2);
+    assert.deepEqual(snapshot, { records: [], devices: [], events: [], feedback: [], interactions: [] });
     assert.doesNotMatch(JSON.stringify(snapshot), /private-(?:prompt|answer)/);
   }
 });
@@ -61,7 +62,7 @@ test('authorization revoked while DNS is pending blocks the HTTP stage', async (
     dnsEntered.resolve();
     return dnsDone.promise;
   });
-  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected outbound request'); });
+  const network = t.mock.method(https, 'request', () => { throw new Error('unexpected outbound request'); });
   let authorized = true;
   const controller = new AbortController();
   const check = () => {
@@ -83,7 +84,7 @@ test('cancellation while DNS is pending prevents the following HTTP request', as
   const entered = Promise.withResolvers<void>();
   const resolved = Promise.withResolvers<Array<{ address: string; family: number }>>();
   t.mock.method(dns, 'lookup', () => { entered.resolve(); return resolved.promise; });
-  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected outbound request'); });
+  const network = t.mock.method(https, 'request', () => { throw new Error('unexpected outbound request'); });
   const controller = new AbortController();
   const result = assert.rejects(runHttpHeaderAudit('synthetic.example', controller.signal), { name: 'AbortError' });
   await entered.promise;

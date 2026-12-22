@@ -1,3 +1,5 @@
+import https from 'node:https';
+import { EventEmitter } from 'node:events';
 import dns from 'node:dns/promises';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -41,18 +43,17 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
 
     const running = Promise.withResolvers<AbortSignal>();
     const cancelled = Promise.withResolvers<void>();
-    probeFetch.mock.mockImplementation(async (input: RequestInfo | URL, options?: RequestInit) => {
-      if (String(input).startsWith('https://dns.google/')) return new Response(null, { status: 200 });
-      assert.equal(String(input), 'https://93.184.216.34/');
-      assert.ok(options?.signal);
+    probeFetch.mock.mockImplementation(async () => new Response(null, { status: 200 }));
+    const outbound = t.mock.method(https, 'request', (options: https.RequestOptions) => {
+      assert.equal(options.hostname, '93.184.216.34');
       const signal = options.signal;
-      return new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener('abort', () => {
-          cancelled.resolve();
-          reject(signal.reason);
-        }, { once: true });
-        running.resolve(signal);
-      });
+      assert.ok(signal);
+      const request = new EventEmitter();
+      signal.addEventListener('abort', () => {
+        cancelled.resolve();
+        request.emit('error', signal.reason);
+      }, { once: true });
+      return Object.assign(request, { end: () => running.resolve(signal) });
     });
     updateState((draft) => {
       draft.tasks = [];
@@ -93,6 +94,10 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
       return lookupDone.promise;
     });
     let attemptedHttp = 0;
+    outbound.mock.mockImplementation(() => {
+      attemptedHttp++;
+      throw Error('Unexpected outbound HTTPS');
+    });
     probeFetch.mock.mockImplementation(async (input: RequestInfo | URL) => {
       if (String(input).startsWith('https://dns.google/')) return new Response(null, { status: 200 });
       attemptedHttp++;

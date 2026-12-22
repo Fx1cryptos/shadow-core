@@ -89,6 +89,7 @@ export default function App() {
     hasEnvPasscode: boolean;
   }>({ loaded: false, needsSetup: false, hasEnvPasscode: false });
   const [session, setSession] = useState<AuthSession | null>(null);
+  const [cleanupPending, setCleanupPending] = useState(false);
   const [brainBoundary] = useState(createBrainSessionBoundary);
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>('command');
@@ -126,6 +127,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       const cached = await loadWorkspaceSnapshot();
+      setCleanupPending(!cached.historyCleared);
       if (cached.health) setHealth(cached.health);
       if (cached.scopes.length) setScopes(cached.scopes);
       if (cached.assessments.length) setAssessments(cached.assessments);
@@ -329,7 +331,7 @@ export default function App() {
   const changeSession = (next: AuthSession | null) => {
     brainBoundary.change(next, () => setBrainMessages([]));
     setSession(next);
-    void purgeLegacyBrainHistory();
+    retryCleanup();
   };
 
   const handleDispatchVoiceToBrain = async (transcript: string, confirmationToken: string, transcriptSha256: string): Promise<string | null> => {
@@ -354,6 +356,16 @@ export default function App() {
     });
   };
 
+  function retryCleanup() {
+    void purgeLegacyBrainHistory().then((ok) => setCleanupPending(!ok));
+  }
+  const cleanupNotice = cleanupPending && (
+    <div role="alert" className="fixed bottom-20 inset-x-4 z-50 bg-amber-100 text-black p-3">
+      Private history cleanup is pending. Close other tabs and allow browser storage.
+      <button className="ml-2 underline" onClick={retryCleanup}>Retry cleanup</button>
+    </div>
+  );
+
   if (!authStatus.loaded) {
     return (
       <div className="min-h-screen bg-[#0b0f14] flex items-center justify-center text-sm text-slate-400">
@@ -364,11 +376,11 @@ export default function App() {
 
   if (!session) {
     return (
-      <AuthGate
+      <>{cleanupNotice}<AuthGate
         needsSetup={authStatus.needsSetup}
         hasEnvPasscode={authStatus.hasEnvPasscode}
         onAuthenticated={changeSession}
-      />
+      /></>
     );
   }
 
@@ -376,6 +388,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0f14] text-slate-100 pb-20 md:pb-10">
+      {cleanupNotice}
       {/* Desktop 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6">

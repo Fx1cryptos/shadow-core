@@ -47,7 +47,7 @@ import {
 } from './server/eyes.ts';
 import { buildSystemHealthSnapshot, checkInternetConnectivity } from './server/heart.ts';
 import { authorizeAssessmentRequest, normalizeTargetHost } from './server/policy.ts';
-import { executeAssessmentAdapter } from './server/scanners.ts';
+import { registerAssessmentRoute } from './server/assessmentRoute.ts';
 import { applyHttpSecurityHeaders } from './server/httpSecurity.ts';
 import { bootstrapInitialAdmin } from './server/adminBootstrap.ts';
 import { eyesAuditDetail, isRestrictedEvidence } from './server/evidencePrivacy.ts';
@@ -611,85 +611,7 @@ async function startServer() {
     res.json({ assessments: state.assessments });
   });
 
-  app.post('/api/assessments/run', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
-    const scopeId = typeof req.body?.scopeId === 'string' ? req.body.scopeId : '';
-    const target = typeof req.body?.target === 'string' ? req.body.target : '';
-    const moduleId = req.body?.moduleId as AssessmentModuleId;
-    const nmapContent = typeof req.body?.nmapContent === 'string' ? req.body.nmapContent : undefined;
-    const queueIfOffline = Boolean(req.body?.queueIfOffline);
-
-    const assessRequest = {
-      scopeId,
-      target,
-      moduleId,
-      actor: req.operator!.username,
-      role: req.operator!.role,
-    };
-    const authz = authorizeAssessmentRequest({ ...assessRequest, consumeRateLimit: false });
-
-    if (!authz.allowed) {
-      res.status(403).json({ error: authz.reason || 'Assessment denied by policy engine.' });
-      return;
-    }
-
-    const internetConnected = await checkInternetConnectivity(false);
-    if (!internetConnected && moduleId !== 'nmap_import') {
-      if (queueIfOffline) {
-        if (!req.sessionId || scopeAccountId !== undefined || authz.scope?.accountId !== undefined) {
-          res.status(403).json({ error: 'Queued assessments require a current local workstation session and local scope.' });
-          return;
-        }
-        const queued = enqueueTask({
-          authorization: { operatorId: req.operator!.id, sessionId: req.sessionId },
-          idempotencyKey: `assess:${scopeId}:${moduleId}:${authz.normalizedHost}:${Math.floor(Date.now() / 60000)}`,
-          kind: 'assessment',
-          title: `${moduleId} on ${authz.normalizedHost}`,
-          payload: {
-            scopeId,
-            target: authz.normalizedHost,
-            moduleId,
-            executedBy: req.operator?.username || 'operator',
-          },
-        });
-        res.status(202).json({
-          queued: true,
-          task: publicQueuedTask(queued.task),
-          message: 'Offline mode active: network assessment queued in Breathing supervisor for execution upon reconnection.',
-        });
-        return;
-      }
-      res.status(503).json({
-        error: 'System is offline. Queue the task in Breathing or use local Nmap import.',
-      });
-      return;
-    }
-
-    const currentOperator = verifySessionToken(req.headers.authorization!.slice(7).trim());
-    if (currentOperator?.id !== req.operator!.id || !['admin', 'analyst'].includes(currentOperator.role) ||
-        !authorizeAssessmentRequest({ ...assessRequest, role: currentOperator.role }).allowed) {
-      res.status(403).json({ error: 'Assessment is no longer authorized.' });
-      return;
-    }
-    try {
-      const record = await executeAssessmentAdapter({
-        scopeId,
-        target: target || authz.normalizedHost || '',
-        moduleId,
-        executedBy: req.operator?.username || 'operator',
-        nmapContent,
-      });
-
-      updateState((draft) => {
-        draft.assessments.unshift(record);
-      });
-
-      res.status(201).json({ assessment: record });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Assessment execution failed.',
-      });
-    }
-  }));
+  registerAssessmentRoute(app, track, scopeAccountId);
 
   app.patch(
     '/api/assessments/:assessmentId/findings/:findingId',

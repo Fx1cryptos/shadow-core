@@ -40,7 +40,26 @@ For a future release decision, record the backup identity, target and schema fin
 
 ## Private Brain history and assessment leases
 
-The browser never reads private Brain messages from workspace IndexedDB and purges the legacy shared entry without removing other workspace records. Account-wide learning snapshots retain the legacy `interactions` array as empty and continue returning authorized learning metadata. The private interaction storage and its audit history are retained; there is no shared conversation export. Device enrollment and remote dispatch remain closed.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:19d945ae0d1643d8c33c46a6a004fd54e2a5c79ff4703d6bd34fb6ee66fc2263 -->
+
+The browser refuses legacy Brain cache reads and writes. Failed cleanup leaves a retry notice; successful deletion removes only the legacy key. Signed learning reads authenticate the device and return only constant empty arrays (records, devices, events, feedback, interactions). No metrics or operator data are classified for account export. Consumers must treat these fields as withheld, never as a deletion instruction. Coordinate clients expecting metrics before rollout. Device enrollment and remote dispatch remain closed.
+
+### Knowledge schema compatibility
+
+Verify the migration ledger and schema with the existing Phase 5 checks before admission. On verified 001, the JSON row projection has no deleted_at key and no deletion semantics. On 002, a non-null deletion timestamp excludes the record from context, review and revision. An approved replacement permanently suppresses its predecessor even after the replacement is removed. Preserve the audit rows. Missing columns on a purported 002 target are drift: fence the target, never downgrade its classification to 001. Upgrade only via the canonical migration procedure after separate approval. No runtime DDL or catch-and-retry without filters.
+
+### Required independent gate (design only; release blocked)
+
+There is no independent checkpoint authority today. The declared hold above remains mandatory. A normal local start cannot distinguish a coherent undeclared rollback. Require the following before admitting production traffic, including on apparently normal boots:
+
+1. An independently administered, monotonic ledger outside both restore domains must durably acknowledge authorization changes before they become effective. Bind the current epoch and sequence, deployment identity, database and local state fingerprints to a fresh challenge and short lease. Pin verification keys outside the application restore domain. Assign separate custodians for key rotation, incident declaration and two-person release.
+2. Reconcile session/operator grants and expiry against the identity issuer, device credential generations against the enrollment registry, service key fingerprints and permissions against the key registry, and every revocation against the external deny log. Require independent durable nonce consumption through the entire replay window and a queue journal binding original actor, grant, scope version, claim and effects. These are required external records, not available services. Missing history cannot certify a grant.
+3. The ingress controller and worker scheduler must start fenced. Normal boot requires exact current agreement. Declared recovery or any mismatch requires isolated reconciliation, invalidation of uncertain grants, continued replay denial, manual review of interrupted work and independently approved new epoch. Never accept a local flag, backup, database or test double as proof. Fence both old and new writers.
+4. Reject absent, stale, unavailable, conflicting or unverifiable checkpoints and expired leases. Recheck before effects and close ingress and cancel work on loss of authority. Append each decision, target identity, epoch, sequence, time, reason and approvers to an independent audit log without secrets. Audit failure also denies release. Exercise undeclared and declared rollback drills before independent sign-off.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 

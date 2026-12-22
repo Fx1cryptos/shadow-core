@@ -32,7 +32,12 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'clientMutationId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    let blocked = false;
+    req.onblocked = () => {
+      blocked = true;
+      reject(new Error('IndexedDB upgrade blocked'));
+    };
+    req.onsuccess = () => blocked ? req.result.close() : resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
   });
 }
@@ -74,7 +79,7 @@ export async function cacheGet<T>(key: string): Promise<T | null> {
   }
 }
 
-export async function purgeLegacyBrainHistory(): Promise<void> {
+export async function purgeLegacyBrainHistory(): Promise<boolean> {
   try {
     const db = await openDb();
     try {
@@ -88,8 +93,9 @@ export async function purgeLegacyBrainHistory(): Promise<void> {
     } finally {
       db.close();
     }
+    return true;
   } catch {
-    // Restricted storage does not make legacy history eligible for display.
+    return false;
   }
 }
 
@@ -109,8 +115,8 @@ export async function saveWorkspaceSnapshot(snapshot: Partial<OfflineWorkspaceSn
   }
 }
 
-export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot> {
-  const [health, scopes, assessments, evidence, reports] = await Promise.all([
+export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot & { historyCleared: boolean }> {
+  const [health, scopes, assessments, evidence, reports, historyCleared] = await Promise.all([
     cacheGet<SystemHealthSnapshot>('health'),
     cacheGet<TargetScope[]>('scopes'),
     cacheGet<AssessmentRecord[]>('assessments'),
@@ -119,6 +125,7 @@ export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot>
     purgeLegacyBrainHistory(),
   ]);
   return {
+    historyCleared,
     health,
     scopes: scopes || [],
     assessments: assessments || [],

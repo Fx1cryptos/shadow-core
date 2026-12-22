@@ -5,29 +5,24 @@ import { appendAuditLog, loadState } from './store.ts';
 
 const scopeRateWindows = new Map<string, number[]>();
 
+const restricted = new net.BlockList();
+for (const [network, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.31.196.0', 24], ['192.52.193.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['192.175.48.0', 24], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24],
+  ['224.0.0.0', 3],
+] as const) restricted.addSubnet(network, bits, 'ipv4');
+
+const globalV6 = new net.BlockList();
+globalV6.addSubnet('2000::', 3, 'ipv6');
+for (const [network, bits] of [
+  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20], ['2620:4f:8000::', 48],
+] as const) restricted.addSubnet(network, bits, 'ipv6');
+
 export function isPrivateOrReservedIp(ip: string): boolean {
-  const clean = ip.replace(/^::ffff:/i, '').trim().toLowerCase();
-  if (clean === '::1' || clean === '::' || clean === 'localhost') return true;
-  if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-    return true;
-  }
-  const version = net.isIP(clean);
-  if (version === 4) {
-    const octets = clean.split('.').map((n) => Number(n));
-    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n))) return true;
-    const [a, b] = octets;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // Link-local & cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // Multicast / reserved
-    return false;
-  }
-  if (version === 6) {
-    return clean === '::1' || clean === '::' || clean.startsWith('fe80') || clean.startsWith('fc') || clean.startsWith('fd');
-  }
-  return true;
+  if (net.isIPv4(ip)) return restricted.check(ip, 'ipv4');
+  return !net.isIPv6(ip) || ip.includes('%') || !globalV6.check(ip, 'ipv6') || restricted.check(ip, 'ipv6');
 }
 
 export function normalizeTargetHost(rawInput: string): { host: string; url?: URL } {
@@ -60,7 +55,9 @@ export function normalizeTargetHost(rawInput: string): { host: string; url?: URL
   ) {
     throw new Error('Loopback, local, and internal metadata hostnames are blocked by policy.');
   }
-  if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+  const literal = host.replace(/^\[|\]$/g, '');
+  if (parsed.username || parsed.password) throw new Error('URL credentials are prohibited.');
+  if (net.isIP(literal) && isPrivateOrReservedIp(literal)) {
     throw new Error('Private, loopback, and link-local IP ranges are blocked by policy.');
   }
   return { host, url: /^https?:\/\//i.test(trimmed) ? parsed : undefined };
@@ -79,7 +76,7 @@ export async function verifySafePublicResolution(hostname: string): Promise<stri
   }
   const ips: string[] = [];
   for (const r of records) {
-    if (isPrivateOrReservedIp(r.address)) {
+    if (net.isIP(r.address) !== r.family || isPrivateOrReservedIp(r.address)) {
       throw new Error(`Blocked DNS resolution to restricted IP (${r.address}) for ${hostname}`);
     }
     ips.push(r.address);

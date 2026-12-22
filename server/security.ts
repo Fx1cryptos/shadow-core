@@ -122,7 +122,7 @@ export function verifySessionToken(token: string): OperatorUser | null {
     if (!decoded.exp || Date.now() >= decoded.exp || !decoded.jti) return null;
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const session = loadState().sessions.find((entry) => entry.tokenHash === tokenHash);
-    if (!session || session.operatorId !== decoded.sub || Date.parse(session.expiresAt) <= Date.now()) return null;
+    if (!session || session.id !== decoded.jti || session.operatorId !== decoded.sub || !(Date.parse(session.expiresAt) > Date.now())) return null;
     if (decoded.sub === 'env-admin') {
       if (!process.env.FX1_ADMIN_PASSCODE?.trim()) return null;
       return {

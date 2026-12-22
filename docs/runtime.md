@@ -14,7 +14,13 @@ Provision the session secret through the deployment secret manager. Use an absol
 
 Use GET or HEAD on `/livez` and `/readyz` for local infrastructure checks. Only these minimal probes can use HTTP in production. Probe responses are uncached and contain process state only. Readiness is not proof of Neon availability, AI availability, device enrollment, or dashboard assets. Detailed `/api/health` requires an operator session over the normal production transport. Move infrastructure checks off that endpoint as part of adoption.
 
-On SIGINT or SIGTERM the server marks readiness false, stops accepting traffic and scheduling supervisor work, and waits for admitted handler promises even if their clients disconnect, and waits for the current supervisor tick before closing the Neon pool. New database checkouts are refused after drain begins, including requests still verifying the target or queued for a connection. Active transactions may settle within the drain budget. Dev middleware also closes. If asynchronous cleanup stalls, the 15-second deadline closes HTTP connections and exits with a failure status. The host needs a longer grace period to account for synchronous filesystem work. HTTP header and request receive limits are separate from handler deadlines. Lock release failure makes a graceful shutdown unsuccessful. Supervisor cancellation reaches supported DNS and HTTP operations; the OS address lookup and synchronous work may need to settle. Interrupted tasks can be requeued on startup; this does not guarantee safe or idempotent retries.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9f472388b456c624cba2a9c5aea804c323716ba0a1245241fa0506bf7cfd9dc5 -->
+
+On SIGINT or SIGTERM the server marks readiness false, stops accepting traffic and scheduling supervisor work, and waits for admitted handler promises even if their clients disconnect, and waits for the current supervisor tick before closing the Neon pool. New database checkouts are refused after drain begins, including requests still verifying the target or queued for a connection. Active transactions may settle within the drain budget. Dev middleware also closes. If asynchronous cleanup stalls, the 15-second deadline closes HTTP connections and exits with a failure status. The host needs a longer grace period to account for synchronous filesystem work. HTTP header and request receive limits are separate from handler deadlines. Lock release failure makes a graceful shutdown unsuccessful. Supervisor cancellation reaches supported DNS and HTTP operations; the OS address lookup and synchronous work may need to settle. Startup marks interrupted tasks failed for manual review. Inspect prior effects before authorizing any replacement. Run exactly one writer per state directory; local claims and process locks do not coordinate replicas or restored copies.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 

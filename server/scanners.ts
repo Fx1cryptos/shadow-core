@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -266,33 +268,48 @@ export async function runHttpHeaderAudit(targetInput: string, signal?: AbortSign
   findings: AssessmentFinding[];
 }> {
   const { host, url } = normalizeTargetHost(targetInput);
+  const deadline = AbortSignal.timeout(8000);
+  const abort = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  abort.throwIfAborted();
   assertAuthority?.();
-  await verifySafePublicResolution(host);
-  signal?.throwIfAborted();
-  assertAuthority?.();
-
-  const probeUrl = url ? url.toString() : `https://${host}/`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-
-  let response: Response;
-  try {
-    response = await fetch(probeUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-      headers: {
-        'User-Agent': 'FX1-WhiteHacker-HeaderAudit/1.0',
-      },
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-
-  const headersObj: Record<string, string> = {};
-  response.headers.forEach((val, key) => {
-    headersObj[key.toLowerCase()] = val;
+  const destination = url ?? new URL(`https://${host}/`);
+  const probeUrl = destination.toString();
+  const hostname = host.replace(/^\[|\]$/g, '');
+  const response = await new Promise<{ status: number; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+    const cancelled = () => reject(abort.reason);
+    abort.addEventListener('abort', cancelled, { once: true });
+    // OS lookup may settle after cancellation. Never dial from a late callback.
+    void verifySafePublicResolution(hostname).then(([address]) => {
+      abort.removeEventListener('abort', cancelled);
+      abort.throwIfAborted();
+      assertAuthority?.();
+      abort.throwIfAborted();
+      const secure = destination.protocol === 'https:';
+      const transport = secure ? https : http;
+      // No redirect traversal, connection pooling, proxy agent or second DNS lookup.
+      const request = transport.request({
+        hostname: address,
+        family: net.isIP(address),
+        port: destination.port || (secure ? 443 : 80),
+        path: destination.pathname + destination.search,
+        agent: false,
+        signal: abort,
+        ...(secure ? { servername: net.isIP(hostname) ? '' : hostname, rejectUnauthorized: true } : {}),
+        headers: { Host: destination.host, 'User-Agent': 'FX1-WhiteHacker-HeaderAudit/1.0' },
+      }, (incoming) => {
+        incoming.destroy();
+        resolve({ status: incoming.statusCode ?? 0, headers: incoming.headers });
+      });
+      request.once('error', reject);
+      request.end();
+    }).catch(reject).finally(() => abort.removeEventListener('abort', cancelled));
   });
+  abort.throwIfAborted();
+  assertAuthority?.();
+  const headersObj: Record<string, string> = {};
+  for (const [key, value] of Object.entries(response.headers)) {
+    if (value !== undefined) headersObj[key] = String(value);
+  }
 
   const findings: AssessmentFinding[] = [];
   const checkHeader = (

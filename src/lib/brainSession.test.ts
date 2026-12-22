@@ -11,6 +11,7 @@ test('shared profile drops legacy brain cache while preserving workspace data of
   ]);
   const original = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   // Exercise the exact cache key and transaction operations without a browser dependency.
+  let denyDeletion = true;
   const factory = { open() {
     const req = { result: {
       close() {},
@@ -22,7 +23,11 @@ test('shared profile drops legacy brain cache while preserving workspace data of
             queueMicrotask(() => get.onsuccess?.());
             return get;
           },
-          delete(key: string) { rows.delete(key); queueMicrotask(() => tx.oncomplete?.()); },
+          delete(key: string) {
+            if (denyDeletion) throw new Error('storage denied');
+            rows.delete(key);
+            queueMicrotask(() => tx.oncomplete?.());
+          },
           put(row: { key: string; value: unknown }) {
             rows.set(row.key, { value: row.value });
             queueMicrotask(() => tx.oncomplete?.());
@@ -38,7 +43,13 @@ test('shared profile drops legacy brain cache while preserving workspace data of
     if (original) Object.defineProperty(globalThis, 'indexedDB', original);
     else Reflect.deleteProperty(globalThis, 'indexedDB');
   });
+  const denied = await loadWorkspaceSnapshot();
+  assert.equal(denied.historyCleared, false);
+  assert.ok(rows.has('brainMessages'));
+  assert.doesNotMatch(JSON.stringify(denied), /legacy private/);
+  denyDeletion = false;
   const workspace = await loadWorkspaceSnapshot();
+  assert.equal(workspace.historyCleared, true);
   assert.deepEqual(workspace.scopes, [{ id: 'unrelated-scope' }]);
   assert.ok(!('brainMessages' in workspace));
   assert.equal(rows.has('brainMessages'), false);

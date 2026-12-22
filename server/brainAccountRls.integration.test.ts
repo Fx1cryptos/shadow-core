@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Client, type PoolClient } from 'pg';
-import { LearningRequestError, loadLearningSnapshot, saveBrainInteraction, type AccountTransactionRunner } from './learning.ts';
+import { LearningRequestError, loadApprovedKnowledge, nextLearningVersion, reviewLearningRecord, loadLearningSnapshot, saveBrainInteraction, type AccountTransactionRunner } from './learning.ts';
 
 const databaseUrl = process.env.FX1_DISPOSABLE_POSTGRES_URL;
 const disposable = process.env.FX1_MIGRATION_INTEGRATION_CONFIRM === 'DISPOSABLE_DATABASE_ONLY';
@@ -72,9 +72,42 @@ test('learning policies isolate two disposable accounts under a separate runtime
       await saveBrainInteraction(credential, { prompt: `private-operator-${index}-prompt`,
         answer: `private-operator-${index}-answer`, provider: 'fixture', model: 'fixture' }, run);
     }
+    const insert = async (status: string, text: string, parent: string | null = null) => {
+      const id = randomUUID();
+      await client.query(`INSERT INTO fx1_learning_records
+        (account_id, record_id, kind, status, title, content, source_type, source_name,
+         source_sha256, confidence, version, supersedes_id, created_by_device_id)
+        VALUES ($1,$2,'lesson',$3,$4,$4,'owner_lesson','private-source',$5,1,1,$6,$7)`,
+        [a, id, status, text, 'a'.repeat(64), parent, deviceId]);
+      return id;
+    };
+    await insert('approved', 'visible');
+    await insert('proposed', 'pending');
+    await insert('rejected', 'rejected');
+    const read = async () => (await loadApprovedKnowledge(credentials[0], run)).map(row => row.content);
+    assert.deepEqual(await read(), ['visible']); // historical 001
+    await client.query('RESET ROLE');
+    await client.query(await readFile(new URL('./migrations/002_memory_governance.sql', import.meta.url), 'utf8'));
+    await client.query(`SET LOCAL ROLE ${role}`);
+    await setAccount(a);
+    const parent = await insert('approved', 'superseded');
+    const revision = await insert('approved', 'removed revision', parent);
+    const removed = await insert('approved', 'deleted');
+    await client.query('UPDATE fx1_learning_records SET deleted_at=now() WHERE record_id IN ($1,$2)', [revision, removed]);
+    assert.deepEqual(await read(), ['visible']);
+    await assert.rejects(nextLearningVersion(client, a, removed), /approved knowledge/);
+    const withdrawn = await insert('proposed', 'withdrawn');
+    const orphan = await insert('proposed', 'orphan', removed);
+    await client.query('UPDATE fx1_learning_records SET deleted_at=now() WHERE record_id=$1', [withdrawn]);
+    for (const id of [withdrawn, orphan]) {
+      await assert.rejects(reviewLearningRecord(credentials[1], id, 'approve', run), /unavailable/);
+    }
+    const active = await insert('proposed', 'active');
+    await reviewLearningRecord(credentials[1], active, 'approve', run);
+    assert.deepEqual((await read()).sort(), ['active', 'visible']);
     for (const credential of credentials) {
       const snapshot = await loadLearningSnapshot(credential, run);
-      assert.deepEqual(snapshot.interactions, []);
+      assert.deepEqual(snapshot, { records: [], feedback: [], events: [], devices: [], interactions: [] });
       assert.doesNotMatch(JSON.stringify(snapshot), /private-operator-/);
     }
     await assert.rejects(loadLearningSnapshot({ ...credentials[1], accountId: b }, run),
