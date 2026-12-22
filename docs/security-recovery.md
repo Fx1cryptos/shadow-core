@@ -42,6 +42,12 @@ For a future release decision, record the backup identity, target and schema fin
 
 The browser never reads private Brain messages from workspace IndexedDB and purges the legacy shared entry without removing other workspace records. Account-wide learning snapshots retain the legacy `interactions` array as empty and continue returning authorized learning metadata. The private interaction storage and its audit history are retained; there is no shared conversation export. Device enrollment and remote dispatch remain closed.
 
-Queued local work holds a short, persisted claim. Capacity rejects new work instead of evicting existing claims. Current authority is checked before each assessment DNS/HTTP stage and again when persisting a result; supported in-flight work is cancelled when revocation is detected. The process cannot retract a request already sent or guarantee cancellation of an operating-system DNS lookup. Interrupted or ambiguous work stays subject to manual review; a stale or superseded claim cannot save a result.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e67162f8fad5a03f8ae7a2edbe653a9a2d5fb86a4f8889b7165d3de8c2291e3e -->
+
+Queued local work holds a short, persisted claim. At capacity, new work is rejected and the denial is audited, including when all retained records are terminal. Retention removes only unclaimed terminal records after the configured retention period; queued, running, and claimed records remain. A full queue may therefore require operator review. Current authority is checked before each assessment DNS/HTTP stage and again when persisting a result; supported in-flight work is cancelled when revocation is detected. The process cannot retract a request already sent or guarantee cancellation of an operating-system DNS lookup. Interrupted or ambiguous work stays subject to manual review; a stale or superseded claim cannot save a result.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->

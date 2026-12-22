@@ -15,7 +15,8 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
     await rm(dataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const { enqueueTask, startBreathingSupervisor, stopBreathingSupervisor } = await import('./breathing.ts');
-  const { loadState, updateState } = await import('./store.ts');
+  const { loadState, updateState, readAuditLogs } = await import('./store.ts');
+  const { MAX_QUEUE_RECORDS, QueueCapacityError } = await import('./queueClaims.ts');
   const started = Promise.withResolvers<void>();
   const probe = Promise.withResolvers<Response>();
   const probeFetch = t.mock.method(globalThis, 'fetch', async () => {
@@ -85,8 +86,8 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
       entry.idempotencyKey === 'stop-during-assessment').status, 'failed');
     await stopBreathingSupervisor();
 
-    const lookupStarted = Promise.withResolvers<void>();
-    const lookupDone = Promise.withResolvers<Array<{ address: string; family: number }>>();
+    let lookupStarted = Promise.withResolvers<void>();
+    let lookupDone = Promise.withResolvers<Array<{ address: string; family: number }>>();
     t.mock.method(dns, 'lookup', () => {
       lookupStarted.resolve();
       return lookupDone.promise;
@@ -97,23 +98,51 @@ test('supervisor drain blocks claims, cancels active assessment work, and recove
       attemptedHttp++;
       return new Response(null, { status: 200 });
     });
-    updateState((draft) => { draft.scopes[0].target = 'synthetic.example'; });
-    const revoked = enqueueTask({ idempotencyKey: 'revoke-during-dns', kind: 'assessment', title: 'Synthetic delayed assessment',
-      authorization: { operatorId: 'operator', sessionId: 'session' },
-      payload: { scopeId: 'test-scope', target: 'synthetic.example', moduleId: 'http_headers' } }).task;
-    startBreathingSupervisor();
-    t.mock.timers.tick(3000);
-    await lookupStarted.promise;
-    assert.equal(loadState().tasks.find((task) => task.id === revoked.id)?.status, 'running');
-    updateState((draft) => { draft.sessions = []; });
-    lookupDone.resolve([{ address: '93.184.216.34', family: 4 }]);
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-    assert.equal(attemptedHttp, 0);
-    assert.equal(loadState().assessments.length, 0);
-    const failed = loadState().tasks.find((task) => task.id === revoked.id);
-    assert.equal(failed?.status, 'failed');
-    assert.equal(failed?.claim, undefined);
-    await stopBreathingSupervisor();
+    const changes = ['session', 'scope', 'role', 'expiry', 'session-expiry'] as const;
+    for (const change of changes) {
+      lookupStarted = Promise.withResolvers<void>();
+      lookupDone = Promise.withResolvers<Array<{ address: string; family: number }>>();
+      updateState((draft) => {
+        draft.tasks = [];
+        draft.operators[0].role = 'analyst';
+        draft.sessions = [{ id: 'session', operatorId: 'operator', expiresAt: '2099-01-01', tokenHash: 'unused-fixture' }];
+        Object.assign(draft.scopes[0], { target: 'synthetic.example', approved: true, validUntil: '2099-01-01', rateLimitPerMinute: 100 });
+      });
+      const revoked = enqueueTask({ idempotencyKey: `revoke-${change}`, kind: 'assessment', title: 'Synthetic delayed assessment',
+        authorization: { operatorId: 'operator', sessionId: 'session' },
+        payload: { scopeId: 'test-scope', target: 'synthetic.example', moduleId: 'http_headers' } }).task;
+      startBreathingSupervisor();
+      t.mock.timers.tick(3000);
+      await lookupStarted.promise;
+      assert.equal(loadState().tasks.find((task) => task.id === revoked.id)?.status, 'running');
+      updateState((draft) => {
+        if (change === 'session') draft.sessions = [];
+        if (change === 'scope') draft.scopes[0].approved = false;
+        if (change === 'role') draft.operators[0].role = 'viewer';
+        if (change === 'expiry') draft.scopes[0].validUntil = '2000-01-01';
+        if (change === 'session-expiry') draft.sessions[0].expiresAt = '2000-01-01';
+      });
+      lookupDone.resolve([{ address: '93.184.216.34', family: 4 }]);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      assert.equal(attemptedHttp, 0, `${change} must prevent HTTP`);
+      assert.equal(loadState().assessments.length, 0);
+      const failed = loadState().tasks.find((task) => task.id === revoked.id);
+      assert.equal(failed?.status, 'failed');
+      assert.equal(failed?.claim, undefined);
+      await stopBreathingSupervisor();
+    }
+
+    updateState((draft) => {
+      draft.tasks = Array.from({ length: MAX_QUEUE_RECORDS }, (_, index) => ({
+        id: `terminal-${index}`, idempotencyKey: `terminal-${index}`, kind: 'assessment', title: 'retained',
+        payload: {}, status: 'completed', attempts: 1, maxAttempts: 1,
+        createdAt: '2026-01-01', updatedAt: '2026-01-01',
+      }));
+    });
+    assert.throws(() => enqueueTask({ idempotencyKey: 'overflow', kind: 'assessment', title: 'rejected', payload: {},
+      authorization: { operatorId: 'operator', sessionId: 'session' } }), QueueCapacityError);
+    assert.equal(loadState().tasks.length, MAX_QUEUE_RECORDS);
+    assert.ok(readAuditLogs().some((entry) => entry.action === 'breathing:task:enqueue' && entry.outcome === 'denied'));
   } finally {
     probe.resolve(new Response(null, { status: 200 }));
     await stopBreathingSupervisor();

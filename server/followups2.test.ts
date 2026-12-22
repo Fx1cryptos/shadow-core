@@ -79,6 +79,20 @@ test('authorization revoked while DNS is pending blocks the HTTP stage', async (
   assert.equal(controller.signal.aborted, true);
 });
 
+test('cancellation while DNS is pending prevents the following HTTP request', async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const resolved = Promise.withResolvers<Array<{ address: string; family: number }>>();
+  t.mock.method(dns, 'lookup', () => { entered.resolve(); return resolved.promise; });
+  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected outbound request'); });
+  const controller = new AbortController();
+  const result = assert.rejects(runHttpHeaderAudit('synthetic.example', controller.signal), { name: 'AbortError' });
+  await entered.promise;
+  controller.abort();
+  resolved.resolve([{ address: '93.184.216.34', family: 4 }]);
+  await result;
+  assert.equal(network.mock.callCount(), 0);
+});
+
 test('revocation between assessment DNS stages prevents any later resolution', async () => {
   const stage = Promise.withResolvers<string[][]>();
   let resolutions = 0;
@@ -122,4 +136,29 @@ test('capacity never replaces a running claim, and only one claimant can complet
     finishAssessmentClaim(draft, '0', claim, record, at + 1))));
   assert.deepEqual(writes, [true, false]);
   assert.equal(draft.assessments.length, 1);
+});
+
+test('a full terminal-only queue preserves its records and rejects concurrent admission', async () => {
+  const tasks = Array.from({ length: MAX_QUEUE_RECORDS }, (_, n) => ({ ...task(String(n)), status: 'completed' as const }));
+  const originalIds = tasks.map((item) => item.id);
+  const draft = { tasks };
+  const admitted = await Promise.all([1, 2].map((n) => Promise.resolve().then(() => {
+    try { addQueuedTask(draft, task(`new-${n}`)); return true; }
+    catch (error) { assert.ok(error instanceof QueueCapacityError); return false; }
+  })));
+  assert.deepEqual(admitted, [false, false]);
+  assert.deepEqual(draft.tasks.map((item) => item.id), originalIds);
+  assert.equal(draft.tasks.length, MAX_QUEUE_RECORDS);
+});
+
+test('deleting or cancelling a claim prevents a delayed result from being persisted', () => {
+  const claim = { id: 'claim', expiresAt: at + 100 };
+  const draft = { tasks: [task('claimed')], assessments: [] as AssessmentRecord[] };
+  assert.equal(claimQueuedTask(draft.tasks, 'claimed', claim, at), true);
+  const record = { id: 'late-result' } as AssessmentRecord;
+  draft.tasks[0].status = 'cancelled';
+  assert.equal(finishAssessmentClaim(draft, 'claimed', claim, record, at + 1), false);
+  draft.tasks.length = 0;
+  assert.equal(finishAssessmentClaim(draft, 'claimed', claim, record, at + 1), false);
+  assert.deepEqual(draft.assessments, []);
 });

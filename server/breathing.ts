@@ -3,7 +3,7 @@ import type { AssessmentModuleId, QueuedTask } from '../src/types/fx1.ts';
 import { checkInternetConnectivity, recordHeartbeatBeat, setSupervisorStatus } from './heart.ts';
 import { authorizeLocalQueuedAssessment } from './queuedAuthorization.ts';
 import { executeAssessmentAdapter } from './scanners.ts';
-import { addQueuedTask, claimQueuedTask, findLiveClaim, finishAssessmentClaim, CLAIM_MS } from './queueClaims.ts';
+import { addQueuedTask, claimQueuedTask, findLiveClaim, finishAssessmentClaim, CLAIM_MS, QueueCapacityError } from './queueClaims.ts';
 import { appendAuditLog, loadState, purgeExpiredRecords, updateState } from './store.ts';
 
 let supervisorTimer: ReturnType<typeof setInterval> | null = null;
@@ -45,7 +45,15 @@ export function enqueueTask(params: {
     updatedAt: now,
   };
 
-  updateState((draft) => { addQueuedTask(draft, task); });
+  try {
+    updateState((draft) => { addQueuedTask(draft, task); });
+  } catch (error) {
+    if (error instanceof QueueCapacityError) {
+      appendAuditLog({ actor: params.authorization?.operatorId ?? 'unknown', role: 'operator',
+        action: 'breathing:task:enqueue', outcome: 'denied', detail: 'Task queue is at capacity.' });
+    }
+    throw error;
+  }
 
   return { task, deduplicated: false };
 }

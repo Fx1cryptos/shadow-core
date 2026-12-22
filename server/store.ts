@@ -695,7 +695,10 @@ export function purgeExpiredRecords(): number {
   };
   state.assessments = state.assessments.filter((a) => keepAfter(a.completedAt || a.startedAt));
   state.evidence = state.evidence.filter((e) => keepAfter(e.createdAt));
-  state.tasks = state.tasks.filter((t) => t.status === 'running' || t.claim || keepAfter(t.updatedAt));
+  state.tasks = state.tasks.filter((t) => {
+    const terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
+    return !terminal || Boolean(t.claim) || keepAfter(t.updatedAt);
+  });
   if (expiredRestrictedEvidenceIds.size > 0) {
     const previousReportCount = state.reports.length;
     state.reports = state.reports.filter((report) =>

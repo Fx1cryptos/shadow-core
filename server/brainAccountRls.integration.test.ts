@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { Client } from 'pg';
+import { Client, type PoolClient } from 'pg';
+import { LearningRequestError, loadLearningSnapshot, saveBrainInteraction, type AccountTransactionRunner } from './learning.ts';
 
 const databaseUrl = process.env.FX1_DISPOSABLE_POSTGRES_URL;
 const disposable = process.env.FX1_MIGRATION_INTEGRATION_CONFIRM === 'DISPOSABLE_DATABASE_ONLY';
@@ -48,6 +49,36 @@ test('learning policies isolate two disposable accounts under a separate runtime
       await assert.rejects(insertDevice(other, 'cross-account'), { code: '42501' });
       await client.query('ROLLBACK TO SAVEPOINT before_denial');
     }
+
+    // The snapshot has no trustworthy operator identity. Neither of two devices
+    // in the same account may retrieve either stored private conversation.
+    const tokenA = 'A'.repeat(43);
+    const tokenB = 'B'.repeat(43);
+    const secondDevice = randomUUID();
+    const hash = (token: string) => createHash('sha256').update(token).digest('hex');
+    await setAccount(a);
+    await client.query('UPDATE fx1_devices SET credential_hash=$1 WHERE account_id=$2 AND device_id=$3', [hash(tokenA), a, deviceId]);
+    await client.query('INSERT INTO fx1_devices (account_id, device_id, label, credential_hash) VALUES ($1, $2, $3, $4)',
+      [a, secondDevice, 'Second device', hash(tokenB)]);
+    const run: AccountTransactionRunner = async (account, operation) => {
+      await setAccount(account);
+      return operation(client as unknown as PoolClient);
+    };
+    const credentials = [
+      { accountId: a, deviceId, deviceToken: tokenA },
+      { accountId: a, deviceId: secondDevice, deviceToken: tokenB },
+    ];
+    for (const [index, credential] of credentials.entries()) {
+      await saveBrainInteraction(credential, { prompt: `private-operator-${index}-prompt`,
+        answer: `private-operator-${index}-answer`, provider: 'fixture', model: 'fixture' }, run);
+    }
+    for (const credential of credentials) {
+      const snapshot = await loadLearningSnapshot(credential, run);
+      assert.deepEqual(snapshot.interactions, []);
+      assert.doesNotMatch(JSON.stringify(snapshot), /private-operator-/);
+    }
+    await assert.rejects(loadLearningSnapshot({ ...credentials[1], accountId: b }, run),
+      (error: unknown) => error instanceof LearningRequestError && error.status === 401);
   } finally {
     try { await client.query('ROLLBACK'); } finally { await client.end(); }
   }

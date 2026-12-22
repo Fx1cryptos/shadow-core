@@ -417,8 +417,8 @@ test('a failed update cannot leak into the cache or a later commit', async () =>
 test('retention failure cannot leak a partial purge into cache or disk', async (t) => {
   await inTemporaryDataDirectory('failed-retention', () => {}, (store, dir) => {
     store.updateState((draft) => {
-      draft.tasks.push({ id: 'old', updatedAt: '2001-01-01' } as never);
-      draft.tasks.push({ id: 'bad-date', updatedAt: 'trigger-retention-failure' } as never);
+      draft.tasks.push({ id: 'old', status: 'completed', updatedAt: '2001-01-01' } as never);
+      draft.tasks.push({ id: 'bad-date', status: 'failed', updatedAt: 'trigger-retention-failure' } as never);
       draft.assessments.push({ id: 'old-assessment', startedAt: '2000-01-01' } as never);
     });
     const original = structuredClone(store.loadState());
@@ -436,6 +436,24 @@ test('retention failure cannot leak a partial purge into cache or disk', async (
     }
     assert.deepEqual(store.loadState(), original);
     assert.deepEqual(fs.readFileSync(stateFile), disk);
+  });
+});
+
+test('retention preserves old queued, running and claimed work while expiring terminal records', async () => {
+  await inTemporaryDataDirectory('queue-retention', () => {}, (store, dir) => {
+    const makeTask = (id: string, status: 'queued' | 'running' | 'completed') => ({
+      id, idempotencyKey: id, kind: 'assessment' as const, title: 'fixture', payload: {}, status,
+      attempts: 0, maxAttempts: 1, createdAt: '2001-01-01', updatedAt: '2001-01-01',
+    });
+    store.updateState((draft) => {
+      draft.tasks = [makeTask('queued', 'queued'), makeTask('running', 'running'),
+        { ...makeTask('claimed', 'completed'), claim: { id: 'claim', expiresAt: 1 } },
+        makeTask('terminal', 'completed')];
+    });
+    assert.equal(store.purgeExpiredRecords(), 1);
+    assert.deepEqual(store.loadState().tasks.map((item) => item.id), ['queued', 'running', 'claimed']);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(persisted.tasks.map((item: { id: string }) => item.id), ['queued', 'running', 'claimed']);
   });
 });
 
