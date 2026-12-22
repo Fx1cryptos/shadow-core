@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import type { AIProviderId } from '../src/types/fx1.ts';
+import type { createApplicationWork } from './applicationWork.ts';
 import { queryBrain } from './brain.ts';
 import {
   isNeonUnavailable,
@@ -21,6 +22,7 @@ const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cereb
 
 export interface WhiteHackerBrainRouteDependencies {
   queryBrain?: typeof queryBrain;
+  track?: ReturnType<typeof createApplicationWork>['track'];
   checkInternetConnectivity?: typeof checkInternetConnectivity;
   runAccountTransaction?: AccountTransactionRunner;
   serviceAuthTimingObserver?: ServiceAuthTimingObserver;
@@ -64,10 +66,7 @@ export function registerWhiteHackerBrainRoute(
   const runBrain = dependencies.queryBrain ?? queryBrain;
   const checkConnectivity = dependencies.checkInternetConnectivity ?? checkInternetConnectivity;
 
-  app.post(
-    BRAIN_PATH,
-    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
-    async (req: Request, res: Response) => {
+  const handleBrain = async (req: Request, res: Response): Promise<void> => {
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
     const credential = serviceDeviceCredential(body);
@@ -109,6 +108,7 @@ export function registerWhiteHackerBrainRoute(
         preferredProvider,
         internetConnected: await checkConnectivity(false),
         operatorId: credential.accountId,
+        accountId: credential.accountId,
         learningContext,
         signal: providerController.signal,
       });
@@ -127,6 +127,10 @@ export function registerWhiteHackerBrainRoute(
       req.off('aborted', abortOnRequestAborted);
       res.off('close', abortOnRequestClose);
     }
-    },
+  };
+  app.post(
+    BRAIN_PATH,
+    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
+    dependencies.track ? dependencies.track(handleBrain) : handleBrain,
   );
 }

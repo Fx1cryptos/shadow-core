@@ -17,22 +17,23 @@ import type {
   UserRole,
   ValidationStatus,
   PrivateCameraRegistration,
-  WorkerJob,
 } from './src/types/fx1.ts';
 import { queryBrain } from './server/brain.ts';
+import { workstationBrainEvidence, visibleBrainHistory } from './server/brainHistory.ts';
+import { publicQueuedTask } from './server/queuedAuthorization.ts';
+import { QueueCapacityError } from './server/queueClaims.ts';
 import {
   createLearningRecord,
   isNeonUnavailable,
   LearningRequestError,
   loadLearningSnapshot,
-  registerDevice,
   revokeDevice,
   reviewLearningRecord,
   submitFeedback,
   type DeviceCredential,
   type LearningKind,
 } from './server/learning.ts';
-import { checkNeonConnection } from './server/neonStore.ts';
+import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -46,7 +47,7 @@ import {
 } from './server/eyes.ts';
 import { buildSystemHealthSnapshot, checkInternetConnectivity } from './server/heart.ts';
 import { authorizeAssessmentRequest, normalizeTargetHost } from './server/policy.ts';
-import { executeAssessmentAdapter } from './server/scanners.ts';
+import { registerAssessmentRoute } from './server/assessmentRoute.ts';
 import { applyHttpSecurityHeaders } from './server/httpSecurity.ts';
 import { bootstrapInitialAdmin } from './server/adminBootstrap.ts';
 import { eyesAuditDetail, isRestrictedEvidence } from './server/evidencePrivacy.ts';
@@ -74,12 +75,14 @@ import {
   revokeOperatorSessions,
   revokeSessionToken,
   signSessionToken,
+  verifySessionToken,
   type AuthenticatedRequest,
 } from './server/security.ts';
-import { resolveStartupMode } from './server/startupConfig.ts';
+import { resolveStartupConfig, RestoreAuthorizationHoldError } from './server/startupConfig.ts';
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
+  PersistentStateLockError,
   appendAuditLog,
   loadState,
   PersistentStateError,
@@ -88,11 +91,8 @@ import {
   updateState,
 } from './server/store.ts';
 import {
-  createWorkerScriptRoute,
-  registerWorker,
   requireWorkerAuth,
   revokeWorker,
-  rotateWorkerToken,
   type WorkerAuthenticatedRequest,
 } from './server/workers.ts';
 import {
@@ -104,8 +104,8 @@ import {
 } from './server/serviceAuth.ts';
 import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
 import { validateOllamaBaseUrl } from './server/brainProviders.ts';
-
-const PORT = 3000;
+import { registerProbes } from './server/probes.ts';
+import { createApplicationWork } from './server/applicationWork.ts';
 
 function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknown> {
   return typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
@@ -184,23 +184,34 @@ function isLoopbackAddress(address: string | undefined): boolean {
 }
 
 async function startServer() {
-  const startupMode = resolveStartupMode(process.argv.slice(2), process.env);
+  const { mode: startupMode, host, port } = resolveStartupConfig(process.argv.slice(2), process.env);
   if (startupMode === 'development') process.env.NODE_ENV = 'development';
+  const scopeAccountId = process.env.FX1_WORKSTATION_ACCOUNT_ID;
+  if (scopeAccountId !== undefined) assertValidFx1AccountId(scopeAccountId);
   const releaseProcessLock = acquireSingleProcessLock();
-  process.once('exit', () => {
+  let lockReleaseResult: boolean | undefined;
+  function releaseOwnedLock(): boolean {
+    if (lockReleaseResult !== undefined) return lockReleaseResult;
     try {
       releaseProcessLock();
+      return lockReleaseResult = true;
     } catch {
       console.error('Failed to release the SHADOWCORE persistent-state lock; manual recovery is required.');
+      return lockReleaseResult = false;
     }
-  });
+  }
+  process.once('exit', releaseOwnedLock);
   // Detect damaged or unreadable persisted state before the process can listen.
   loadState();
   const app = express();
+  const applicationWork = createApplicationWork();
+  const track = applicationWork.track;
   app.disable('x-powered-by');
   const trustedProxies = (process.env.FX1_TRUSTED_PROXY || '').split(',').map((value) => value.trim()).filter(Boolean);
   if (trustedProxies.length) app.set('trust proxy', trustedProxies);
+  const probes = registerProbes(app);
   app.use(applyHttpSecurityHeaders);
+  app.use(probes.gate);
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -298,11 +309,13 @@ async function startServer() {
   });
 
   // 2. Heart Health & Module Registry
-  app.get('/api/health', async (req, res) => {
-    const force = req.query.probe === '1';
-    const snapshot = await buildSystemHealthSnapshot(force);
-    res.json(snapshot);
-  });
+  app.get('/api/health', requireAuth(), track(async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store').json(await buildSystemHealthSnapshot(req.query.probe === '1'));
+    } catch (error) {
+      next(error);
+    }
+  }));
 
   app.get(
     '/api/integrations/white-hacker/v1/auth/verify',
@@ -332,81 +345,80 @@ async function startServer() {
   app.get(
     '/api/integrations/white-hacker/v1/learning/status',
     requireServiceAuth('service:status:read'),
-    async (_req: AuthenticatedServiceRequest, res) => {
+    track(async (_req: AuthenticatedServiceRequest, res) => {
       const storage = await checkNeonConnection();
       res.json({
         serviceId: 'white-hacker',
         learningStorage: storage.state,
         checkedAt: new Date().toISOString(),
       });
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/read',
     requireServiceAuth('learning:read'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
-    }
+      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/register',
     requireServiceAuth('devices:manage'),
     (req: AuthenticatedServiceRequest, res) => {
-      const body = servicePayload(req);
-      void respondLearning(res, () => registerDevice({
-        accountId: stringField(body, 'accountId'),
-        deviceId: stringField(body, 'deviceId'),
-        deviceToken: stringField(body, 'deviceToken'),
-        label: stringField(body, 'label'),
-      }), 201);
+      appendAuditLog({
+        actor: req.service!.id, role: 'service', actorType: 'service', serviceId: req.service!.id,
+        serviceKeyId: req.service!.keyId, action: 'device:enrollment', outcome: 'denied',
+        detail: 'Independent account approval is unavailable.',
+      });
+      res.set('Cache-Control', 'no-store').status(403).json({ error: 'Device enrollment requires independent account approval.' });
     }
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/revoke',
     requireServiceAuth('devices:manage'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, async () => {
+      await respondLearning(res, async () => {
         await revokeDevice(serviceDeviceCredential(body), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/lesson',
     requireServiceAuth('learning:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body),
         createLearningInput(body, 'lesson'),
       ), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/observations',
     requireServiceAuth('observations:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body),
         createLearningInput(body, 'observation'),
       ), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/feedback',
     requireServiceAuth('feedback:write'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      void respondLearning(res, () => submitFeedback({
+      await respondLearning(res, () => submitFeedback({
         credential: serviceDeviceCredential(body),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
@@ -414,27 +426,27 @@ async function startServer() {
           ? { correction: createLearningInput(body.correction as Record<string, unknown>, 'correction') }
           : {}),
       }), 201);
-    }
+    })
   );
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/review',
     requireServiceAuth('learning:review'),
-    (req: AuthenticatedServiceRequest, res) => {
+    track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       if (body.decision !== 'approve' && body.decision !== 'reject') {
         res.status(400).json({ error: 'Knowledge review decision must be approve or reject.' });
         return;
       }
-      void respondLearning(res, () => reviewLearningRecord(
+      await respondLearning(res, () => reviewLearningRecord(
         serviceDeviceCredential(body),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
       ));
-    }
+    })
   );
 
-  registerWhiteHackerBrainRoute(app);
+  registerWhiteHackerBrainRoute(app, { track });
 
   app.post(
     '/api/settings/service-integrations/white-hacker/keys',
@@ -535,6 +547,7 @@ async function startServer() {
 
     const scope: TargetScope = {
       id: crypto.randomUUID(),
+      ...(scopeAccountId === undefined ? {} : { accountId: scopeAccountId }),
       name,
       target: normalizedTarget,
       authorizationRef,
@@ -595,73 +608,7 @@ async function startServer() {
     res.json({ assessments: state.assessments });
   });
 
-  app.post('/api/assessments/run', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
-    const scopeId = typeof req.body?.scopeId === 'string' ? req.body.scopeId : '';
-    const target = typeof req.body?.target === 'string' ? req.body.target : '';
-    const moduleId = req.body?.moduleId as AssessmentModuleId;
-    const nmapContent = typeof req.body?.nmapContent === 'string' ? req.body.nmapContent : undefined;
-    const queueIfOffline = Boolean(req.body?.queueIfOffline);
-
-    const authz = authorizeAssessmentRequest({
-      scopeId,
-      target,
-      moduleId,
-      actor: req.operator?.username || 'operator',
-      role: req.operator?.role || 'analyst',
-    });
-
-    if (!authz.allowed) {
-      res.status(403).json({ error: authz.reason || 'Assessment denied by policy engine.' });
-      return;
-    }
-
-    const internetConnected = await checkInternetConnectivity(false);
-    if (!internetConnected && moduleId !== 'nmap_import') {
-      if (queueIfOffline) {
-        const queued = enqueueTask({
-          idempotencyKey: `assess:${scopeId}:${moduleId}:${authz.normalizedHost}:${Math.floor(Date.now() / 60000)}`,
-          kind: 'assessment',
-          title: `${moduleId} on ${authz.normalizedHost}`,
-          payload: {
-            scopeId,
-            target: authz.normalizedHost,
-            moduleId,
-            executedBy: req.operator?.username || 'operator',
-          },
-        });
-        res.status(202).json({
-          queued: true,
-          task: queued.task,
-          message: 'Offline mode active: network assessment queued in Breathing supervisor for execution upon reconnection.',
-        });
-        return;
-      }
-      res.status(503).json({
-        error: 'System is offline. Queue the task in Breathing or use local Nmap import.',
-      });
-      return;
-    }
-
-    try {
-      const record = await executeAssessmentAdapter({
-        scopeId,
-        target: target || authz.normalizedHost || '',
-        moduleId,
-        executedBy: req.operator?.username || 'operator',
-        nmapContent,
-      });
-
-      updateState((draft) => {
-        draft.assessments.unshift(record);
-      });
-
-      res.status(201).json({ assessment: record });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Assessment execution failed.',
-      });
-    }
-  });
+  registerAssessmentRoute(app, track, scopeAccountId);
 
   app.patch(
     '/api/assessments/:assessmentId/findings/:findingId',
@@ -771,7 +718,7 @@ async function startServer() {
     res.json({ evidence: filterAccessibleEvidence(req.operator!.id, state.evidence) });
   });
 
-  app.post('/api/eyes/analyze', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/eyes/analyze', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     try {
       const internetConnected = await checkInternetConnectivity(false);
       const cameraSourceId = typeof req.body?.cameraSourceId === 'string' ? req.body.cameraSourceId : '';
@@ -824,9 +771,9 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Visual analysis failed' });
     }
-  });
+  }));
 
-  app.post('/api/eyes/compare', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/eyes/compare', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const state = loadState();
     const first = state.evidence.find((e) => e.id === req.body?.firstId);
     const second = state.evidence.find((e) => e.id === req.body?.secondId);
@@ -842,7 +789,7 @@ async function startServer() {
       useCloudVision: Boolean(req.body?.useCloudVision),
     });
     res.json(comparison);
-  });
+  }));
 
   app.patch('/api/evidence/:id/validate', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
     const status = req.body?.validationStatus as ValidationStatus;
@@ -917,7 +864,7 @@ async function startServer() {
     res.json({ consentToken });
   });
 
-  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/ears/transcribe', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const base64Audio = typeof req.body?.base64Audio === 'string' ? req.body.base64Audio : '';
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
     try {
@@ -947,19 +894,17 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({ error: 'Cloud transcription is unavailable.' });
     }
-  });
+  }));
 
   // 7. Brain — Multi-Provider Intelligence Core
   app.get('/api/brain/messages', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
-    const allowedEvidenceIds = new Set(filterAccessibleEvidence(req.operator!.id, state.evidence).map((item) => item.id));
-    const messages = state.brainMessages.filter((message) =>
-      Array.isArray(message.contextEvidenceIds) && message.contextEvidenceIds.every((id) => allowedEvidenceIds.has(id))
-    );
-    res.json({ messages });
+    const allowedEvidenceIds = new Set(workstationBrainEvidence(state, req.operator!.id, scopeAccountId).map((item) => item.id));
+    const messages = visibleBrainHistory(state.brainMessages, req.operator!.id, scopeAccountId, allowedEvidenceIds);
+    res.set('Cache-Control', 'no-store').json({ messages });
   });
 
-  app.post('/api/brain/query', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/brain/query', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) {
       res.status(400).json({ error: 'Prompt is required.' });
@@ -981,29 +926,65 @@ async function startServer() {
       }
     }
 
+    const internetConnected = await checkInternetConnectivity(false);
+    const stillAuthorized = () => {
+      const operator = verifySessionToken(req.headers.authorization!.slice(7).trim());
+      return operator?.id === req.operator!.id && ['admin', 'analyst'].includes(operator.role);
+    };
+    if (!stillAuthorized()) {
+      res.status(403).json({ error: 'Brain access is no longer authorized.' });
+      return;
+    }
     const requestedEvidenceIds = Array.isArray(req.body?.contextEvidenceIds)
       ? req.body.contextEvidenceIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    const availableEvidence = filterAccessibleEvidence(req.operator!.id, loadState().evidence);
-    const contextEvidenceIds = availableEvidence
-      .filter((item) => requestedEvidenceIds.length === 0 || requestedEvidenceIds.includes(item.id))
-      .map((item) => item.id);
+      : undefined;
+    const availableEvidence = workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId);
+    const allowedEvidence = new Set(availableEvidence.map((item) => item.id));
+    if (requestedEvidenceIds?.some((id: string) => !allowedEvidence.has(id))) {
+      res.status(403).json({ error: 'Requested Brain evidence is unavailable.' });
+      return;
+    }
+    const contextEvidenceIds = requestedEvidenceIds ?? [...allowedEvidence];
+    const owner = { ownerOperatorId: req.operator!.id, ownerAccountId: scopeAccountId };
+    const assertWorkstationAccess = () => {
+      const current = new Set(workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId).map((item) => item.id));
+      if (req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
+        throw Object.assign(new Error('Brain access or evidence is no longer authorized.'), { status: 403 });
+      }
+    };
     const userMsg: BrainMessage = {
       id: crypto.randomUUID(),
       role: 'user',
+      ...owner,
       content: prompt,
       contextEvidenceIds,
       createdAt: new Date().toISOString(),
     };
 
-    const internetConnected = await checkInternetConnectivity(false);
-    const reply = await queryBrain({
-      prompt,
-      preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
-      internetConnected,
-      contextEvidenceIds,
-      operatorId: req.operator!.id,
-    });
+    const cancellation = new AbortController();
+    const cancel = () => cancellation.abort();
+    res.once('close', cancel);
+    let reply;
+    try {
+      reply = await queryBrain({
+        signal: cancellation.signal,
+        prompt,
+        preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
+        internetConnected,
+        contextEvidenceIds,
+        operatorId: req.operator!.id,
+        workstationAccountId: scopeAccountId,
+        assertWorkstationAccess,
+      });
+    } catch (error) {
+      if (req.body?.preferredProvider !== 'altare') throw error;
+      appendAuditLog({ actor: req.operator!.username, role: req.operator!.role,
+        action: 'brain:query', outcome: 'denied', detail: 'Altare is unavailable.' });
+      if (!res.destroyed) res.status(503).json({ error: 'Altare is unavailable.' });
+      return;
+    } finally {
+      res.off('close', cancel);
+    }
 
     const brainMsg: BrainMessage = {
       id: crypto.randomUUID(),
@@ -1011,8 +992,11 @@ async function startServer() {
       createdAt: new Date().toISOString(),
       contextEvidenceIds,
       ...reply,
+      ...owner,
     };
 
+    if (req.aborted || res.destroyed) return;
+    assertWorkstationAccess();
     updateState((draft) => {
       draft.brainMessages.push(userMsg, brainMsg);
       if (draft.brainMessages.length > 100) {
@@ -1029,7 +1013,7 @@ async function startServer() {
     });
 
     res.json({ userMessage: userMsg, brainMessage: brainMsg });
-  });
+  }));
 
   // 8. Security Reports
   app.get('/api/reports', requireAuth(), (req: AuthenticatedRequest, res) => {
@@ -1113,13 +1097,13 @@ async function startServer() {
   });
 
   // 9. Breathing Task Queue & Offline Sync Reconciliation
-  app.get('/api/queue', requireAuth(), (_req, res) => {
-    const state = loadState();
-    res.json({ tasks: state.tasks });
+  app.get('/api/queue', requireAuth(), (req: AuthenticatedRequest, res) => {
+    const tasks = loadState().tasks.filter((task) => task.authorization?.operatorId === req.operator!.id);
+    res.set('Cache-Control', 'no-store').json({ tasks: tasks.map(publicQueuedTask) });
   });
 
   app.post('/api/queue/:id/cancel', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
-    const ok = cancelTask(req.params.id, req.operator?.username || 'operator');
+    const ok = cancelTask(req.params.id, req.operator!.id, req.operator!.username);
     if (!ok) {
       res.status(404).json({ error: 'Task not found or already finalized.' });
       return;
@@ -1127,7 +1111,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/sync/reconcile', requireAuth(['admin', 'analyst']), async (req: AuthenticatedRequest, res) => {
+  app.post('/api/sync/reconcile', requireAuth(['admin', 'analyst']), track(async (req: AuthenticatedRequest, res) => {
     const items = Array.isArray(req.body?.items) ? (req.body.items as SyncQueueItem[]) : [];
     const results: Array<{ clientMutationId: string; status: 'synced' | 'conflict' | 'failed'; detail?: string }> = [];
 
@@ -1177,12 +1161,18 @@ async function startServer() {
             moduleId: item.payload.moduleId as AssessmentModuleId,
             actor: req.operator?.username || 'offline-sync',
             role: req.operator?.role || 'analyst',
+            consumeRateLimit: false,
           });
           if (!authz.allowed) {
             results.push({ clientMutationId: item.clientMutationId, status: 'conflict', detail: authz.reason });
             continue;
           }
+          if (!req.sessionId || scopeAccountId !== undefined || authz.scope?.accountId !== undefined) {
+            results.push({ clientMutationId: item.clientMutationId, status: 'conflict', detail: 'A current local session and local scope are required.' });
+            continue;
+          }
           enqueueTask({
+            authorization: { operatorId: req.operator!.id, sessionId: req.sessionId },
             idempotencyKey: `sync:${item.clientMutationId}`,
             kind: 'assessment',
             title: `${item.payload.moduleId} on ${authz.normalizedHost}`,
@@ -1220,7 +1210,7 @@ async function startServer() {
     });
 
     res.json({ results, syncedAt: new Date().toISOString() });
-  });
+  }));
 
   // 10. Local Worker Control Plane (Admin UI + Worker Outbound HTTPS Endpoints)
   app.get('/api/workers', requireAuth(), (_req, res) => {
@@ -1229,31 +1219,13 @@ async function startServer() {
     res.json({ workers: safeWorkers, jobs: state.workerJobs });
   });
 
-  app.post('/api/workers/register', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const environment = typeof req.body?.environment === 'string' ? req.body.environment.trim() : 'Kali Linux WSL';
-    const capabilities = Array.isArray(req.body?.capabilities) ? req.body.capabilities.map(String) : [];
-    if (!name) {
-      res.status(400).json({ error: 'Worker name is required.' });
-      return;
-    }
-    const created = registerWorker({
-      name,
-      environment,
-      capabilities,
-      actor: req.operator?.username || 'admin',
-    });
-    res.status(201).json(created);
-  });
-
-  app.post('/api/workers/:id/rotate', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
-    const rawToken = rotateWorkerToken(req.params.id, req.operator?.username || 'admin');
-    if (!rawToken) {
-      res.status(404).json({ error: 'Worker not found or revoked.' });
-      return;
-    }
-    res.json({ rawToken });
-  });
+  function workerIssuanceClosed(req: AuthenticatedRequest, res: Response): void {
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'worker:issuance',
+      outcome: 'denied', detail: 'Independent enrollment approval is unavailable.' });
+    res.set('Cache-Control', 'no-store').status(403).json({ error: 'Worker enrollment is closed.' });
+  }
+  app.post('/api/workers/register', requireAuth(['admin']), workerIssuanceClosed);
+  app.post('/api/workers/:id/rotate', requireAuth(['admin']), workerIssuanceClosed);
 
   app.post('/api/workers/:id/revoke', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
     const ok = revokeWorker(req.params.id, req.operator?.username || 'admin');
@@ -1264,57 +1236,13 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/workers/:id/jobs', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
-    const state = loadState();
-    const worker = state.workers.find((w) => w.id === req.params.id && w.status !== 'revoked');
-    if (!worker) {
-      res.status(404).json({ error: 'Active worker not found.' });
-      return;
-    }
-    const scopeId = String(req.body?.scopeId || '');
-    const target = String(req.body?.target || '');
-    const adapter = req.body?.adapter as WorkerJob['adapter'];
-    if (!['dns_lookup', 'http_headers', 'nmap_parse', 'tls_inspect'].includes(adapter)) {
-      res.status(400).json({ error: 'Invalid worker adapter.' });
-      return;
-    }
+  function remoteDispatchUnavailable(_req: Request, res: Response): void {
+    res.set('Cache-Control', 'no-store').status(503).json({ error: 'Remote dispatch requires verified claim and lease authorization.' });
+  }
 
-    const mappedModule: AssessmentModuleId =
-      adapter === 'dns_lookup' ? 'dns_intel' : adapter === 'http_headers' ? 'http_headers' : 'nmap_import';
-    const authz = authorizeAssessmentRequest({
-      scopeId,
-      target,
-      moduleId: mappedModule,
-      actor: req.operator?.username || 'operator',
-      role: req.operator?.role || 'analyst',
-    });
-    if (!authz.allowed) {
-      res.status(403).json({ error: authz.reason });
-      return;
-    }
+  app.post('/api/workers/:id/jobs', requireAuth(['admin', 'analyst']), remoteDispatchUnavailable);
 
-    const now = new Date().toISOString();
-    const job: WorkerJob = {
-      id: crypto.randomUUID(),
-      workerId: worker.id,
-      scopeId,
-      target: authz.normalizedHost || target,
-      adapter,
-      params: {},
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      createdBy: req.operator?.username || 'operator',
-      timeoutSec: 30,
-    };
-
-    updateState((draft) => {
-      draft.workerJobs.unshift(job);
-    });
-    res.status(201).json({ job });
-  });
-
-  app.get('/api/workers/script', ...createWorkerScriptRoute(process.env.FX1_CONTROL_PLANE_ORIGIN));
+  app.get('/api/workers/script', requireAuth(['admin']), workerIssuanceClosed);
 
   // Outbound HTTPS Worker Endpoints (authenticated by worker bearer token)
   app.post('/api/worker/heartbeat', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
@@ -1335,42 +1263,8 @@ async function startServer() {
     res.json({ ok: true, serverTime: now });
   });
 
-  app.get('/api/worker/jobs', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
-    const worker = req.worker!;
-    const assigned: WorkerJob[] = [];
-    updateState((draft) => {
-      for (const job of draft.workerJobs) {
-        if (job.workerId === worker.id && job.status === 'queued') {
-          job.status = 'assigned';
-          job.updatedAt = new Date().toISOString();
-          assigned.push(job);
-        }
-      }
-    });
-    res.json({ jobs: assigned });
-  });
-
-  app.post('/api/worker/jobs/:jobId/result', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {
-    const worker = req.worker!;
-    let found = false;
-    updateState((draft) => {
-      const job = draft.workerJobs.find(
-        (j) => j.id === req.params.jobId && j.workerId === worker.id
-      );
-      if (job) {
-        job.status = req.body?.status === 'failed' ? 'failed' : 'completed';
-        job.result = typeof req.body?.result === 'object' ? req.body.result : undefined;
-        job.error = typeof req.body?.error === 'string' ? req.body.error : undefined;
-        job.updatedAt = new Date().toISOString();
-        found = true;
-      }
-    });
-    if (!found) {
-      res.status(404).json({ error: 'Assigned worker job not found.' });
-      return;
-    }
-    res.json({ ok: true });
-  });
+  app.get('/api/worker/jobs', requireWorkerAuth, remoteDispatchUnavailable);
+  app.post('/api/worker/jobs/:jobId/result', requireWorkerAuth, remoteDispatchUnavailable);
 
   // 11. Settings, Operator Management & Audit Logs
   app.get('/api/audit', requireAuth(['admin', 'analyst']), (_req, res) => {
@@ -1518,17 +1412,25 @@ async function startServer() {
   });
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (err instanceof QueueCapacityError) {
+      res.status(429).json({ error: err.message });
+      return;
+    }
     if (err instanceof PersistentStateError) {
       res.status(503).json({ error: 'Persistent application state is unavailable. Administrator recovery is required.' });
       return;
     }
-    next(err);
+    const status = (err as { status?: number } | null)?.status;
+    if (status && Number.isInteger(status) && status >= 400 && status < 500) {
+      res.status(status).json({ error: 'Request rejected.' });
+      return;
+    }
+    res.status(500).json({ error: 'Request failed.' });
   });
 
-  // Start Breathing Supervisor
-  startBreathingSupervisor();
-
-  const httpServer = http.createServer(app);
+  const httpServer = http.createServer({ headersTimeout: 15_000, requestTimeout: 60_000 }, app);
+  let closeDevServer: (() => Promise<void>) | undefined;
 
   // Mount Vite Dev Middleware or Static Production Build
   const isProd = process.env.NODE_ENV === 'production';
@@ -1542,6 +1444,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    closeDevServer = () => vite.close();
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -1553,24 +1456,62 @@ async function startServer() {
     }
   }
 
-  const listenHost = process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0';
-  httpServer.listen(PORT, listenHost, () => {
-    console.log(`[FX1] Living Intelligence Control Plane listening on ${listenHost}:${PORT}`);
-  });
-
-  const shutdown = () => {
-    stopBreathingSupervisor();
-    httpServer.close(() => process.exit(0));
-  };
+  let draining = false;
+  function shutdown() {
+    if (draining) return;
+    draining = true;
+    probes.stop();
+    const applicationDrained = applicationWork.drain();
+    beginNeonDrain();
+    const deadline = setTimeout(() => {
+      console.error('SHADOWCORE shutdown deadline exceeded.');
+      httpServer.closeAllConnections();
+      process.exit(1);
+    }, 15_000);
+    const supervisorStopped = stopBreathingSupervisor();
+    const devClosed = Promise.resolve().then(() => closeDevServer?.());
+    const httpClosed = new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => { if (error) reject(error); else resolve(); });
+    });
+    void (async () => {
+      const results = await Promise.allSettled([httpClosed, applicationDrained, supervisorStopped, devClosed]);
+      const failed = results.some((result) => result.status === 'rejected');
+      let code = failed || process.exitCode ? 1 : 0;
+      try {
+        await closeNeonPool();
+      } catch {
+        code = 1;
+      }
+      clearTimeout(deadline);
+      if (!releaseOwnedLock()) code = 1;
+      if (code) console.error('SHADOWCORE shutdown cleanup failed.');
+      process.exit(code);
+    })();
+  }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  httpServer.on('error', () => {
+    console.error('SHADOWCORE HTTP listener failed.');
+    process.exitCode = 1;
+    shutdown();
+  });
+  startBreathingSupervisor();
+  httpServer.listen(port, host, () => {
+    if (draining) return;
+    probes.ready();
+    console.log('SHADOWCORE HTTP listener ready.');
+  });
 }
 
 startServer().catch((err) => {
-  if (err instanceof PersistentStateError) {
+  if (err instanceof RestoreAuthorizationHoldError) {
+    console.error('SHADOWCORE_AUTH_RESTORE_HOLD: Independent authorization reconciliation is required; startup stopped.');
+  } else if (err instanceof PersistentStateLockError) {
+    console.error('SHADOWCORE_STATE_LOCK_HELD: Another SHADOWCORE process holds the persistent-state lock.');
+  } else if (err instanceof PersistentStateError) {
     console.error('Failed to start FX1 server: persisted application state is unavailable or invalid; startup stopped.');
   } else {
-    console.error('Failed to start FX1 server:', err);
+    console.error('SHADOWCORE startup failed. Check startup mode, PORT, session settings and persistent volume.');
   }
   process.exit(1);
 });

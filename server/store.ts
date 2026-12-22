@@ -29,6 +29,7 @@ export interface StoredWorker extends WorkerRecord {
 }
 
 export interface StoredSession {
+  id?: string;
   tokenHash: string;
   operatorId: string;
   expiresAt: string;
@@ -475,6 +476,13 @@ function replaceStateFileDurably(temporaryFile: string): void {
   }
 }
 
+export class PersistentStateLockError extends Error {
+  constructor() {
+    super('Another SHADOWCORE process holds the persistent-state lock.');
+    this.name = 'PersistentStateLockError';
+  }
+}
+
 export function acquireSingleProcessLock(): () => void {
   ensureDataDir();
   fs.mkdirSync(PROCESS_LOCK_DIR, { recursive: true, mode: 0o700 });
@@ -488,7 +496,7 @@ export function acquireSingleProcessLock(): () => void {
     descriptor = fs.openSync(ownerFile, 'wx', 0o600);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error('Another SHADOWCORE process holds the persistent-state lock.');
+      throw new PersistentStateLockError();
     }
     throw err;
   }
@@ -582,10 +590,11 @@ export function saveState(next: FX1PersistedState): void {
 }
 
 export function updateState(mutator: (draft: FX1PersistedState) => void): FX1PersistedState {
-  const current = loadState();
-  mutator(current);
-  saveState(current);
-  return current;
+  // A throwing mutator must not leave an uncommitted change in the read cache.
+  const draft = structuredClone(loadState());
+  mutator(draft);
+  saveState(draft);
+  return draft;
 }
 
 export function createInitialAdmin(operator: StoredOperator): boolean {
@@ -667,7 +676,7 @@ export function checkStorageHealth(): { healthy: boolean; bytes: number; error?:
 }
 
 export function purgeExpiredRecords(): number {
-  const state = loadState();
+  const state = structuredClone(loadState());
   const days = Math.max(1, state.settings.dataRetentionDays || 90);
   const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
   let removed = 0;
@@ -686,7 +695,10 @@ export function purgeExpiredRecords(): number {
   };
   state.assessments = state.assessments.filter((a) => keepAfter(a.completedAt || a.startedAt));
   state.evidence = state.evidence.filter((e) => keepAfter(e.createdAt));
-  state.tasks = state.tasks.filter((t) => keepAfter(t.updatedAt));
+  state.tasks = state.tasks.filter((t) => {
+    const terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
+    return !terminal || Boolean(t.claim) || keepAfter(t.updatedAt);
+  });
   if (expiredRestrictedEvidenceIds.size > 0) {
     const previousReportCount = state.reports.length;
     state.reports = state.reports.filter((report) =>

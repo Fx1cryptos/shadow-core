@@ -29,6 +29,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
     }) as AccountTransactionRunner,
     queryBrain: async (params) => {
       assert.ok(params.signal);
+      assert.equal(params.accountId, `fx1_${'a'.repeat(64)}`);
       receivedSignal = params.signal;
       resolveProviderStart();
       return new Promise((_, reject) => {

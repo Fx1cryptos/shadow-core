@@ -1,3 +1,4 @@
+import { createAltare } from './altare.ts';
 import crypto from 'node:crypto';
 import type {
   AIProviderId,
@@ -11,7 +12,7 @@ import type {
 import { loadState } from './store.ts';
 import type { ApprovedKnowledge } from './learning.ts';
 import { filterEvidenceForBrainCloud } from './evidencePrivacy.ts';
-import { filterAccessibleEvidence } from './cameraAuthorization.ts';
+import { workstationBrainEvidence } from './brainHistory.ts';
 import { requestBrainProvider, validateOllamaBaseUrl, withDeterministicFallback } from './brainProviders.ts';
 export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean; models: string[] }> {
   try {
@@ -344,26 +345,46 @@ export function retrieveApprovedKnowledge(
     .map((entry) => entry.item);
 }
 
+const altare = createAltare(process.env);
+
 export async function queryBrain(params: {
   prompt: string;
   preferredProvider?: AIProviderId;
   internetConnected: boolean;
   contextEvidenceIds?: string[];
   operatorId: string;
+  /** Set by the signed route only after account/device authentication. */
+  accountId?: string;
+  workstationAccountId?: string;
+  assertWorkstationAccess?: () => void;
   learningContext?: ApprovedKnowledge[];
   signal?: AbortSignal;
-}): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
+}, infer = altare): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
+  if (params.preferredProvider === 'altare') {
+    // Workstation opt-in only. No account snapshots, history or evidence export.
+    if (!params.assertWorkstationAccess || params.accountId !== undefined || !params.internetConnected) {
+      throw new Error('Altare is unavailable.');
+    }
+    const result = await infer(params.prompt, params.assertWorkstationAccess, params.signal);
+    return { content: result.content, providerUsed: 'altare', modelUsed: result.model, offlineFallback: false };
+  }
   const state = loadState();
-  const visibleEvidence = filterAccessibleEvidence(params.operatorId, state.evidence);
+  const isAccountRequest = params.accountId !== undefined;
+  const accountId = isAccountRequest ? params.accountId : params.workstationAccountId;
+  const scopes = state.scopes.filter((scope) => scope.accountId === accountId);
+  const scopeIds = new Set(scopes.map((scope) => scope.id));
+  const assessments = state.assessments.filter((assessment) => scopeIds.has(assessment.scopeId));
+  // Workstation evidence is operator-owned; the signed account has no operator binding.
+  const visibleEvidence = isAccountRequest ? [] : workstationBrainEvidence(state, params.operatorId, accountId);
   const selectedEvidence =
-    params.contextEvidenceIds && params.contextEvidenceIds.length > 0
+    params.contextEvidenceIds !== undefined
       ? visibleEvidence.filter((e) => params.contextEvidenceIds!.includes(e.id))
       : visibleEvidence;
 
   const cloudEligibleEvidence = filterEvidenceForBrainCloud(selectedEvidence);
   const { promptContext, inconsistencies } = buildContextSummary(
-    state.scopes,
-    state.assessments,
+    scopes,
+    assessments,
     cloudEligibleEvidence
   );
 
@@ -388,6 +409,7 @@ export async function queryBrain(params: {
   if (params.signal?.aborted) throw new Error('Brain request was cancelled.');
   const statuses = await getProviderStatuses(params.internetConnected);
   const chosen = selectBrainProvider(statuses, params.preferredProvider, params.internetConnected);
+  params.assertWorkstationAccess?.();
 
   if (chosen.id === 'deterministic') {
     const reason = !params.internetConnected
@@ -395,8 +417,8 @@ export async function queryBrain(params: {
       : 'No cloud or local LLM provider is currently configured/reachable. Running FX1 Deterministic Local Engine.';
     return runDeterministicBrain(
       params.prompt,
-      state.scopes,
-      state.assessments,
+      scopes,
+      assessments,
       selectedEvidence,
       relevantKnowledge,
       inconsistencies,
@@ -412,8 +434,8 @@ export async function queryBrain(params: {
     ),
     (reason) => runDeterministicBrain(
       params.prompt,
-      state.scopes,
-      state.assessments,
+      scopes,
+      assessments,
       selectedEvidence,
       relevantKnowledge,
       inconsistencies,
@@ -440,7 +462,7 @@ export async function queryBrain(params: {
   const proposals: BrainActionProposal[] = [];
   const validMods = new Set(['dns_intel', 'http_headers', 'email_sec', 'ip_intel']);
   if (parsed.recommendedModule && validMods.has(parsed.recommendedModule) && parsed.recommendedTarget) {
-    const matchedScope = state.scopes.find(
+    const matchedScope = scopes.find(
       (scope) => scope.approved && scope.target.toLowerCase() === parsed.recommendedTarget!.toLowerCase(),
     );
     if (matchedScope) {
