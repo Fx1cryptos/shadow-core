@@ -91,11 +91,8 @@ import {
   updateState,
 } from './server/store.ts';
 import {
-  createWorkerScriptRoute,
-  registerWorker,
   requireWorkerAuth,
   revokeWorker,
-  rotateWorkerToken,
   type WorkerAuthenticatedRequest,
 } from './server/workers.ts';
 import {
@@ -964,15 +961,30 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
 
-    const reply = await queryBrain({
-      prompt,
-      preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
-      internetConnected,
-      contextEvidenceIds,
-      operatorId: req.operator!.id,
-      workstationAccountId: scopeAccountId,
-      assertWorkstationAccess,
-    });
+    const cancellation = new AbortController();
+    const cancel = () => cancellation.abort();
+    res.once('close', cancel);
+    let reply;
+    try {
+      reply = await queryBrain({
+        signal: cancellation.signal,
+        prompt,
+        preferredProvider: req.body?.preferredProvider as AIProviderId | undefined,
+        internetConnected,
+        contextEvidenceIds,
+        operatorId: req.operator!.id,
+        workstationAccountId: scopeAccountId,
+        assertWorkstationAccess,
+      });
+    } catch (error) {
+      if (req.body?.preferredProvider !== 'altare') throw error;
+      appendAuditLog({ actor: req.operator!.username, role: req.operator!.role,
+        action: 'brain:query', outcome: 'denied', detail: 'Altare is unavailable.' });
+      if (!res.destroyed) res.status(503).json({ error: 'Altare is unavailable.' });
+      return;
+    } finally {
+      res.off('close', cancel);
+    }
 
     const brainMsg: BrainMessage = {
       id: crypto.randomUUID(),
@@ -1207,31 +1219,13 @@ async function startServer() {
     res.json({ workers: safeWorkers, jobs: state.workerJobs });
   });
 
-  app.post('/api/workers/register', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const environment = typeof req.body?.environment === 'string' ? req.body.environment.trim() : 'Kali Linux WSL';
-    const capabilities = Array.isArray(req.body?.capabilities) ? req.body.capabilities.map(String) : [];
-    if (!name) {
-      res.status(400).json({ error: 'Worker name is required.' });
-      return;
-    }
-    const created = registerWorker({
-      name,
-      environment,
-      capabilities,
-      actor: req.operator?.username || 'admin',
-    });
-    res.status(201).json(created);
-  });
-
-  app.post('/api/workers/:id/rotate', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
-    const rawToken = rotateWorkerToken(req.params.id, req.operator?.username || 'admin');
-    if (!rawToken) {
-      res.status(404).json({ error: 'Worker not found or revoked.' });
-      return;
-    }
-    res.json({ rawToken });
-  });
+  function workerIssuanceClosed(req: AuthenticatedRequest, res: Response): void {
+    appendAuditLog({ actor: req.operator!.username, role: 'admin', action: 'worker:issuance',
+      outcome: 'denied', detail: 'Independent enrollment approval is unavailable.' });
+    res.set('Cache-Control', 'no-store').status(403).json({ error: 'Worker enrollment is closed.' });
+  }
+  app.post('/api/workers/register', requireAuth(['admin']), workerIssuanceClosed);
+  app.post('/api/workers/:id/rotate', requireAuth(['admin']), workerIssuanceClosed);
 
   app.post('/api/workers/:id/revoke', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
     const ok = revokeWorker(req.params.id, req.operator?.username || 'admin');
@@ -1248,7 +1242,7 @@ async function startServer() {
 
   app.post('/api/workers/:id/jobs', requireAuth(['admin', 'analyst']), remoteDispatchUnavailable);
 
-  app.get('/api/workers/script', ...createWorkerScriptRoute(process.env.FX1_CONTROL_PLANE_ORIGIN));
+  app.get('/api/workers/script', requireAuth(['admin']), workerIssuanceClosed);
 
   // Outbound HTTPS Worker Endpoints (authenticated by worker bearer token)
   app.post('/api/worker/heartbeat', requireWorkerAuth, (req: WorkerAuthenticatedRequest, res) => {

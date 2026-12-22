@@ -1,3 +1,4 @@
+import { createAltare } from './altare.ts';
 import crypto from 'node:crypto';
 import type {
   AIProviderId,
@@ -344,6 +345,8 @@ export function retrieveApprovedKnowledge(
     .map((entry) => entry.item);
 }
 
+const altare = createAltare(process.env);
+
 export async function queryBrain(params: {
   prompt: string;
   preferredProvider?: AIProviderId;
@@ -356,7 +359,15 @@ export async function queryBrain(params: {
   assertWorkstationAccess?: () => void;
   learningContext?: ApprovedKnowledge[];
   signal?: AbortSignal;
-}): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
+}, infer = altare): Promise<Omit<BrainMessage, 'id' | 'role' | 'createdAt'>> {
+  if (params.preferredProvider === 'altare') {
+    // Workstation opt-in only. No account snapshots, history or evidence export.
+    if (!params.assertWorkstationAccess || params.accountId !== undefined || !params.internetConnected) {
+      throw new Error('Altare is unavailable.');
+    }
+    const result = await infer(params.prompt, params.assertWorkstationAccess, params.signal);
+    return { content: result.content, providerUsed: 'altare', modelUsed: result.model, offlineFallback: false };
+  }
   const state = loadState();
   const isAccountRequest = params.accountId !== undefined;
   const accountId = isAccountRequest ? params.accountId : params.workstationAccountId;

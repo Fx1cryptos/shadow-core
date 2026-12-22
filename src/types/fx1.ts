@@ -29,6 +29,7 @@ export interface ModuleRegistration {
 }
 
 export type AIProviderId =
+  | 'altare'
   | 'gemini'
   | 'openai'
   | 'anthropic'

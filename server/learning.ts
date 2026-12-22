@@ -392,11 +392,21 @@ export async function loadApprovedKnowledge(
 ): Promise<ApprovedKnowledge[]> {
   return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
+    // 001 has no tombstone column. On 002 use the native predicate;
+    // never retry a failed read with a weaker query.
+    const schema = await client.query(`SELECT EXISTS (
+      SELECT FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'fx1_learning_records'::regclass AND attname = 'deleted_at'
+        AND attnum > 0 AND NOT attisdropped
+    ) AS tombstones`);
+    const deletionGuard = schema.rows[0]?.tombstones === false
+      ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
+      : 'deleted_at IS NULL';
     const result = await client.query(
       `SELECT record_id, title, content, source_name, source_sha256, confidence, version
          FROM fx1_learning_records
         WHERE account_id = $1 AND status = 'approved'
-          AND (to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL
+          AND ${deletionGuard}
           AND NOT EXISTS (
             SELECT 1 FROM fx1_learning_records revision
              WHERE revision.account_id = $1 AND revision.supersedes_id = fx1_learning_records.record_id

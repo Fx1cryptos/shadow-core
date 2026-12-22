@@ -35,11 +35,12 @@ export function registerAssessmentRoute(
     }
 
     const token = req.headers.authorization!.slice(7).trim();
+    const sessionId = req.sessionId;
     const operatorId = req.operator!.id;
     const controller = new AbortController();
     const current = (consumeRateLimit = false) => {
       const operator = verifySessionToken(token);
-      if (!req.sessionId || operator?.id !== operatorId || operator.username !== assessRequest.actor ||
+      if (!sessionId || req.sessionId !== sessionId || req.aborted || res.destroyed || operator?.id !== operatorId || operator.username !== assessRequest.actor ||
           operator.role !== assessRequest.role || !['admin', 'analyst'].includes(operator.role)) return false;
       const policy = authorizeAssessmentRequest({ ...assessRequest, consumeRateLimit });
       return policy.allowed && policy.scope?.accountId === scopeAccountId;

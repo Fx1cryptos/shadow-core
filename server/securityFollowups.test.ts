@@ -89,6 +89,15 @@ test('production denies concurrent signed enrollments and isolates operator hist
   const first = fixture.start(undefined, true);
   await first.ready();
   const [alice, bob, admin] = await Promise.all([login('alice'), login('bob'), login('admin')]);
+  for (const [method, path] of [['POST', 'register'], ['POST', 'fixture/rotate'], ['GET', 'script']]) {
+    const result = await fetch(fixture.url + '/api/workers/' + path, { method, headers: admin });
+    assert.equal(result.status, 403);
+    assert.deepEqual(await result.json(), { error: 'Worker enrollment is closed.' });
+  }
+  const disabled = await fetch(fixture.url + '/api/brain/query', { method: 'POST', headers: alice,
+    body: JSON.stringify({ prompt: 'private', preferredProvider: 'altare' }) });
+  assert.equal(disabled.status, 503);
+  assert.deepEqual(await disabled.json(), { error: 'Altare is unavailable.' });
   const query = (headers: HeadersInit, prompt: string, contextEvidenceIds: string[] = []) =>
     fetch(fixture.url + '/api/brain/query', {
       method: 'POST', headers, body: JSON.stringify({ prompt, preferredProvider: 'deterministic', contextEvidenceIds,

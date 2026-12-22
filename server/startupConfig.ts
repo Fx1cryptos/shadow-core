@@ -48,6 +48,9 @@ export function resolveStartupConfig(args: string[], env: NodeJS.ProcessEnv) {
   if (env.FX1_AUTH_RESTORE_HOLD !== undefined) {
     throw new RestoreAuthorizationHoldError();
   }
+  if (env.VERCEL === '1') {
+    throw new Error('This runtime requires a durable single-writer host.');
+  }
   const mode = resolveStartupMode(args, env);
   const rawPort = env.PORT ?? '3000';
   if (!/^[1-9][0-9]{0,4}$/.test(rawPort) || Number(rawPort) > 65535) {
