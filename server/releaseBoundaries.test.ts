@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createAltare } from './altare.ts';
+import { createAltare, createAltareChat } from './altare.ts';
 import { queryBrain } from './brain.ts';
 import { assessRecovery, domains, type RecoveryAuthority } from './recoveryGate.ts';
 import { resolveStartupConfig } from './startupConfig.ts';
@@ -77,4 +77,41 @@ test('recovery never authorizes startup or ingress through local evidence', asyn
   assert.equal(await assessRecovery(authority), 'matched-pending-approval');
   assert.throws(() => resolveStartupConfig(['--start-mode=development'], { FX1_AUTH_RESTORE_HOLD: '' }), /hold/);
   assert.throws(() => resolveStartupConfig(['--start-mode=development'], { VERCEL: '1' }), /single-writer/);
+});
+
+test('Altare chat uses fixed destination, one bounded user message and no redirects', async () => {
+  const infer = createAltareChat(env, async (url, options) => {
+    assert.ok(options);
+    assert.equal(url, 'https://inference.altare.global/v1/chat/completions');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.redirect, 'error');
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + env.ALTARE_API_KEY);
+    assert.deepEqual(JSON.parse(String(options.body)), {
+      model: 'fixture', messages: [{ role: 'user', content: 'question' }], stream: false, max_tokens: 256,
+    });
+    return Response.json({ object: 'chat.completion', model: 'fixture', usage: { total_tokens: 8 },
+      choices: [{ index: 0, finish_reason: 'stop',
+        message: { role: 'assistant', content: 'answer', reasoning_content: 'private' } }] });
+  });
+  assert.deepEqual(await infer('question', allow), { content: 'answer', model: 'fixture', billedTokens: 8 });
+});
+
+test('Altare chat rejects errors, redirects, substitutions, oversized and incomplete answers without retry', async () => {
+  const choice = { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'answer' } };
+  const reply = { object: 'chat.completion', model: 'fixture', choices: [choice] };
+  for (const response of [
+    ...[302, 401, 402, 403, 429, 503].map(status => Response.json({ error: { message: env.ALTARE_API_KEY } }, { status })),
+    Response.json({ ...reply, model: 'different' }),
+    Response.json({ ...reply, choices: [{ ...choice, finish_reason: 'length' }] }),
+    Response.json({ ...reply, padding: 'x'.repeat(131072) }),
+    Response.json({ ...reply, usage: { total_tokens: -1 } }),
+    Response.json({ ...reply, error: { message: env.ALTARE_API_KEY } }),
+    new Response('invalid', { headers: { 'content-type': 'application/json' } }),
+  ]) {
+    let attempts = 0;
+    const infer = createAltareChat(env, async () => { attempts++; return response; });
+    await assert.rejects(infer('question', allow), { message: 'Brain provider unavailable.' });
+    assert.equal(attempts, 1);
+  }
 });

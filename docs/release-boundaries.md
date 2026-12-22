@@ -6,7 +6,11 @@ Production is blocked. No HEART activation, privileged owner bootstrap, device i
 
 ## Brain inference
 
-The server recognizes an explicit workstation request for `altare`. Live inference is disabled, including when configuration is present. No network protocol, model identifier, billing unit, streaming support or account entitlement is assumed. Only an injected mock exercises the internal interface. Signed device requests cannot select this provider. Failure returns 503 without switching providers. No new memory persistence; existing local operator history and signed learning storage are separate pre-existing systems.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:741d4f84f146550c0476cffc3e501ead6529219fb4446c67ed8abecd9cbf7c28 -->
+
+The server recognizes an explicit workstation request for `altare`. Live inference is disabled, including when configuration is present. The disconnected createAltareChat adapter implements [Altare chat completions](https://docs.altare.gg/inference/chat) with [Bearer authentication](https://docs.altare.gg/inference/quickstart), one user message and no streaming. Only tests inject a sender. The public catalogue lists deepseek-v4.1-flash, a [gated model](https://docs.altare.gg/inference/limits); this does not establish team access. Signed device requests cannot select this provider. Failure returns 503 without switching providers. No new memory persistence; existing local operator history and signed learning storage are separate pre-existing systems.
 
 Reserved server settings (never frontend variables):
 
@@ -15,7 +19,9 @@ Reserved server settings (never frontend variables):
 - ALTARE_TIMEOUT_MS: default 2000, maximum 2500.
 - ALTARE_MAX_OUTPUT_TOKENS: default 256, maximum 1024.
 
-One attempt; no retries or fallback model. Request limit 8192 bytes; normalized answer limit 32768 bytes. The optional token count is a mock contract only. Before enabling, verify vendor documentation, account model catalogue, approved data processing, spend controls and durable usage accounting. Require response size enforcement while reading, fixed verified HTTPS destination, no redirects and no body or credential logging. No MIND writes or automatic ingestion. Future memory must require separate verified owner, consent, retention, deletion and audit decisions.
+One attempt; no retries or fallback model. Request limit 8192 bytes; normalized answer limit 32768 bytes. The adapter caps the decoded response at 128 KiB and rejects redirects and model substitutions. usage.total_tokens is a token count, not a charge. Before connecting a sender, verify team entitlement, approved data processing, key-level spend limits, credit spillover policy and durable usage accounting. Never log bodies or credentials. No MIND writes or automatic ingestion. Future memory must require separate verified owner, consent, retention, deletion and audit decisions.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Runtime and Vercel
 

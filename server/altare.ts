@@ -57,3 +57,52 @@ export function createAltare(env: NodeJS.ProcessEnv, transport?: InferenceTransp
     }
   };
 }
+
+// https://docs.altare.gg/inference/chat. No default sender: production stays
+// disconnected until team access, data processing and spending are approved.
+export function createAltareChat(env: NodeJS.ProcessEnv, send: typeof fetch) {
+  const key = env.ALTARE_API_KEY?.trim();
+  return createAltare(env, {
+    async infer({ model, prompt, maxTokens, signal }) {
+      const response = await send('https://inference.altare.global/v1/chat/completions', {
+        method: 'POST', redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model, messages: [{ role: 'user', content: prompt }], stream: false, max_tokens: maxTokens,
+        }),
+      });
+      if (response.status !== 200 || !response.body ||
+          !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) {
+        await response.body?.cancel();
+        throw new BrainProviderError('unavailable');
+      }
+
+      // Bound the decoded body, including reasoning and unused metadata.
+      const reader = response.body.getReader();
+      const bytes = Buffer.alloc(128 * 1024);
+      let offset = 0;
+      try {
+        while (true) {
+          signal.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (offset + value.length > bytes.length) throw new BrainProviderError('protocol');
+          bytes.set(value, offset);
+          offset += value.length;
+        }
+      } finally {
+        await reader.cancel();
+      }
+
+      const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset)));
+      const choice = data?.choices?.[0];
+      if (data?.object !== 'chat.completion' || data.model !== model || data.error ||
+          !Array.isArray(data.choices) || data.choices.length !== 1 || choice?.index !== 0 ||
+          choice.finish_reason !== 'stop' || choice.message?.role !== 'assistant' ||
+          choice.message.tool_calls || choice.message.refusal) {
+        throw new BrainProviderError('protocol');
+      }
+      return { content: choice.message.content, billedTokens: data.usage?.total_tokens };
+    },
+  });
+}
