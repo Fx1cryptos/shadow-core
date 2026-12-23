@@ -33,6 +33,7 @@ import { EarsPanel } from './components/EarsPanel';
 import { EyesPanel } from './components/EyesPanel';
 import { HeartBreathingPanel } from './components/HeartBreathingPanel';
 import { OrganTopology } from './components/OrganTopology';
+import { MindPanel } from './components/MindPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -51,7 +52,7 @@ import {
 
 type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system';
 type PerceptionSubTab = 'eyes' | 'ears';
-type SystemSubTab = 'heart' | 'workers' | 'settings';
+type SystemSubTab = 'heart' | 'workers' | 'settings' | 'mind';
 
 function isRestrictedEvidence(item: EvidenceItem): boolean {
   return item.dataClassification === 'private_camera' || item.kind === 'camera_capture' ||
@@ -704,6 +705,18 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setSystemTab('mind')}
+                className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-medium transition-colors ${
+                  systemTab === 'mind'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Shield className="h-4 w-4" aria-hidden="true" />
+                MIND Memory
+              </button>
+              <button
+                type="button"
                 onClick={() => setSystemTab('workers')}
                 className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-medium transition-colors ${
                   systemTab === 'workers'
@@ -746,6 +759,12 @@ export default function App() {
                 userRole={session.user.role}
                 currentOperatorId={session.user.id}
                 onSettingsUpdated={() => refreshHealth(true)}
+              />
+            )}
+            {systemTab === 'mind' && (
+              <MindPanel
+                userRole={session.user.role}
+                currentOperatorId={session.user.id}
               />
             )}
           </div>
