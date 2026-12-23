@@ -32,6 +32,7 @@ import {
   submitFeedback,
   type DeviceCredential,
   type LearningKind,
+  type ApprovedKnowledge,
 } from './server/learning.ts';
 import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
@@ -84,10 +85,18 @@ import {
   acquireSingleProcessLock,
   PersistentStateLockError,
   appendAuditLog,
+  correctMindMemory,
+  createMindMemory,
+  getApprovedMindMemories,
+  getMindMemoryById,
+  getMindStatus,
+  listMindMemories,
   loadState,
   PersistentStateError,
   purgeExpiredRecords,
   readAuditLogs,
+  reviewMindMemory,
+  revokeMindMemory,
   updateState,
 } from './server/store.ts';
 import {
@@ -896,6 +905,119 @@ async function startServer() {
     }
   }));
 
+  // 6.5. MIND — Memory Governance (account-isolated)
+  app.get('/api/mind/status', requireAuth(), (req: AuthenticatedRequest, res) => {
+    try {
+      const status = getMindStatus(req.operator!.id);
+      res.json(status);
+    } catch {
+      res.status(503).json({ error: 'MIND status is temporarily unavailable.' });
+    }
+  });
+
+  app.get('/api/mind/memory', requireAuth(), (req: AuthenticatedRequest, res) => {
+    try {
+      const memories = listMindMemories(req.operator!.id);
+      res.json({ memories });
+    } catch {
+      res.status(503).json({ error: 'MIND memory listing is temporarily unavailable.' });
+    }
+  });
+
+  app.get('/api/mind/memory/:id', requireAuth(), (req: AuthenticatedRequest, res) => {
+    try {
+      const memory = getMindMemoryById(req.params.id, req.operator!.id);
+      if (!memory) {
+        res.status(404).json({ error: 'Memory not found.' });
+        return;
+      }
+      res.json({ memory });
+    } catch {
+      res.status(503).json({ error: 'MIND memory read is temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/mind/memory', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
+    try {
+      const { title, content, category, sourceName, confidence } = req.body || {};
+      if (
+        typeof title !== 'string' || title.length < 1 || title.length > 160 ||
+        typeof content !== 'string' || content.length < 1 || content.length > 32000 ||
+        typeof category !== 'string' || category.length < 1 || category.length > 80 ||
+        typeof sourceName !== 'string' || sourceName.length < 1 || sourceName.length > 255 ||
+        typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1
+      ) {
+        res.status(400).json({ error: 'Invalid memory input.' });
+        return;
+      }
+      const memory = createMindMemory({
+        ownerOperatorId: req.operator!.id,
+        ownerAccountId: req.operator!.id === 'env-admin' ? undefined : scopeAccountId,
+        input: { title, content, category, sourceName, confidence },
+      });
+      res.status(201).json({ memory });
+    } catch {
+      res.status(503).json({ error: 'MIND memory creation is temporarily unavailable.' });
+    }
+  });
+
+  app.patch('/api/mind/memory/:id/review', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    try {
+      const { decision } = req.body || {};
+      if (decision !== 'approve' && decision !== 'reject') {
+        res.status(400).json({ error: 'Decision must be approve or reject.' });
+        return;
+      }
+      const memory = reviewMindMemory(req.params.id, req.operator!.id, { decision });
+      if (!memory) {
+        res.status(404).json({ error: 'Memory not found or not in proposed state.' });
+        return;
+      }
+      res.json({ memory });
+    } catch {
+      res.status(503).json({ error: 'MIND memory review is temporarily unavailable.' });
+    }
+  });
+
+  app.delete('/api/mind/memory/:id', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
+    try {
+      const memory = revokeMindMemory(req.params.id, req.operator!.id);
+      if (!memory) {
+        res.status(404).json({ error: 'Memory not found.' });
+        return;
+      }
+      res.json({ memory });
+    } catch {
+      res.status(503).json({ error: 'MIND memory revocation is temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/mind/memory/:id/correct', requireAuth(['admin', 'analyst']), (req: AuthenticatedRequest, res) => {
+    try {
+      const { title, content, category, sourceName, confidence } = req.body || {};
+      if (
+        typeof title !== 'string' || title.length < 1 || title.length > 160 ||
+        typeof content !== 'string' || content.length < 1 || content.length > 32000 ||
+        typeof category !== 'string' || category.length < 1 || category.length > 80 ||
+        typeof sourceName !== 'string' || sourceName.length < 1 || sourceName.length > 255 ||
+        typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1
+      ) {
+        res.status(400).json({ error: 'Invalid correction input.' });
+        return;
+      }
+      const correction = correctMindMemory(req.params.id, req.operator!.id, {
+        input: { title, content, category, sourceName, confidence },
+      });
+      if (!correction) {
+        res.status(404).json({ error: 'Original memory not found or not approved.' });
+        return;
+      }
+      res.status(201).json({ memory: correction });
+    } catch {
+      res.status(503).json({ error: 'MIND memory correction is temporarily unavailable.' });
+    }
+  });
+
   // 7. Brain — Multi-Provider Intelligence Core
   app.get('/api/brain/messages', requireAuth(), (req: AuthenticatedRequest, res) => {
     const state = loadState();
@@ -952,6 +1074,24 @@ async function startServer() {
         throw Object.assign(new Error('Brain access or evidence is no longer authorized.'), { status: 403 });
       }
     };
+
+    // Retrieve approved MIND memories as untrusted context for inference.
+    let learningContext: ApprovedKnowledge[] = [];
+    try {
+      learningContext = getApprovedMindMemories(req.operator!.id, 10).map((m) => ({
+        recordId: m.id,
+        title: m.title,
+        content: m.content,
+        sourceName: m.sourceName,
+        sourceSha256: m.sourceSha256,
+        confidence: m.confidence,
+        version: m.version,
+      }));
+    } catch {
+      // Retrieval failure must not crash inference; proceed without learning context.
+      learningContext = [];
+    }
+
     const userMsg: BrainMessage = {
       id: crypto.randomUUID(),
       role: 'user',
@@ -975,6 +1115,7 @@ async function startServer() {
         operatorId: req.operator!.id,
         workstationAccountId: scopeAccountId,
         assertWorkstationAccess,
+        learningContext,
       });
     } catch (error) {
       if (req.body?.preferredProvider !== 'altare') throw error;

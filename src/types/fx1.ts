@@ -312,3 +312,27 @@ export interface SyncQueueItem {
   status: 'pending' | 'synced' | 'conflict' | 'failed';
   error?: string;
 }
+
+export type MindMemoryStatus = 'proposed' | 'approved' | 'rejected' | 'revoked';
+
+export interface MindMemory {
+  id: string;
+  ownerOperatorId: string;
+  ownerAccountId?: string;
+  title: string;
+  content: string;
+  category: string;
+  source: 'owner_entry' | 'owner_correction';
+  sourceName: string;
+  sourceSha256: string;
+  confidence: number;
+  status: MindMemoryStatus;
+  version: number;
+  supersedesId?: string;
+  createdByDeviceId?: string;
+  reviewedByOperatorId?: string;
+  reviewedAt?: string;
+  deletedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}

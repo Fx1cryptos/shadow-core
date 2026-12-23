@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  createMindMemory,
+  correctMindMemory,
+  getApprovedMindMemories,
+  getMindMemoryById,
+  getMindStatus,
+  listMindMemories,
+  reviewMindMemory,
+  revokeMindMemory,
+  type CreateMindMemoryInput,
+  type ReviewMindMemoryInput,
+  type MindMemory,
+} from './store.ts';
+import { loadState, updateState } from './store.ts';
+
+let seedCounter = 0;
+
+function clearMindMemories(): void {
+  updateState((draft) => {
+    draft.mindMemories = [];
+  });
+  seedCounter = 0;
+}
+
+function seedMemory(overrides: Partial<MindMemory> = {}): MindMemory {
+  seedCounter += 1;
+  const now = new Date().toISOString();
+  const base: MindMemory = {
+    id: `test-memory-${String(seedCounter).padStart(8, '0')}`,
+    ownerOperatorId: 'operator-1',
+    ownerAccountId: 'fx1_account_1',
+    title: 'Test memory',
+    content: 'Test content',
+    category: 'general',
+    source: 'owner_entry',
+    sourceName: 'Owner entry',
+    sourceSha256: '0'.repeat(64),
+    confidence: 0.5,
+    status: 'proposed',
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const memory = { ...base, ...overrides };
+  updateState((draft) => {
+    draft.mindMemories.push(memory);
+  });
+  return memory;
+}
+
+test('createMindMemory stores a proposed memory with provenance', () => {
+  clearMindMemories();
+  const input: CreateMindMemoryInput = {
+    title: 'Remember this',
+    content: 'The owner likes dark mode.',
+    category: 'personal',
+    sourceName: 'Owner entry',
+    confidence: 0.9,
+  };
+  const memory = createMindMemory({
+    ownerOperatorId: 'operator-1',
+    ownerAccountId: 'fx1_account_1',
+    input,
+  });
+  assert.strictEqual(memory.ownerOperatorId, 'operator-1');
+  assert.strictEqual(memory.ownerAccountId, 'fx1_account_1');
+  assert.strictEqual(memory.title, 'Remember this');
+  assert.strictEqual(memory.status, 'proposed');
+  assert.strictEqual(memory.version, 1);
+  assert.strictEqual(memory.source, 'owner_entry');
+  assert.strictEqual(memory.sourceSha256.length, 64);
+  assert.ok(memory.createdAt);
+  assert.ok(memory.updatedAt);
+
+  const fetched = getMindMemoryById(memory.id, 'operator-1');
+  assert.ok(fetched);
+  assert.strictEqual(fetched!.title, 'Remember this');
+});
+
+test('listMindMemories returns only the requesting operator’s memories', () => {
+  clearMindMemories();
+  seedMemory({ ownerOperatorId: 'operator-1', title: 'Memory A' });
+  seedMemory({ ownerOperatorId: 'operator-1', title: 'Memory B' });
+  seedMemory({ ownerOperatorId: 'operator-2', title: 'Memory C' });
+
+  const op1 = listMindMemories('operator-1');
+  assert.strictEqual(op1.length, 2);
+  assert.ok(op1.every((m) => m.ownerOperatorId === 'operator-1'));
+
+  const op2 = listMindMemories('operator-2');
+  assert.strictEqual(op2.length, 1);
+  assert.strictEqual(op2[0].title, 'Memory C');
+});
+
+test('getMindMemoryById rejects cross-operator access', () => {
+  clearMindMemories();
+  const first = seedMemory({ ownerOperatorId: 'operator-1', title: 'Private memory' });
+
+  const own = getMindMemoryById(first.id, 'operator-1');
+  assert.ok(own);
+
+  const other = getMindMemoryById(first.id, 'operator-2');
+  assert.strictEqual(other, null);
+
+  const missing = getMindMemoryById('nonexistent-id', 'operator-1');
+  assert.strictEqual(missing, null);
+});
+
+test('reviewMindMemory approves a proposed memory', () => {
+  clearMindMemories();
+  const memory = seedMemory({ status: 'proposed' });
+
+  const input: ReviewMindMemoryInput = { decision: 'approve' };
+  const reviewed = reviewMindMemory(memory.id, 'operator-1', input);
+  assert.ok(reviewed);
+  assert.strictEqual(reviewed.status, 'approved');
+  assert.ok(reviewed.reviewedByOperatorId);
+  assert.ok(reviewed.reviewedAt);
+
+  // Re-reviewing an already-reviewed memory should not change it
+  const again = reviewMindMemory(memory.id, 'operator-1', { decision: 'reject' });
+  assert.strictEqual(again, null);
+});
+
+test('reviewMindMemory rejects a proposed memory', () => {
+  clearMindMemories();
+  const memory = seedMemory({ status: 'proposed' });
+
+  const input: ReviewMindMemoryInput = { decision: 'reject' };
+  const reviewed = reviewMindMemory(memory.id, 'operator-1', input);
+  assert.ok(reviewed);
+  assert.strictEqual(reviewed.status, 'rejected');
+});
+
+test('revokeMindMemory soft-deletes a memory', () => {
+  clearMindMemories();
+  const memory = seedMemory({ status: 'approved' });
+
+  const revoked = revokeMindMemory(memory.id, 'operator-1');
+  assert.ok(revoked);
+  assert.strictEqual(revoked.status, 'revoked');
+  assert.ok(revoked.deletedAt);
+
+  // Revoked memory should not appear in listing
+  const listed = listMindMemories('operator-1');
+  assert.strictEqual(listed.length, 0);
+
+  // Direct lookup should also return null
+  const lookup = getMindMemoryById(memory.id, 'operator-1');
+  assert.strictEqual(lookup, null);
+});
+
+test('correctMindMemory creates a versioned correction record', () => {
+  clearMindMemories();
+  const original = seedMemory({ status: 'approved', version: 1 });
+
+  const correction = correctMindMemory(original.id, 'operator-1', {
+    input: {
+      title: 'Corrected title',
+      content: 'Corrected content',
+      category: 'general',
+      sourceName: 'Owner correction',
+      confidence: 0.8,
+    },
+  });
+  assert.ok(correction);
+  assert.strictEqual(correction.status, 'proposed');
+  assert.strictEqual(correction.version, 2);
+  assert.strictEqual(correction.supersedesId, original.id);
+  assert.strictEqual(correction.source, 'owner_correction');
+
+  // Original is preserved unchanged
+  const stillOriginal = getMindMemoryById(original.id, 'operator-1');
+  assert.ok(stillOriginal);
+  assert.strictEqual(stillOriginal!.title, 'Test memory');
+  assert.strictEqual(stillOriginal!.status, 'approved');
+});
+
+test('correctMindMemory rejects corrections to non-approved memories', () => {
+  clearMindMemories();
+  seedMemory({ status: 'proposed' });
+
+  const correction = correctMindMemory(
+    'test-memory-00000001',
+    'operator-1',
+    {
+      input: {
+        title: 'X',
+        content: 'Y',
+        category: 'general',
+        sourceName: 'Z',
+        confidence: 0.5,
+      },
+    },
+  );
+  assert.strictEqual(correction, null);
+});
+
+test('getApprovedMindMemories returns only approved, non-superseded records', () => {
+  clearMindMemories();
+  seedMemory({ status: 'approved', title: 'Approved A', supersedesId: undefined });
+  seedMemory({ status: 'approved', title: 'Approved B (superseded)', supersedesId: 'some-other-id' });
+  seedMemory({ status: 'proposed', title: 'Proposed C' });
+  seedMemory({ status: 'rejected', title: 'Rejected D' });
+  seedMemory({ status: 'revoked', title: 'Revoked E' });
+
+  const approved = getApprovedMindMemories('operator-1');
+  // Only non-superseded approved records
+  assert.strictEqual(approved.length, 1);
+  assert.strictEqual(approved[0].title, 'Approved A');
+});
+
+test('getApprovedMindMemories excludes records from other accounts', () => {
+  clearMindMemories();
+  seedMemory({ ownerOperatorId: 'operator-1', status: 'approved', title: 'Op1 Approved' });
+  seedMemory({ ownerOperatorId: 'operator-2', status: 'approved', title: 'Op2 Approved' });
+
+  const op1 = getApprovedMindMemories('operator-1');
+  assert.strictEqual(op1.length, 1);
+  assert.strictEqual(op1[0].title, 'Op1 Approved');
+});
+
+test('getMindStatus returns accurate counts', () => {
+  clearMindMemories();
+  seedMemory({ status: 'approved' });
+  seedMemory({ status: 'approved' });
+  seedMemory({ status: 'proposed' });
+  seedMemory({ status: 'rejected' });
+  seedMemory({ status: 'revoked' });
+
+  const status = getMindStatus('operator-1');
+  assert.strictEqual(status.accountIsolated, true);
+  assert.strictEqual(status.governanceEnabled, true);
+  assert.strictEqual(status.approvedCount, 2);
+  assert.strictEqual(status.proposedCount, 1);
+  assert.strictEqual(status.rejectedCount, 1);
+  assert.strictEqual(status.revokedCount, 1);
+  assert.strictEqual(status.storageType, 'file');
+});
+
+test('getMindStatus reports available when storage is healthy', () => {
+  clearMindMemories();
+  const status = getMindStatus('operator-1');
+  assert.ok(status.storageAvailable);
+  assert.ok(['operational', 'degraded'].includes(status.status));
+});
+
+test('clearMindMemories helper isolates tests', () => {
+  clearMindMemories();
+  assert.strictEqual(listMindMemories('operator-1').length, 0);
+});
