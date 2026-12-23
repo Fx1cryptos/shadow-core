@@ -1,3 +1,4 @@
+import { InvestigationDesk } from "./InvestigationDesk";
 import React, { useState } from 'react';
 import { CheckCircle2, FileDown, FileText, Play, Plus, Shield, ShieldCheck } from 'lucide-react';
 import type {
@@ -190,6 +191,7 @@ export const ScannersWorkspace: React.FC<ScannersWorkspaceProps> = ({
 
   return (
     <div className="space-y-6">
+      {userRole === "admin" && <InvestigationDesk scopes={scopes} />}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Authorized Target Scopes */}
         <div className="rounded-xl border border-slate-800 bg-[#121821] p-5">

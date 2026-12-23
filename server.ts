@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerInvestigations } from './server/investigations.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -618,6 +619,7 @@ async function startServer() {
   });
 
   registerAssessmentRoute(app, track, scopeAccountId);
+  registerInvestigations(app, scopeAccountId);
 
   app.patch(
     '/api/assessments/:assessmentId/findings/:findingId',

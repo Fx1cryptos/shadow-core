@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Operator state and investigation history
+/.fx1-data/
