@@ -105,6 +105,26 @@ export function inspectNeonConfiguration(
 }
 
 let pool: Pool | undefined;
+let draining = false;
+
+export function beginNeonDrain(): void {
+  draining = true;
+}
+
+function assertAcquisitionAllowed(): void {
+  if (draining) throw new NeonStoreUnavailableError();
+}
+
+async function acquireClient(): Promise<PoolClient> {
+  // Verification and a queued pool checkout can each straddle the drain boundary.
+  assertAcquisitionAllowed();
+  const client = await getPool().connect();
+  if (draining) {
+    client.release();
+    throw new NeonStoreUnavailableError();
+  }
+  return client;
+}
 let verifiedTargetCache: { key: string; state: NeonTargetVerification; expiresAt: number } | undefined;
 
 function targetCacheKey(): string {
@@ -154,12 +174,13 @@ export async function withAccountTransaction<T>(
   operation: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   assertValidFx1AccountId(accountId);
+  assertAcquisitionAllowed();
   if (await verifiedRuntimeTarget() !== 'verified') throw new NeonStoreUnavailableError();
-  const client = await getPool().connect();
-  let transactionOpen = false;
+  const client = await acquireClient();
+  // A failed BEGIN acknowledgment can leave the connection in an unknown state.
+  let discardClient = false;
   try {
     await client.query('BEGIN');
-    transactionOpen = true;
     await client.query("SELECT set_config('app.fx1_account_id', $1, true)", [accountId]);
     await client.query(
       'INSERT INTO fx1_accounts (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING',
@@ -167,34 +188,33 @@ export async function withAccountTransaction<T>(
     );
     const result = await operation(client);
     await client.query('COMMIT');
-    transactionOpen = false;
     return result;
   } catch (error) {
-    if (transactionOpen) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError(
-          [error, rollbackError],
-          'Neon transaction failed and could not be rolled back.',
-        );
-      }
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      discardClient = true;
+      throw new AggregateError(
+        [error, rollbackError],
+        'Neon transaction failed and could not be rolled back.',
+      );
     }
     throw error;
   } finally {
-    client.release();
+    client.release(discardClient);
   }
 }
 
 export async function checkNeonConnection(): Promise<{
   state: 'not_configured' | 'target_mismatch' | 'target_unverified' | 'available' | 'schema_missing' | 'unavailable';
 }> {
+  if (draining) return { state: 'unavailable' };
   const target = await verifiedRuntimeTarget();
   if (target === 'not_configured') return { state: 'not_configured' };
   if (target === 'mismatch') return { state: 'target_mismatch' };
   if (target === 'unavailable') return { state: 'target_unverified' };
   try {
-    const client = await getPool().connect();
+    const client = await acquireClient();
     try {
       const result = await client.query<{ learningTable: string | null }>(
         "SELECT to_regclass('public.fx1_learning_records')::text AS \"learningTable\"",
@@ -210,6 +230,7 @@ export async function checkNeonConnection(): Promise<{
 }
 
 export async function closeNeonPool(): Promise<void> {
+  beginNeonDrain();
   const currentPool = pool;
   pool = undefined;
   await currentPool?.end();

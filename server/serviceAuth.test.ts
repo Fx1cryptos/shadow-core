@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
+import express from 'express';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import type { KeyObject } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { AuthenticatedServiceRequest } from './serviceAuth.ts';
 import type { ServicePermission } from './store.ts';
+import { signedRequest } from './testSupport/signedRequest.ts';
 
 function mockResponse(): {
   response: Response;
@@ -32,47 +34,6 @@ function mockResponse(): {
   };
 }
 
-function signedRequest(params: {
-  privateKey: KeyObject;
-  keyId?: string;
-  serviceId?: string;
-  timestamp?: string;
-  nonce?: string;
-  method?: string;
-  originalUrl?: string;
-  rawBody?: Buffer;
-}) {
-  const serviceId = params.serviceId || 'white-hacker';
-  const keyId = params.keyId || 'key-current';
-  const timestamp = params.timestamp || Math.floor(Date.now() / 1000).toString();
-  const nonce = params.nonce || crypto.randomBytes(32).toString('base64url');
-  const method = params.method || 'GET';
-  const originalUrl = params.originalUrl || '/api/integrations/white-hacker/v1/auth/verify';
-  const rawBody = params.rawBody || Buffer.alloc(0);
-  const bodyHash = crypto.createHash('sha256').update(rawBody).digest('hex');
-  const payload = Buffer.from(JSON.stringify([
-    'FX1-SERVICE-REQUEST-V1', serviceId, keyId, method, originalUrl, timestamp, nonce, bodyHash,
-  ]));
-  const signature = crypto.sign(null, payload, params.privateKey).toString('base64url');
-  const headers: Record<string, string> = {
-    'x-fx1-service-id': serviceId,
-    'x-fx1-key-id': keyId,
-    'x-fx1-timestamp': timestamp,
-    'x-fx1-nonce': nonce,
-    'x-fx1-signature': signature,
-  };
-  const request = {
-    method,
-    originalUrl,
-    rawBody,
-    headers,
-    header(name: string) {
-      return headers[name.toLowerCase()];
-    },
-  } as unknown as AuthenticatedServiceRequest;
-  return { request, signature, headers };
-}
-
 async function removeTemporaryDirectory(directory: string): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
@@ -95,7 +56,7 @@ async function removeTemporaryDirectory(directory: string): Promise<void> {
   }
 }
 
-test('service authentication verifies Ed25519 requests and fails closed', async () => {
+test('service authentication verifies Ed25519 requests and fails closed', async (testContext) => {
   const originalCwd = process.cwd();
   const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-service-auth-'));
   const originalNodeEnv = process.env.NODE_ENV;
@@ -202,6 +163,44 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(invoke(replay.request).nextCalled, true);
     assert.equal(invoke(replay.request).statusCode, 401);
 
+    // A timestamp accepted at the future edge stays verifiable for the full nonce window.
+    const clock = Math.floor(Date.now() / 1000) * 1000;
+    const exactBoundary = signedRequest({
+      privateKey: pair.privateKey, timestamp: String(clock / 1000 + 60),
+    });
+    const frozen = testContext.mock.method(Date, 'now', () => clock);
+    try {
+      assert.equal(invoke(exactBoundary.request).nextCalled, true);
+      frozen.mock.mockImplementation(() => clock + 120_000);
+      assert.equal(invoke(exactBoundary.request).statusCode, 401);
+      assert.ok(store.loadState().serviceReplayRecords.some((entry) => entry.nonce === exactBoundary.headers['x-fx1-nonce']));
+      frozen.mock.mockImplementation(() => clock + 120_001);
+      assert.equal(invoke(exactBoundary.request).statusCode, 401);
+    } finally {
+      frozen.mock.restore();
+    }
+
+    const app = express();
+    const route = '/api/integrations/white-hacker/v1/auth/verify';
+    app.get(route, serviceAuth.requireServiceAuth('service:verify'), (_req, res) => res.sendStatus(204));
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await once(listener, 'listening');
+      const address = listener.address();
+      assert.ok(address && typeof address !== 'string');
+      const { headers } = signedRequest({ privateKey: pair.privateKey });
+      const statuses = await Promise.all(Array.from({ length: 8 }, async () => {
+        const response = await fetch(`http://127.0.0.1:${address.port}${route}`, { headers });
+        await response.text();
+        return response.status;
+      }));
+      assert.deepEqual(statuses.sort(), [204, 401, 401, 401, 401, 401, 401, 401]);
+      const disk = JSON.parse(fs.readFileSync(path.join(testDir, '.fx1-data', 'state.json'), 'utf8'));
+      assert.equal(disk.serviceReplayRecords.filter((r: { nonce: string }) => r.nonce === headers['x-fx1-nonce']).length, 1);
+    } finally {
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+
     const unknownKey = signedRequest({ privateKey: pair.privateKey, keyId: 'unknown-key' });
     assert.equal(invoke(unknownKey.request).statusCode, 401);
     const unknownService = signedRequest({ privateKey: pair.privateKey, serviceId: 'unknown-service' });
@@ -241,6 +240,9 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(invoke(revokedKeyRequest.request).statusCode, 401);
 
     const secondaryPair = crypto.generateKeyPairSync('ed25519');
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].permissions = ['service:verify'];
+    });
     const secondaryProvision = serviceAuth.provisionWhiteHackerKey({
       keyId: 'key-secondary',
       publicKeyPem: secondaryPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
@@ -248,6 +250,18 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       actor,
     });
     assert.equal(secondaryProvision.ok, true);
+    const secondary = () => signedRequest({ privateKey: secondaryPair.privateKey, keyId: 'key-secondary' }).request;
+    assert.deepEqual(store.loadState().serviceIntegrations[0].permissions, ['service:verify']);
+    assert.equal(invoke(secondary(), 'brain:query').statusCode, 403);
+    assert.equal(invoke(secondary()).nextCalled, true);
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(0).toISOString();
+    });
+    assert.equal(invoke(secondary()).statusCode, 401);
+    store.updateState((draft) => {
+      draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(Date.now() + 60_000).toISOString();
+    });
+    assert.equal(invoke(secondary()).nextCalled, true);
     assert.equal(serviceAuth.revokeWhiteHackerService(actor), true);
     assert.equal(invoke(signedRequest({ privateKey: secondaryPair.privateKey, keyId: 'key-secondary' }).request).statusCode, 401);
     assert.deepEqual(serviceAuth.provisionWhiteHackerKey({
@@ -299,10 +313,10 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.equal(humanNextCalled, false);
 
     const logs = store.readAuditLogs(100);
-    const serviceEvent = logs.find((entry) => entry.serviceId === 'white-hacker' && entry.actorType === 'service');
-    assert.ok(serviceEvent);
-    assert.equal(serviceEvent?.serviceKeyId, 'key-current');
-    assert.equal(serviceEvent?.initiatedByOperatorId, undefined);
+    const serviceEvents = logs.filter((entry) => entry.serviceId === 'white-hacker' && entry.actorType === 'service');
+    assert.equal(serviceEvents[0]?.serviceKeyId, 'key-secondary');
+    assert.ok(serviceEvents.some((entry) => entry.serviceKeyId === 'key-current'));
+    assert.ok(serviceEvents.every((entry) => entry.initiatedByOperatorId === undefined));
     const provisioningEvent = logs.find((entry) => entry.action === 'service:key_provision');
     assert.equal(provisioningEvent?.actorType, 'human');
     assert.equal(provisioningEvent?.initiatedByOperatorId, actor.id);

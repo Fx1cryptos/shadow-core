@@ -29,6 +29,7 @@ export interface ModuleRegistration {
 }
 
 export type AIProviderId =
+  | 'altare'
   | 'gemini'
   | 'openai'
   | 'anthropic'
@@ -110,6 +111,8 @@ export type AssessmentModuleId =
 
 export interface TargetScope {
   id: string;
+  /** Trusted server assignment for signed Brain requests; omitted for legacy/local scopes. */
+  accountId?: string;
   name: string;
   target: string;
   authorizationRef: string;
@@ -207,6 +210,8 @@ export interface BrainActionProposal {
 
 export interface BrainMessage {
   id: string;
+  ownerOperatorId?: string;
+  ownerAccountId?: string;
   role: 'user' | 'brain';
   content: string;
   providerUsed?: AIProviderId;
@@ -251,6 +256,8 @@ export interface WorkerJob {
 
 export interface QueuedTask {
   id: string;
+  authorization?: { operatorId: string; sessionId: string };
+  claim?: { id: string; expiresAt: number };
   idempotencyKey: string;
   kind: 'assessment' | 'brain_digest' | 'worker_dispatch' | 'sync_reconcile';
   title: string;
@@ -304,4 +311,28 @@ export interface SyncQueueItem {
   createdAt: string;
   status: 'pending' | 'synced' | 'conflict' | 'failed';
   error?: string;
+}
+
+export type MindMemoryStatus = 'proposed' | 'approved' | 'rejected' | 'revoked';
+
+export interface MindMemory {
+  id: string;
+  ownerOperatorId: string;
+  ownerAccountId?: string;
+  title: string;
+  content: string;
+  category: string;
+  source: 'owner_entry' | 'owner_correction';
+  sourceName: string;
+  sourceSha256: string;
+  confidence: number;
+  status: MindMemoryStatus;
+  version: number;
+  supersedesId?: string;
+  createdByDeviceId?: string;
+  reviewedByOperatorId?: string;
+  reviewedAt?: string;
+  deletedAt?: string;
+  createdAt: string;
+  updatedAt: string;
 }

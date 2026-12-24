@@ -29,6 +29,7 @@ export interface StoredWorker extends WorkerRecord {
 }
 
 export interface StoredSession {
+  id?: string;
   tokenHash: string;
   operatorId: string;
   expiresAt: string;
@@ -96,6 +97,7 @@ export interface FX1PersistedState {
   evidence: EvidenceItem[];
   reports: SecurityReport[];
   brainMessages: BrainMessage[];
+  mindMemories: MindMemory[];
   workers: StoredWorker[];
   cameraSources: PrivateCameraRegistration[];
   cameraSites: PrivateCameraSite[];
@@ -111,6 +113,42 @@ export interface FX1PersistedState {
     supervisorIntervalMs: number;
     lastSyncAt: string | null;
   };
+}
+
+export type MindMemoryStatus = 'proposed' | 'approved' | 'rejected' | 'revoked';
+
+export interface MindMemory {
+  id: string;
+  ownerOperatorId: string;
+  ownerAccountId?: string;
+  title: string;
+  content: string;
+  category: string;
+  source: 'owner_entry' | 'owner_correction';
+  sourceName: string;
+  sourceSha256: string;
+  confidence: number;
+  status: MindMemoryStatus;
+  version: number;
+  supersedesId?: string;
+  createdByDeviceId?: string;
+  reviewedByOperatorId?: string;
+  reviewedAt?: string;
+  deletedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateMindMemoryInput {
+  title: string;
+  content: string;
+  category: string;
+  sourceName: string;
+  confidence: number;
+}
+
+export interface ReviewMindMemoryInput {
+  decision: 'approve' | 'reject';
 }
 
 const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
@@ -136,6 +174,7 @@ const DEFAULT_STATE: FX1PersistedState = {
   workerJobs: [],
   tasks: [],
   reconciledClientIds: [],
+  mindMemories: [],
   settings: {
     airGapForced: false,
     ollamaBaseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',
@@ -155,7 +194,7 @@ export class PersistentStateError extends Error {
 
 const ARRAY_FIELDS = [
   'operators', 'sessions', 'serviceIntegrations', 'serviceReplayRecords', 'scopes', 'assessments', 'evidence', 'reports',
-  'brainMessages', 'workers', 'cameraSources', 'cameraSites', 'cameraSiteGrantEvents', 'workerJobs', 'tasks', 'reconciledClientIds',
+  'brainMessages', 'mindMemories', 'workers', 'cameraSources', 'cameraSites', 'cameraSiteGrantEvents', 'workerJobs', 'tasks', 'reconciledClientIds',
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -273,6 +312,37 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     !Array.isArray((entry as Record<string, unknown>).installedTools) ||
     !['online', 'stale', 'offline', 'revoked'].includes(String((entry as Record<string, unknown>).status))
   )) throw new PersistentStateError();
+
+  const mindMemories = Array.isArray(value.mindMemories) ? value.mindMemories : [];
+  const validMindMemoryStatuses = ['proposed', 'approved', 'rejected', 'revoked'];
+  const validMindMemorySources = ['owner_entry', 'owner_correction'];
+  if (mindMemories.some((entry) => {
+    const item = entry as Record<string, unknown>;
+    return (
+      typeof item.id !== 'string' ||
+      typeof item.ownerOperatorId !== 'string' ||
+      (item.ownerAccountId !== undefined && typeof item.ownerAccountId !== 'string') ||
+      typeof item.title !== 'string' || item.title.length < 1 || item.title.length > 160 ||
+      typeof item.content !== 'string' || item.content.length < 1 || item.content.length > 32000 ||
+      typeof item.category !== 'string' || item.category.length < 1 || item.category.length > 80 ||
+      !validMindMemorySources.includes(String(item.source)) ||
+      typeof item.sourceName !== 'string' || item.sourceName.length < 1 || item.sourceName.length > 255 ||
+      typeof item.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(String(item.sourceSha256)) ||
+      typeof item.confidence !== 'number' || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1 ||
+      !validMindMemoryStatuses.includes(String(item.status)) ||
+      typeof item.version !== 'number' || !Number.isFinite(item.version) || item.version < 1 ||
+      (item.supersedesId !== undefined && typeof item.supersedesId !== 'string') ||
+      (item.createdByDeviceId !== undefined && typeof item.createdByDeviceId !== 'string') ||
+      (item.reviewedByOperatorId !== undefined && typeof item.reviewedByOperatorId !== 'string') ||
+      (item.reviewedAt !== undefined && typeof item.reviewedAt !== 'string') ||
+      (item.deletedAt !== undefined && typeof item.deletedAt !== 'string') ||
+      typeof item.createdAt !== 'string' ||
+      typeof item.updatedAt !== 'string'
+    );
+  })) throw new PersistentStateError();
+  if (new Set(mindMemories.map((entry) => String((entry as Record<string, unknown>).id))).size !== mindMemories.length) {
+    throw new PersistentStateError();
+  }
 
   const evidence = Array.isArray(value.evidence) ? value.evidence : [];
   const validClassifications = ['private_camera', 'public_osiris', 'user_upload', 'unclassified_visual'];
@@ -475,6 +545,13 @@ function replaceStateFileDurably(temporaryFile: string): void {
   }
 }
 
+export class PersistentStateLockError extends Error {
+  constructor() {
+    super('Another SHADOWCORE process holds the persistent-state lock.');
+    this.name = 'PersistentStateLockError';
+  }
+}
+
 export function acquireSingleProcessLock(): () => void {
   ensureDataDir();
   fs.mkdirSync(PROCESS_LOCK_DIR, { recursive: true, mode: 0o700 });
@@ -488,7 +565,7 @@ export function acquireSingleProcessLock(): () => void {
     descriptor = fs.openSync(ownerFile, 'wx', 0o600);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error('Another SHADOWCORE process holds the persistent-state lock.');
+      throw new PersistentStateLockError();
     }
     throw err;
   }
@@ -582,10 +659,11 @@ export function saveState(next: FX1PersistedState): void {
 }
 
 export function updateState(mutator: (draft: FX1PersistedState) => void): FX1PersistedState {
-  const current = loadState();
-  mutator(current);
-  saveState(current);
-  return current;
+  // A throwing mutator must not leave an uncommitted change in the read cache.
+  const draft = structuredClone(loadState());
+  mutator(draft);
+  saveState(draft);
+  return draft;
 }
 
 export function createInitialAdmin(operator: StoredOperator): boolean {
@@ -667,7 +745,7 @@ export function checkStorageHealth(): { healthy: boolean; bytes: number; error?:
 }
 
 export function purgeExpiredRecords(): number {
-  const state = loadState();
+  const state = structuredClone(loadState());
   const days = Math.max(1, state.settings.dataRetentionDays || 90);
   const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
   let removed = 0;
@@ -686,7 +764,10 @@ export function purgeExpiredRecords(): number {
   };
   state.assessments = state.assessments.filter((a) => keepAfter(a.completedAt || a.startedAt));
   state.evidence = state.evidence.filter((e) => keepAfter(e.createdAt));
-  state.tasks = state.tasks.filter((t) => keepAfter(t.updatedAt));
+  state.tasks = state.tasks.filter((t) => {
+    const terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
+    return !terminal || Boolean(t.claim) || keepAfter(t.updatedAt);
+  });
   if (expiredRestrictedEvidenceIds.size > 0) {
     const previousReportCount = state.reports.length;
     state.reports = state.reports.filter((report) =>
@@ -699,3 +780,223 @@ export function purgeExpiredRecords(): number {
   }
   return removed;
 }
+
+/* ------------------------------------------------------------------ */
+/* MIND memory CRUD (account-isolated, file-backed store)             */
+/* ------------------------------------------------------------------ */
+
+export function createMindMemory(
+  input: {
+    ownerOperatorId: string;
+    ownerAccountId?: string;
+    input: CreateMindMemoryInput;
+    createdByDeviceId?: string;
+  },
+): MindMemory {
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const sourceSha256 = crypto.createHash('sha256').update(input.input.content, 'utf8').digest('hex');
+  const memory: MindMemory = {
+    id,
+    ownerOperatorId: input.ownerOperatorId,
+    ownerAccountId: input.ownerAccountId,
+    title: input.input.title,
+    content: input.input.content,
+    category: input.input.category,
+    source: 'owner_entry',
+    sourceName: input.input.sourceName,
+    sourceSha256,
+    confidence: input.input.confidence,
+    status: 'proposed',
+    version: 1,
+    createdByDeviceId: input.createdByDeviceId,
+    createdAt: now,
+    updatedAt: now,
+  };
+  updateState((draft) => {
+    draft.mindMemories.push(memory);
+  });
+  appendAuditLog({
+    actor: input.ownerOperatorId,
+    role: 'operator',
+    action: 'mind:memory:create',
+    target: id,
+    outcome: 'success',
+    detail: `Created proposed memory "${input.input.title}" (category=${input.input.category}).`,
+  });
+  return memory;
+}
+
+export function listMindMemories(ownerOperatorId: string): MindMemory[] {
+  const state = loadState();
+  return state.mindMemories
+    .filter((m) => m.ownerOperatorId === ownerOperatorId && !m.deletedAt)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+}
+
+export function getMindMemoryById(id: string, ownerOperatorId: string): MindMemory | null {
+  const state = loadState();
+  const memory = state.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
+  return memory ?? null;
+}
+
+export function reviewMindMemory(
+  id: string,
+  ownerOperatorId: string,
+  input: ReviewMindMemoryInput,
+): MindMemory | null {
+  updateState((draft) => {
+    const memory = draft.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
+    if (!memory) return;
+    if (memory.status !== 'proposed') return;
+    memory.status = input.decision === 'approve' ? 'approved' : 'rejected';
+    memory.reviewedByOperatorId = ownerOperatorId;
+    memory.reviewedAt = new Date().toISOString();
+    memory.updatedAt = memory.reviewedAt;
+  });
+  const memory = getMindMemoryById(id, ownerOperatorId);
+  if (memory && memory.status === (input.decision === 'approve' ? 'approved' : 'rejected')) {
+    appendAuditLog({
+      actor: ownerOperatorId,
+      role: 'operator',
+      action: `mind:memory:${input.decision}`,
+      target: id,
+      outcome: 'success',
+      detail: `${input.decision} memory "${memory.title}" (version ${memory.version}).`,
+    });
+    return memory;
+  }
+  return null;
+}
+
+export function revokeMindMemory(id: string, ownerOperatorId: string): MindMemory | null {
+  const before = getMindMemoryById(id, ownerOperatorId);
+  if (!before) return null;
+  updateState((draft) => {
+    const memory = draft.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
+    if (!memory) return;
+    memory.status = 'revoked';
+    memory.deletedAt = new Date().toISOString();
+    memory.updatedAt = memory.deletedAt;
+  });
+  appendAuditLog({
+    actor: ownerOperatorId,
+    role: 'operator',
+    action: 'mind:memory:revoke',
+    target: id,
+    outcome: 'success',
+    detail: `Revoked memory "${before.title}" (version ${before.version}).`,
+  });
+  return { ...before, status: 'revoked', deletedAt: new Date().toISOString(), updatedAt: before.deletedAt ?? new Date().toISOString() };
+}
+
+export function correctMindMemory(
+  originalId: string,
+  ownerOperatorId: string,
+  input: {
+    input: CreateMindMemoryInput;
+    createdByDeviceId?: string;
+  },
+): MindMemory | null {
+  let correctionId: string | null = null;
+  updateState((draft) => {
+    const original = draft.mindMemories.find(
+      (m) => m.id === originalId && m.ownerOperatorId === ownerOperatorId && !m.deletedAt,
+    );
+    if (!original || original.status !== 'approved') return;
+    const now = new Date().toISOString();
+    const sourceSha256 = crypto
+      .createHash('sha256')
+      .update(input.input.content, 'utf8')
+      .digest('hex');
+    const correction: MindMemory = {
+      id: crypto.randomUUID(),
+      ownerOperatorId,
+      ownerAccountId: original.ownerAccountId,
+      title: input.input.title,
+      content: input.input.content,
+      category: input.input.category,
+      source: 'owner_correction',
+      sourceName: input.input.sourceName,
+      sourceSha256,
+      confidence: input.input.confidence,
+      status: 'proposed',
+      version: original.version + 1,
+      supersedesId: originalId,
+      createdByDeviceId: input.createdByDeviceId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    correctionId = correction.id;
+    draft.mindMemories.push(correction);
+  });
+  if (!correctionId) return null;
+  const correction = getMindMemoryById(correctionId, ownerOperatorId);
+  if (correction) {
+    appendAuditLog({
+      actor: ownerOperatorId,
+      role: 'operator',
+      action: 'mind:memory:correct',
+      target: correction.id,
+      outcome: 'success',
+      detail: `Created correction v${correction.version} for memory "${correction.title}" (supersedes ${originalId}).`,
+    });
+  }
+  return correction;
+}
+
+export function getApprovedMindMemories(ownerOperatorId: string, limit = 20): MindMemory[] {
+  const state = loadState();
+  return state.mindMemories
+    .filter(
+      (m) =>
+        m.ownerOperatorId === ownerOperatorId &&
+        m.status === 'approved' &&
+        !m.deletedAt &&
+        !m.supersedesId,
+    )
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    .slice(0, limit);
+}
+
+export function getMindStatus(ownerOperatorId: string): {
+  status: 'operational' | 'degraded' | 'unavailable';
+  storageAvailable: boolean;
+  storageType: 'file';
+  approvedCount: number;
+  proposedCount: number;
+  rejectedCount: number;
+  revokedCount: number;
+  recentActivity: { id: string; title: string; status: string; updatedAt: string }[];
+  retrievalAvailable: boolean;
+  accountIsolated: boolean;
+  governanceEnabled: boolean;
+} {
+  const state = loadState();
+  const storage = checkStorageHealth();
+  const ownMemories = state.mindMemories.filter((m) => m.ownerOperatorId === ownerOperatorId);
+  const approvedCount = ownMemories.filter((m) => m.status === 'approved' && !m.deletedAt).length;
+  const proposedCount = ownMemories.filter((m) => m.status === 'proposed' && !m.deletedAt).length;
+  const rejectedCount = ownMemories.filter((m) => m.status === 'rejected' && !m.deletedAt).length;
+  const revokedCount = ownMemories.filter((m) => m.status === 'revoked').length;
+  const recentActivity = ownMemories
+    .filter((m) => !m.deletedAt)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    .slice(0, 5)
+    .map((m) => ({ id: m.id, title: m.title, status: m.status, updatedAt: m.updatedAt }));
+
+  return {
+    status: storage.healthy ? 'operational' : 'degraded',
+    storageAvailable: storage.healthy,
+    storageType: 'file',
+    approvedCount,
+    proposedCount,
+    rejectedCount,
+    revokedCount,
+    recentActivity,
+    retrievalAvailable: storage.healthy && approvedCount > 0,
+    accountIsolated: true,
+    governanceEnabled: true,
+  };
+}
+

@@ -219,7 +219,7 @@ export function requireServiceAuth(
       const replayPersistenceStartedAt = performance.now();
       updateState((draft) => {
         draft.serviceReplayRecords = draft.serviceReplayRecords.filter(
-          (entry) => Date.parse(entry.expiresAt) > now
+          (entry) => Date.parse(entry.expiresAt) >= now
         );
         replayed = draft.serviceReplayRecords.some(
           (entry) => entry.serviceId === SERVICE_ID && entry.keyId === keyId && entry.nonce === nonce
@@ -326,13 +326,12 @@ export function provisionWhiteHackerKey(params: {
       };
       draft.serviceIntegrations.push(service);
     }
-    service.permissions = [...SERVICE_PERMISSIONS];
     const key = {
       id: keyId,
       publicKeyPem: canonicalPublicKey,
       createdAt: now,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      permissions: [...SERVICE_PERMISSIONS],
+      permissions: [...service.permissions],
     };
     service.keys.push(key);
     result = {
@@ -342,7 +341,7 @@ export function provisionWhiteHackerKey(params: {
     };
   });
   if (result.ok) {
-    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key with the fixed WHITE HACKER integration permissions.');
+    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key with the current WHITE HACKER service permissions.');
   }
   return result;
 }

@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts --start-mode=development",
-    "start": "node server.ts --start-mode=production",
+    "start": "node --import tsx server.ts --start-mode=production",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test server/security.test.ts server/serviceAuth.test.ts server/singleProcessLock.test.ts server/httpSecurity.test.ts server/startupConfig.test.ts server/store.test.ts server/eyesPrivacy.test.ts server/earsConsent.test.ts server/workers.test.ts server/neonStore.test.ts server/learning.test.ts server/brainProviders.test.ts server/whiteHackerBrainRoute.test.ts src/lib/api.test.ts src/components/EarsPanel.test.ts",
-    "neon:migrate:dry-run": "tsx scripts/migrate.ts",
-    "neon:migrate": "tsx scripts/migrate.ts --apply",
+    "test": "tsx --test server/security.test.ts server/serviceAuth.test.ts server/singleProcessLock.test.ts server/httpSecurity.test.ts server/startupConfig.test.ts server/store.test.ts server/eyesPrivacy.test.ts server/earsConsent.test.ts server/workers.test.ts server/neonStore.test.ts server/learning.test.ts server/brainProviders.test.ts server/whiteHackerBrainRoute.test.ts server/migrationManifest.test.ts server/migrationTarget.test.ts server/migrationPreflight.test.ts server/migrationReceipt.test.ts server/migrationRunner.test.ts server/migrationPostgres.integration.test.ts server/mindMemory.test.ts src/lib/api.test.ts src/components/EarsPanel.test.ts server/runtime.test.ts server/breathing.test.ts server/applicationWork.test.ts server/brainIsolation.test.ts server/brainAccountRls.integration.test.ts server/securityFollowups.test.ts server/followups2.test.ts server/followups3.test.ts server/releaseBoundaries.test.ts src/lib/brainSession.test.ts",
+    "neon:migrate:dry-run": "tsx scripts/migrate.ts dry-run",
+    "neon:migrate:inspect": "tsx scripts/migrate.ts inspect",
+    "neon:migrate": "tsx scripts/migrate.ts apply",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
@@ -25,6 +26,7 @@
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "tsx": "^4.21.0",
     "vite": "^8.3.0",
     "vite-plugin-pwa": "^2.0.0"
   },
@@ -37,7 +39,6 @@
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.21.0",
     "typescript": "^7.0.2"
   }
 }

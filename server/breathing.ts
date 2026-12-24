@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import type { AssessmentModuleId, QueuedTask } from '../src/types/fx1.ts';
 import { checkInternetConnectivity, recordHeartbeatBeat, setSupervisorStatus } from './heart.ts';
+import { authorizeLocalQueuedAssessment } from './queuedAuthorization.ts';
 import { executeAssessmentAdapter } from './scanners.ts';
+import { addQueuedTask, claimQueuedTask, findLiveClaim, finishAssessmentClaim, CLAIM_MS, QueueCapacityError } from './queueClaims.ts';
 import { appendAuditLog, loadState, purgeExpiredRecords, updateState } from './store.ts';
 
 let supervisorTimer: ReturnType<typeof setInterval> | null = null;
-let isTicking = false;
+let activeTick: Promise<void> | null = null;
 const activeControllers = new Map<string, AbortController>();
 
 export function enqueueTask(params: {
@@ -14,11 +16,14 @@ export function enqueueTask(params: {
   title: string;
   payload: Record<string, unknown>;
   maxAttempts?: number;
+  authorization?: QueuedTask['authorization'];
 }): { task: QueuedTask; deduplicated: boolean } {
   const state = loadState();
   const existing = state.tasks.find(
     (t) =>
       t.idempotencyKey === params.idempotencyKey &&
+      t.authorization?.operatorId === params.authorization?.operatorId &&
+      t.authorization?.sessionId === params.authorization?.sessionId &&
       (t.status === 'queued' || t.status === 'running')
   );
   if (existing) {
@@ -30,6 +35,7 @@ export function enqueueTask(params: {
     id: crypto.randomUUID(),
     idempotencyKey: params.idempotencyKey,
     kind: params.kind,
+    authorization: params.authorization,
     title: params.title,
     payload: params.payload,
     status: 'queued',
@@ -39,17 +45,22 @@ export function enqueueTask(params: {
     updatedAt: now,
   };
 
-  updateState((draft) => {
-    draft.tasks.unshift(task);
-    if (draft.tasks.length > 200) {
-      draft.tasks = draft.tasks.slice(0, 200);
+  try {
+    updateState((draft) => { addQueuedTask(draft, task); });
+  } catch (error) {
+    if (error instanceof QueueCapacityError) {
+      appendAuditLog({ actor: params.authorization?.operatorId ?? 'unknown', role: 'operator',
+        action: 'breathing:task:enqueue', outcome: 'denied', detail: 'Task queue is at capacity.' });
     }
-  });
+    throw error;
+  }
 
   return { task, deduplicated: false };
 }
 
-export function cancelTask(taskId: string, actor: string): boolean {
+export function cancelTask(taskId: string, operatorId: string, actor: string): boolean {
+  const owned = loadState().tasks.some((task) => task.id === taskId && task.authorization?.operatorId === operatorId);
+  if (!owned) return false;
   const controller = activeControllers.get(taskId);
   if (controller) {
     controller.abort();
@@ -59,6 +70,7 @@ export function cancelTask(taskId: string, actor: string): boolean {
     const task = draft.tasks.find((t) => t.id === taskId);
     if (task && (task.status === 'queued' || task.status === 'running')) {
       task.status = 'cancelled';
+      delete task.claim;
       task.updatedAt = new Date().toISOString();
       cancelled = true;
     }
@@ -77,11 +89,13 @@ export function cancelTask(taskId: string, actor: string): boolean {
 }
 
 async function processPendingQueue(): Promise<void> {
+  const internetConnected = await checkInternetConnectivity(false);
+  if (!supervisorTimer) return;
+
   const state = loadState();
   const runningCount = state.tasks.filter((t) => t.status === 'running').length;
   if (runningCount >= 2) return;
 
-  const internetConnected = await checkInternetConnectivity(false);
   const nextTask = state.tasks
     .slice()
     .reverse()
@@ -98,58 +112,72 @@ async function processPendingQueue(): Promise<void> {
     return;
   }
 
+  if (!authorizeLocalQueuedAssessment(nextTask, true)) {
+    updateState((draft) => {
+      const task = draft.tasks.find((item) => item.id === nextTask.id && item.status === 'queued');
+      if (task) {
+        task.status = 'failed';
+        task.lastError = 'Queued work is no longer authorized or requires a fresh request.';
+        task.updatedAt = new Date().toISOString();
+      }
+    });
+    appendAuditLog({ actor: 'fx1.breathing', role: 'system', action: 'breathing:task:claim',
+      target: nextTask.id, outcome: 'denied', detail: 'Queued work failed authorization at claim.' });
+    return;
+  }
+
+  const now = Date.now();
+  const claim = { id: crypto.randomUUID(), expiresAt: now + CLAIM_MS };
   updateState((draft) => {
-    const t = draft.tasks.find((item) => item.id === nextTask.id);
-    if (t) {
-      t.status = 'running';
-      t.attempts += 1;
-      t.updatedAt = new Date().toISOString();
-    }
+    if (!claimQueuedTask(draft.tasks, nextTask.id, claim, now)) throw new Error('Task claim is no longer available.');
   });
 
   const controller = new AbortController();
   activeControllers.set(nextTask.id, controller);
-  const timeoutTimer = setTimeout(() => controller.abort(), 15_000);
+  const timeoutTimer = setTimeout(() => controller.abort(), Math.max(0, claim.expiresAt - Date.now()));
+  const assertAuthority = () => {
+    controller.signal.throwIfAborted();
+    const task = findLiveClaim(loadState().tasks, nextTask.id, claim, Date.now());
+    if (!task || !authorizeLocalQueuedAssessment(task, false)) {
+      controller.abort();
+      throw new Error('Queued work authorization or claim is no longer valid.');
+    }
+  };
+  // Cancel supported in-flight work even if it has not reached its next stage yet.
+  const authorityTimer = setInterval(() => {
+    try { assertAuthority(); } catch { controller.abort(); }
+  }, 250);
 
   try {
-    if (nextTask.kind === 'assessment') {
-      const record = await executeAssessmentAdapter({
-        scopeId: String(nextTask.payload.scopeId),
-        target: String(nextTask.payload.target),
-        moduleId: nextTask.payload.moduleId as AssessmentModuleId,
-        executedBy: String(nextTask.payload.executedBy || 'breathing-supervisor'),
-        nmapContent: nextTask.payload.nmapContent ? String(nextTask.payload.nmapContent) : undefined,
-      });
+    assertAuthority();
+    const record = await executeAssessmentAdapter({
+      scopeId: String(nextTask.payload.scopeId),
+      target: String(nextTask.payload.target),
+      moduleId: nextTask.payload.moduleId as AssessmentModuleId,
+      executedBy: String(nextTask.payload.executedBy || 'breathing-supervisor'),
+      nmapContent: nextTask.payload.nmapContent ? String(nextTask.payload.nmapContent) : undefined,
+      signal: controller.signal,
+      assertAuthority,
+    });
 
-      updateState((draft) => {
-        draft.assessments.unshift(record);
-        const t = draft.tasks.find((item) => item.id === nextTask.id);
-        if (t && t.status !== 'cancelled') {
-          t.status = 'completed';
-          t.updatedAt = new Date().toISOString();
-        }
-      });
-    } else {
-      updateState((draft) => {
-        const t = draft.tasks.find((item) => item.id === nextTask.id);
-        if (t && t.status !== 'cancelled') {
-          t.status = 'completed';
-          t.updatedAt = new Date().toISOString();
-        }
-      });
-    }
+    updateState((draft) => {
+      assertAuthority();
+      if (!finishAssessmentClaim(draft, nextTask.id, claim, record, Date.now())) {
+        throw new Error('Assessment claim expired before completion.');
+      }
+    });
   } catch (err) {
+    // A stopped supervisor leaves the running task for startup recovery.
+    if (!supervisorTimer && controller.signal.aborted) return;
     const msg = err instanceof Error ? err.message : 'Task execution error';
     updateState((draft) => {
-      const t = draft.tasks.find((item) => item.id === nextTask.id);
-      if (!t || t.status === 'cancelled') return;
-      t.lastError = msg;
-      t.updatedAt = new Date().toISOString();
-      if (t.attempts < t.maxAttempts) {
-        t.status = 'queued';
-      } else {
-        t.status = 'failed';
-      }
+      const task = draft.tasks.find((item) => item.id === nextTask.id);
+      if (!task || task.status !== 'running' || task.claim?.id !== claim.id ||
+          task.claim.expiresAt !== claim.expiresAt) return;
+      task.lastError = msg;
+      task.updatedAt = new Date().toISOString();
+      task.status = 'failed';
+      delete task.claim;
     });
     appendAuditLog({
       actor: 'fx1.breathing',
@@ -161,6 +189,7 @@ async function processPendingQueue(): Promise<void> {
     });
   } finally {
     clearTimeout(timeoutTimer);
+    clearInterval(authorityTimer);
     activeControllers.delete(nextTask.id);
   }
 }
@@ -184,14 +213,13 @@ function reconcileWorkerStaleness(): void {
 }
 
 async function breathingTick(): Promise<void> {
-  if (isTicking) return;
-  isTicking = true;
   try {
     recordHeartbeatBeat();
     reconcileWorkerStaleness();
     await checkInternetConnectivity(true);
+    if (!supervisorTimer) return;
     await processPendingQueue();
-    purgeExpiredRecords();
+    if (supervisorTimer) purgeExpiredRecords();
   } catch (err) {
     appendAuditLog({
       actor: 'fx1.breathing',
@@ -200,20 +228,20 @@ async function breathingTick(): Promise<void> {
       outcome: 'error',
       detail: err instanceof Error ? err.message : 'Supervisor tick error',
     });
-  } finally {
-    isTicking = false;
   }
 }
 
 export function startBreathingSupervisor(): void {
-  if (supervisorTimer) return;
+  if (supervisorTimer || activeTick) return;
 
-  // Recover any tasks left in 'running' state after a restart
+  // Preserve interrupted work for review; execution outcome and retry safety are unknown.
   let recovered = 0;
   updateState((draft) => {
     for (const task of draft.tasks) {
       if (task.status === 'running') {
-        task.status = 'queued';
+        task.status = 'failed';
+        delete task.claim;
+        task.lastError = 'Interrupted work requires review before a fresh request.';
         task.updatedAt = new Date().toISOString();
         recovered++;
       }
@@ -226,7 +254,7 @@ export function startBreathingSupervisor(): void {
       role: 'system',
       action: 'breathing:startup:recover',
       outcome: 'success',
-      detail: `Recovered ${recovered} interrupted task(s) back into the local queue.`,
+      detail: `Recovered ${recovered} interrupted task(s) for manual review.`,
     });
   }
 
@@ -235,11 +263,15 @@ export function startBreathingSupervisor(): void {
   setSupervisorStatus(true);
   recordHeartbeatBeat();
   supervisorTimer = setInterval(() => {
-    void breathingTick();
+    if (!supervisorTimer || activeTick) return;
+    activeTick = breathingTick().catch(() => {
+      // Even the audit write can fail when the state volume is unavailable.
+      console.error('SHADOWCORE supervisor tick failed; audit storage unavailable.');
+    }).finally(() => { activeTick = null; });
   }, intervalMs);
 }
 
-export function stopBreathingSupervisor(): void {
+export async function stopBreathingSupervisor(): Promise<void> {
   if (supervisorTimer) {
     clearInterval(supervisorTimer);
     supervisorTimer = null;
@@ -249,4 +281,5 @@ export function stopBreathingSupervisor(): void {
   }
   activeControllers.clear();
   setSupervisorStatus(false);
+  await activeTick;
 }

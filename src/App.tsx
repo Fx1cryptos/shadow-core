@@ -33,23 +33,26 @@ import { EarsPanel } from './components/EarsPanel';
 import { EyesPanel } from './components/EyesPanel';
 import { HeartBreathingPanel } from './components/HeartBreathingPanel';
 import { OrganTopology } from './components/OrganTopology';
+import { MindPanel } from './components/MindPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
 import { WorkersPanel } from './components/WorkersPanel';
 import { apiFetch, setAuthToken, signOut } from './lib/api';
+import { createBrainSessionBoundary } from './lib/brainSession';
 import {
   clearSyncedQueueItems,
   enqueueOfflineMutation,
   listSyncQueue,
   loadWorkspaceSnapshot,
+  purgeLegacyBrainHistory,
   saveWorkspaceSnapshot,
   updateSyncQueueItem,
 } from './lib/offlineStore';
 
 type PrimaryTab = 'command' | 'brain' | 'perception' | 'scanners' | 'system';
 type PerceptionSubTab = 'eyes' | 'ears';
-type SystemSubTab = 'heart' | 'workers' | 'settings';
+type SystemSubTab = 'heart' | 'workers' | 'settings' | 'mind';
 
 function isRestrictedEvidence(item: EvidenceItem): boolean {
   return item.dataClassification === 'private_camera' || item.kind === 'camera_capture' ||
@@ -66,7 +69,7 @@ function withoutVisualPreviews(items: EvidenceItem[]): EvidenceItem[] {
   );
 }
 
-function filterCachedBrainMessages(messages: BrainMessage[], evidence: EvidenceItem[], username: string, authorizedSites: string[]): BrainMessage[] {
+function filterBrainEvidence(messages: BrainMessage[], evidence: EvidenceItem[], username: string, authorizedSites: string[]): BrainMessage[] {
   const evidenceById = new Map(evidence.map((item) => [item.id, item]));
   return messages.filter((message) => Array.isArray(message.contextEvidenceIds) &&
     message.contextEvidenceIds.every((id) => {
@@ -87,6 +90,8 @@ export default function App() {
     hasEnvPasscode: boolean;
   }>({ loaded: false, needsSetup: false, hasEnvPasscode: false });
   const [session, setSession] = useState<AuthSession | null>(null);
+  const [cleanupPending, setCleanupPending] = useState(false);
+  const [brainBoundary] = useState(createBrainSessionBoundary);
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>('command');
   const [perceptionTab, setPerceptionTab] = useState<PerceptionSubTab>('eyes');
@@ -123,6 +128,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       const cached = await loadWorkspaceSnapshot();
+      setCleanupPending(!cached.historyCleared);
       if (cached.health) setHealth(cached.health);
       if (cached.scopes.length) setScopes(cached.scopes);
       if (cached.assessments.length) setAssessments(cached.assessments);
@@ -131,11 +137,6 @@ export default function App() {
         void saveWorkspaceSnapshot({ evidence: withoutVisualPreviews(cached.evidence) });
       }
       if (cached.reports.length) setReports(cached.reports);
-      if (cached.brainMessages.length) {
-        const safeMessages = filterCachedBrainMessages(cached.brainMessages, cached.evidence, '', []);
-        setBrainMessages(safeMessages);
-        void saveWorkspaceSnapshot({ brainMessages: safeMessages });
-      }
       setSyncQueue(await listSyncQueue());
 
       try {
@@ -166,7 +167,7 @@ export default function App() {
   }, []);
 
   const loadWorkspaceData = useCallback(async () => {
-    if (!session) return;
+    if (!brainBoundary.isCurrent(session)) return;
     try {
       const [sRes, aRes, eRes, rRes, bRes] = await Promise.all([
         apiFetch<{ scopes: TargetScope[] }>('/api/scopes'),
@@ -175,22 +176,27 @@ export default function App() {
         apiFetch<{ reports: SecurityReport[] }>('/api/reports'),
         apiFetch<{ messages: BrainMessage[] }>('/api/brain/messages'),
       ]);
+      if (!brainBoundary.isCurrent(session)) return;
       setScopes(sRes.scopes);
       setAssessments(aRes.assessments);
       setEvidence(eRes.evidence);
       setReports(rRes.reports);
-      setBrainMessages(bRes.messages);
+      setBrainMessages((current) => {
+        const owned = brainBoundary.ownMessages(session, bRes.messages);
+        return owned === null ? current :
+          filterBrainEvidence(owned, eRes.evidence, session.user.username, session.user.authorizedSites || []);
+      });
       void saveWorkspaceSnapshot({
         scopes: sRes.scopes,
         assessments: aRes.assessments,
         evidence: withoutVisualPreviews(eRes.evidence),
         reports: rRes.reports,
-        brainMessages: bRes.messages,
       });
     } catch {
-      // Offline cache remains intact
+      // The offline workspace contains no private history. Never restore old history on failure.
+      setBrainMessages((current) => brainBoundary.isCurrent(session) ? [] : current);
     }
-  }, [session]);
+  }, [session, brainBoundary]);
 
   useEffect(() => {
     const authorizedSites = new Set(session?.user.authorizedSites || []);
@@ -199,7 +205,11 @@ export default function App() {
         ? Boolean(item.cameraSiteId && authorizedSites.has(item.cameraSiteId))
         : !isRestrictedEvidence(item) || item.createdBy === session?.user.username
     ));
-    setBrainMessages((current) => filterCachedBrainMessages(current, evidence, session?.user.username || '', [...authorizedSites]));
+    setBrainMessages((current) => {
+      const owned = brainBoundary.ownMessages(session, current);
+      return owned === null ? current :
+        filterBrainEvidence(owned, evidence, session!.user.username, [...authorizedSites]);
+    });
   }, [session?.user.id, session?.user.username, session?.user.authorizedSites]);
 
   useEffect(() => {
@@ -312,7 +322,21 @@ export default function App() {
     }
   };
 
+  const appendBrainMessages = (u: BrainMessage, b: BrainMessage) => {
+    setBrainMessages((previous) => {
+      const owned = brainBoundary.ownMessages(session, [u, b]);
+      return owned === null ? previous : [...previous, ...owned];
+    });
+  };
+
+  const changeSession = (next: AuthSession | null) => {
+    brainBoundary.change(next, () => setBrainMessages([]));
+    setSession(next);
+    retryCleanup();
+  };
+
   const handleDispatchVoiceToBrain = async (transcript: string, confirmationToken: string, transcriptSha256: string): Promise<string | null> => {
+    if (!brainBoundary.isCurrent(session)) return null;
     const res = await apiFetch<{ userMessage: BrainMessage; brainMessage: BrainMessage }>(
       '/api/brain/query',
       {
@@ -320,16 +344,28 @@ export default function App() {
         body: JSON.stringify({ prompt: transcript, earsDispatchToken: confirmationToken, earsTranscriptSha256: transcriptSha256 }),
       }
     );
-    setBrainMessages((prev) => [...prev, res.userMessage, res.brainMessage]);
+    const owned = brainBoundary.ownMessages(session, [res.userMessage, res.brainMessage]);
+    if (owned?.length !== 2) return null;
+    appendBrainMessages(res.userMessage, res.brainMessage);
     return res.brainMessage.content;
   };
 
   const handleSignOut = () => {
     signOut(() => {
-      setSession(null);
+      changeSession(null);
       setEvidence((current) => current.filter((item) => !isRestrictedEvidence(item)));
     });
   };
+
+  function retryCleanup() {
+    void purgeLegacyBrainHistory().then((ok) => setCleanupPending(!ok));
+  }
+  const cleanupNotice = cleanupPending && (
+    <div role="alert" className="fixed bottom-20 inset-x-4 z-50 bg-amber-100 text-black p-3">
+      Private history cleanup is pending. Close other tabs and allow browser storage.
+      <button className="ml-2 underline" onClick={retryCleanup}>Retry cleanup</button>
+    </div>
+  );
 
   if (!authStatus.loaded) {
     return (
@@ -341,11 +377,11 @@ export default function App() {
 
   if (!session) {
     return (
-      <AuthGate
+      <>{cleanupNotice}<AuthGate
         needsSetup={authStatus.needsSetup}
         hasEnvPasscode={authStatus.hasEnvPasscode}
-        onAuthenticated={(s) => setSession(s)}
-      />
+        onAuthenticated={changeSession}
+      /></>
     );
   }
 
@@ -353,6 +389,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0f14] text-slate-100 pb-20 md:pb-10">
+      {cleanupNotice}
       {/* Desktop 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-800 bg-[#0b0f14]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6">
@@ -536,13 +573,7 @@ export default function App() {
             providers={health?.providers || []}
             evidence={evidence}
             internetConnected={effectiveOnline}
-            onNewMessages={(u, b) => {
-              setBrainMessages((prev) => {
-                const next = [...prev, u, b];
-                void saveWorkspaceSnapshot({ brainMessages: next });
-                return next;
-              });
-            }}
+            onNewMessages={appendBrainMessages}
             onApproveProposal={(p) => void handleApproveBrainProposal(p)}
           />
         )}
@@ -605,11 +636,8 @@ export default function App() {
                     void saveWorkspaceSnapshot({ reports: next });
                     return next;
                   });
-                  setBrainMessages((prev) => {
-                    const next = prev.filter((message) => !message.contextEvidenceIds?.includes(id));
-                    void saveWorkspaceSnapshot({ brainMessages: next });
-                    return next;
-                  });
+                  setBrainMessages((prev) => brainBoundary.isCurrent(session)
+                    ? prev.filter((message) => !message.contextEvidenceIds?.includes(id)) : prev);
                 }}
               />
             ) : (
@@ -677,6 +705,18 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => setSystemTab('mind')}
+                className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-medium transition-colors ${
+                  systemTab === 'mind'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Shield className="h-4 w-4" aria-hidden="true" />
+                MIND Memory
+              </button>
+              <button
+                type="button"
                 onClick={() => setSystemTab('workers')}
                 className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-medium transition-colors ${
                   systemTab === 'workers'
@@ -719,6 +759,12 @@ export default function App() {
                 userRole={session.user.role}
                 currentOperatorId={session.user.id}
                 onSettingsUpdated={() => refreshHealth(true)}
+              />
+            )}
+            {systemTab === 'mind' && (
+              <MindPanel
+                userRole={session.user.role}
+                currentOperatorId={session.user.id}
               />
             )}
           </div>
