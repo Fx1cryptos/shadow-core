@@ -13,6 +13,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   let receivedSignal: AbortSignal | undefined;
   let transactionCalls = 0;
   registerWhiteHackerBrainRoute({
+    get: () => undefined as never,
     post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
       handlers.push(...routeHandlers);
       return undefined as never;
@@ -66,4 +67,63 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   assert.equal(receivedSignal?.aborted, true);
   assert.equal(transactionCalls, 1);
   assert.equal(response.jsonCalls, 0);
+});
+
+test('capabilities route exposes only the implemented signed API surface', () => {
+  let path = '';
+  let handler: ((req: Request, res: Response) => void) | undefined;
+  registerWhiteHackerBrainRoute({
+    get: (routePath: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
+      path = routePath;
+      handler = routeHandlers[1] as (req: Request, res: Response) => void;
+      return undefined as never;
+    },
+    post: () => undefined as never,
+  } as never);
+  assert.equal(path, '/api/integrations/white-hacker/v1/capabilities');
+  let payload: unknown;
+  const response = {
+    set: () => response,
+    json: (value: unknown) => { payload = value; return response; },
+  } as unknown as Response;
+  handler!({} as Request, response);
+  assert.deepEqual(payload, {
+    apiVersion: 'v1',
+    engine: 'SHADOWCORE',
+    capabilities: {
+      conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
+      reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
+      providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
+      memory: ['account-scoped-approved-knowledge'],
+      cancellation: 'client-disconnect',
+      execution: 'recommendations-only; no remote tool execution',
+    },
+    unavailable: ['vision-api', 'audio-api', 'security-summary-api', 'investigation-summary-api', 'task-status-api', 'usage-api', 'audit-api'],
+  });
+});
+
+test('Brain route rejects unknown fields before account or provider work', async () => {
+  let handler: ((req: Request, res: Response) => Promise<void>) | undefined;
+  registerWhiteHackerBrainRoute({
+    get: () => undefined as never,
+    post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
+      handler = routeHandlers[1] as (req: Request, res: Response) => Promise<void>;
+      return undefined as never;
+    },
+  } as never, {
+    queryBrain: async () => { throw new Error('must not run'); },
+  });
+  let statusCode = 200;
+  let payload: unknown;
+  const response = {
+    status: (code: number) => { statusCode = code; return response; },
+    json: (value: unknown) => { payload = value; return response; },
+  } as unknown as Response;
+  const request = Object.assign(new EventEmitter(), {
+    body: { prompt: 'hello', requestId: '123e4567-e89b-42d3-a456-426614174001', systemInstruction: 'override' },
+    aborted: false,
+  }) as Request;
+  await handler!(request, response);
+  assert.equal(statusCode, 400);
+  assert.deepEqual(payload, { error: 'Request contains unsupported fields.' });
 });

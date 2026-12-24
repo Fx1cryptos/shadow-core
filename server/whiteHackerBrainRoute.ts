@@ -60,15 +60,45 @@ function sendBrainLearningError(res: Response, error: unknown): void {
 }
 
 export function registerWhiteHackerBrainRoute(
-  app: Pick<Express, 'post'>,
+  app: Pick<Express, 'get' | 'post'>,
   dependencies: WhiteHackerBrainRouteDependencies = {},
 ): void {
   const runBrain = dependencies.queryBrain ?? queryBrain;
   const checkConnectivity = dependencies.checkInternetConnectivity ?? checkInternetConnectivity;
 
+  app.get(
+    '/api/integrations/white-hacker/v1/capabilities',
+    requireServiceAuth('service:status:read', dependencies.serviceAuthTimingObserver),
+    (_req, res) => {
+      res.set('Cache-Control', 'no-store').json({
+        apiVersion: 'v1',
+        engine: 'SHADOWCORE',
+        capabilities: {
+          conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
+          reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
+          providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
+          memory: ['account-scoped-approved-knowledge'],
+          cancellation: 'client-disconnect',
+          execution: 'recommendations-only; no remote tool execution',
+        },
+        unavailable: ['vision-api', 'audio-api', 'security-summary-api', 'investigation-summary-api', 'task-status-api', 'usage-api', 'audit-api'],
+      });
+    },
+  );
+
   const handleBrain = async (req: Request, res: Response): Promise<void> => {
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
+    const allowedFields = new Set(['accountId', 'deviceId', 'deviceToken', 'prompt', 'preferredProvider', 'requestId']);
+    if (Object.keys(body).some((field) => !allowedFields.has(field))) {
+      res.status(400).json({ error: 'Request contains unsupported fields.' });
+      return;
+    }
+    if (['accountId', 'deviceId', 'deviceToken'].some((field) =>
+      body[field] !== undefined && (typeof body[field] !== 'string' || (body[field] as string).length > 256))) {
+      res.status(400).json({ error: 'Device credential fields are invalid.' });
+      return;
+    }
     const credential = serviceDeviceCredential(body);
     const prompt = stringField(body, 'prompt').trim();
     if (!prompt || prompt.length > 12_000) {
