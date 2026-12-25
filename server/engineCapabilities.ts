@@ -52,6 +52,10 @@ function declaration({ memory, ollama, airGapForced }: Awaited<ReturnType<typeof
   };
 }
 
+export async function engineHealth() {
+  return declaration(await inspectEngine({ storage: checkNeonConnection, local: probeOllama })).health;
+}
+
 export function registerEngineCapabilities(
   app: Pick<Express, 'get'>,
   track: ReturnType<typeof createApplicationWork>['track'],

@@ -62,6 +62,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const { registerEngineCapabilities } = await import('./engineCapabilities.ts');
   const { track } = createApplicationWork();
   registerOwnerApprovals(app, track, transaction);
+  const { registerCommandCentre } = await import('./commandCentre.ts');
+  registerCommandCentre(app, track, transaction, async () => ({
+    memory: 'unavailable', conversation: 'unavailable', providers: { deterministic: 'available',
+      ollama: 'unavailable', gemini: 'disabled', anthropic: 'disabled', openai: 'disabled',
+      cerebras: 'disabled', altare: 'disabled' },
+  }));
   registerEngineCapabilities(app, track, {
     storage: async () => ({ state: 'available' }),
     local: async () => ({ reachable: false, models: [] }),
@@ -146,6 +152,35 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
   assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
   assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
+  await t.test('Command Centre: signed status, redaction, device proof and command limits', async () => {
+    const input = { accountId, deviceId, deviceToken };
+    const read = 'command-centre/status';
+    const run = 'command-centre/commands';
+    const cmd = { ...input, command: 'verify-device' };
+    assert.equal((await request(run, cmd)()).status, 403);
+    assert.equal((await request(run, cmd, 'brain:query')()).status, 403);
+    assert.equal((await request(run, cmd, 'devices:read', {}, true)()).status, 403);
+    assert.equal((await request(run, cmd, 'devices:read', { issuedAt: 1, expiresAt: 30 })()).status, 403);
+    assert.equal((await request(read, { ...input, accountId: other }, 'devices:read')()).status, 403);
+    assert.equal((await request(run, { ...cmd, command: 'unknown' }, 'devices:read')()).status, 400);
+    assert.equal((await request(run, { ...cmd, deviceToken: 'x'.repeat(43) }, 'devices:read')()).status, 401);
+    const verify = () => request(run, cmd, 'devices:read');
+    const once = verify();
+    assert.deepEqual(await (await once()).json(), { command: 'verify-device', verified: true });
+    assert.equal((await once()).status, 401);
+    for (const expected of [200, 200, 429]) assert.equal((await verify()()).status, expected);
+    const result = await request(read, input, 'devices:read')();
+    assert.equal(result.status, 200);
+    const snapshot = await result.json();
+    assert.equal(snapshot.overall, 'degraded');
+    assert.equal(snapshot.providers.ollama, 'unavailable');
+    assert.equal(snapshot.heart, 'authorized');
+    assert.equal(snapshot.sentinel, 'unverified');
+    assert.deepEqual(snapshot.device, { enrolled: true, authorized: true });
+    assert.ok(snapshot.recent.some((e: any) => e.action === 'centre:verify-device' && e.outcome === 'success'));
+    for (const value of [accountId, deviceToken, deviceId, keyId, sessionRef, 'detail'])
+      assert.ok(!JSON.stringify(snapshot).includes(value));
+  });
   const status = (targetDeviceId: string) => request('devices/capabilities',
     { ...body, targetDeviceId }, 'devices:read')();
   assert.equal((await (await status(deviceId)).json()).status, 'not_configured');

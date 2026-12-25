@@ -1,0 +1,6 @@
+# Local management template only. Access service authentication and HTTPS required at edge.
+ingress:
+  - hostname: shadow-api.example.invalid
+    path: ^/api/integrations/white-hacker/v1/(auth/verify|status|learning/status|capabilities|devices/capabilities|command-centre/(status|commands)|owner/session/revocations|brain/query|learning/read)$
+    service: http://127.0.0.1:3000
+  - service: http_status:404

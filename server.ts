@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
@@ -37,7 +38,7 @@ import {
   type LearningKind,
   type ApprovedKnowledge,
 } from './server/learning.ts';
-import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
+import { withAccountTransaction, assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -459,6 +460,7 @@ async function startServer() {
   );
 
   registerEngineCapabilities(app, track);
+  registerCommandCentre(app, track, withAccountTransaction);
   registerWhiteHackerBrainRoute(app, { track });
   registerOwnerApprovals(app, track);
   app.post('/api/integrations/white-hacker/v1/owner/session/revocations',
