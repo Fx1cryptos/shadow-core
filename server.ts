@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
+import { registerEngineCapabilities } from './server/engineCapabilities.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -457,6 +458,7 @@ async function startServer() {
     })
   );
 
+  registerEngineCapabilities(app, track);
   registerWhiteHackerBrainRoute(app, { track });
   registerOwnerApprovals(app, track);
   app.post('/api/integrations/white-hacker/v1/owner/session/revocations',

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import express from 'express';
 import type { PoolClient } from 'pg';
@@ -57,9 +58,17 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       return { rows: [] };
     } } as unknown as PoolClient);
   };
-  registerOwnerApprovals(app, createApplicationWork().track, transaction);
+  const { registerEngineCapabilities } = await import('./engineCapabilities.ts');
+  const { track } = createApplicationWork();
+  registerOwnerApprovals(app, track, transaction);
+  registerEngineCapabilities(app, track, {
+    storage: async () => ({ state: 'available' }),
+    local: async () => ({ reachable: false, models: [] }),
+  });
   const base = '/api/integrations/white-hacker/v1/';
-  app.get(base + 'auth/verify', requireHeart('service:verify'), (_, res) => res.json({ authenticated: true }));
+  app.get(base + 'auth/verify', requireHeart('service:verify'), (req: AuthenticatedServiceRequest, res) =>
+    res.json({ authenticated: true, serviceId: req.service!.id, keyId: req.service!.keyId,
+      permissions: req.service!.permissions }));
   app.post(base + 'learning/read', requireHeart('learning:read'), async (req: AuthenticatedServiceRequest, res) => {
     res.json(await loadLearningSnapshot({ ...req.body, recheck: req.recheckOwner }, transaction));
   });
@@ -139,6 +148,41 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await (await status(crypto.randomUUID())).json()).status, 'requires_enrollment');
   assert.equal((await request('devices/capabilities', { ...body, accountId: other }, 'devices:read')()).status, 403);
   assert.equal((await request('devices/capabilities', body, 'brain:query')()).status, 403);
+
+  // Opt in with an installed WHITE HACKER checkout; never substitute a local copy of its parsers.
+  const peer = process.env.WHITE_HACKER_CHECKOUT;
+  await t.test('WHITE HACKER parses both signed routes and rejects swapped responses',
+    { skip: !peer && 'set WHITE_HACKER_CHECKOUT to run cross-repository verification' }, async () => {
+      const moduleUrl = (name: string) => pathToFileURL(path.resolve(peer!, 'lib', name)).href;
+      const client = await import(moduleUrl('shadowcore-client.ts'));
+      const { parseDeviceCapabilities } = await import(moduleUrl('shadowcore-device.ts'));
+      const env = {
+        NODE_ENV: 'development', SHADOWCORE_ORIGIN: url, SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV: 'true',
+        SHADOWCORE_SERVICE_KEY_ID: keyId,
+        SHADOWCORE_SERVICE_PRIVATE_KEY: pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+        FX1_ACCOUNT_ID: accountId, FX1_DEVICE_ID: deviceId, FX1_DEVICE_TOKEN: deviceToken,
+      };
+      const engine = await client.fetchShadowcoreCapabilities({ env });
+      assert.equal(engine.state, 'verified');
+      assert.equal(engine.engine, 'SHADOWCORE');
+      assert.equal(engine.apiVersion, 'v1');
+      assert.deepEqual(engine.conversation, { endpoint: base + 'brain/query', streaming: false });
+      assert.deepEqual(engine.providers, ['deterministic']);
+      assert.ok(engine.reasoning.includes('deterministic-fallback'));
+      assert.deepEqual(engine.memory, ['account-scoped-approved-knowledge']);
+      assert.ok(engine.unavailable.includes('vision-api'));
+      const device = await client.fetchShadowcoreDeviceCapabilities({ env,
+        ownerSession: { sessionReference: sessionRef, accountId, deviceId } });
+      assert.equal(device.state, 'response');
+      assert.equal(device.payload.status, 'not_configured');
+      const engineResponse = await request('capabilities')();
+      assert.equal(engineResponse.status, 200);
+      assert.equal(parseDeviceCapabilities(await engineResponse.json()), null);
+      const deviceResponse = await status(deviceId);
+      assert.equal(deviceResponse.status, 200);
+      const swapped = await client.fetchShadowcoreCapabilities({ env, fetcher: async () => deviceResponse });
+      assert.equal(swapped.state, 'rejected');
+    });
 
   async function enroll(platform: string, replaces?: string) {
     const devicePair = crypto.generateKeyPairSync('ed25519');
