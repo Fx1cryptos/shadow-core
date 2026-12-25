@@ -37,7 +37,44 @@ Use the same admin bearer and POST JSON under /api/settings/service-integrations
 2. Within five minutes compute tokenHash = lowercase SHA-256 hex of UTF-8 token text. Sign UTF-8 JSON.stringify(["FX1-DEVICE-V1",challenge,accountId,deviceId,scopes,expiresAt,tokenHash]) with the separate device key using the exact challenge response values. POST enroll with {accountId,keyId,challenge,tokenHash,signature} (signature unpadded base64url). Expect 201 and matching deviceId. Save as FX1_DEVICE_ID beside FX1_ACCOUNT_ID. SHADOWCORE stores only the hash in account-scoped fx1_devices; HEART enforces credential expiry. Failed enrollment needs a fresh challenge; no upsert. To revoke an account device use signed POST learning/devices/revoke with {accountId,deviceId,deviceToken,targetDeviceId} and devices:manage. Re-enroll with fresh credentials and ID after expiry or revocation.
 3. POST grant with {accountId,keyId,deviceId,sessionRef,workstationId,rememberedDeviceId,scopes,expiresAt}. Use the verified WHITE HACKER session hash prefix (24 lowercase hex), its workstation ID and remembered ID (explicit null when absent). These IDs are distinct from the SHADOWCORE deviceId. Grant only approved device scopes. ISO expiry must be no later than the actual owner session, device and key expiry. Expect 201 approved:true. Repeat for new sessions; never substitute a new mapping for a revoked identity. The live session source and secure storage reside at WHITE HACKER; HEART verifies its local grant and received revocations, not a live cookie introspection API. Deliver pending revocations promptly.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a775e64589c8a7a7f22c62d58c1bf5fab798ef826aa441c0c80c560fcfc2f144 -->
+
+## Device profiles and rotation
+
+For an owner-approved profile, add profile to the existing challenge body. Example:
+
+```json
+{"platform":"windows","declared":["camera","microphone"]}
+```
+
+Platform identifiers: windows, kali-wsl2, iphone, itel-android, samsung-ue37d6500. Use a different credential for each installation. Valid declarations are camera, microphone, speaker and tv-control. Declarations describe requested integration only. They never authorize access. Include devices:read in the service key, device scopes and session grant for health checks. The peer signer at a0248a8 needs to allow this new assertion scope.
+
+For profiled challenges use the separate device key to sign this exact UTF-8 JSON array, preserving array order and the numeric Unix millisecond expiry from the challenge. Submit the same enroll body as above.
+
+```js
+["FX1-DEVICE-V2", challenge, accountId, deviceId, scopes, expiresAt, tokenHash, profile.platform, profile.declared, replaces ?? null]
+```
+
+For rotation supply replaces (the old SHADOWCORE device UUID) on the challenge, a fresh device key and a new random token. The database retires the previous credential and inserts the new one in one transaction. HEART records the new device separately after commit. If that write fails, the new credential cannot authorize requests; reconcile the database and HEART before retrying. A replacement has a new ID and needs a fresh verified owner session and grant. Legacy V1 enrollment has no hardware profile and cannot rotate in place. Keep credentials in protected device storage. A platform unable to protect credentials and sign challenges requires a separately authorized adapter with its own identity.
+
+### Connection and capability API
+
+POST /api/integrations/white-hacker/v1/devices/capabilities with the signed service request and fresh devices:read assertion. JSON body: {accountId,deviceId,deviceToken,targetDeviceId?}. Omitting targetDeviceId checks the caller. A caller with this permission may inspect status for other devices in that same account. Invalid caller credentials or grants are denied before disclosure. The response is uncached and contains status, platform, lastSeenAt (UTC ISO or null) and capabilities keyed by declaration name.
+
+- requires_enrollment: target absent from this account.
+- requires_owner_approval: no unexpired, unrevoked target grant for this key.
+- not_configured: no device profile or hardware declaration.
+- unavailable: expired, retired, revoked or no authenticated contact within five minutes.
+- available: recent authenticated contact with a configured and approved identity. This is not proof of an open physical connection.
+- unsupported_hardware_or_api: declared hardware has no verified adapter. No hardware operation or remote command is enabled.
+
+Before physical qualification, verify native or companion client credential storage, device challenge signing, owner mapping, token rotation, network connectivity and platform APIs on each installation. Simulated enrollment is not hardware qualification.
+
 ## Signed requests
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Keep FX1-SERVICE-REQUEST-V1 over exact method, original URL, timestamp, nonce and raw body digest. For privileged POSTs and owner preflight GET auth/verify, attach X-FX1-Owner-Assertion: base64url(compact JSON claims).base64url(Ed25519 signature). Use the active service key. Claims are exactly version, serviceId, keyId, sessionRef, accountId, deviceId, scopes (one-element array), requestNonce, issuedAt, expiresAt (integer Unix seconds), jti (16–64 URL-safe characters; peer generates 32). Sign UTF-8 JSON.stringify of:
 

@@ -112,7 +112,7 @@ function requiredText(value: unknown, label: string, maximum: number): string {
 }
 
 function requireDeviceCredential(credential: DeviceCredential): void {
-  if (!isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
+  if (typeof credential.deviceToken !== 'string' || !isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
     throw new LearningRequestError('A registered device credential is required.', 401);
   }
 }
@@ -121,7 +121,7 @@ function tokenHash(token: string): string {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
-async function authenticateDevice(
+export async function authenticateDevice(
   client: PoolClient,
   credential: DeviceCredential,
 ): Promise<void> {

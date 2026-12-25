@@ -2,7 +2,7 @@ import type { ServicePermission } from './store.ts';
 
 export const VERSION = 'FX1-OWNER-SESSION-V1';
 export const scopes = ['brain:query', 'learning:read', 'learning:write', 'learning:review',
-  'feedback:write', 'observations:write', 'devices:manage'] as const;
+  'feedback:write', 'observations:write', 'devices:read', 'devices:manage'] as const;
 export const session = (x: unknown): x is string => typeof x === 'string' && /^[a-f0-9]{24}$/.test(x);
 export const workstation = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(x);
@@ -15,6 +15,20 @@ export function accountOwner(id: unknown, owner: unknown): boolean {
   try {
     return JSON.parse(process.env.FX1_HEART_ACCOUNT_OWNERS || '{}')[id] === owner;
   } catch { return false; }
+}
+
+export const platforms = ['windows', 'kali-wsl2', 'iphone', 'itel-android', 'samsung-ue37d6500'] as const;
+export const hardware = ['camera', 'microphone', 'speaker', 'tv-control'] as const;
+interface Profile {
+  platform: typeof platforms[number];
+  declared: (typeof hardware[number])[];
+}
+
+export function validProfile(value: unknown): value is Profile {
+  const p = value as Profile;
+  return !!p && Object.keys(p).length === 2 && platforms.includes(p.platform) &&
+    Array.isArray(p.declared) && new Set(p.declared).size === p.declared.length &&
+    p.declared.every(x => hardware.includes(x));
 }
 
 interface Binding {
@@ -31,7 +45,13 @@ export interface Grant extends Binding {
   keyId: string;
   approvedAt: number;
 }
+export interface EnrolledDevice extends Binding {
+  profile?: Profile;
+  retiredAt?: number;
+}
 export interface Challenge extends Binding {
+  profile?: Profile;
+  replaces?: string;
   keyId: string;
   challenge: string;
   deadline: number;
@@ -49,7 +69,7 @@ interface Revocation {
 }
 export interface HeartState {
   challenges: Challenge[];
-  devices: Binding[];
+  devices: EnrolledDevice[];
   grants: Grant[];
   revocations: { record: Revocation; acceptedAt: number; keyId: string; ownerId: string }[];
 }
@@ -78,8 +98,12 @@ function validBinding(b: Binding) {
 
 export function validHeart(value: unknown): boolean {
   const h = value as HeartState;
-  return !!h && Array.isArray(h.devices) && h.devices.every(validBinding) &&
+  return !!h && Array.isArray(h.devices) && h.devices.every(d => validBinding(d) &&
+    (d.profile === undefined || validProfile(d.profile)) &&
+    (d.retiredAt === undefined || Number.isSafeInteger(d.retiredAt))) &&
     Array.isArray(h.challenges) && h.challenges.every(c => validBinding(c) &&
+      (c.profile === undefined || validProfile(c.profile)) &&
+      (c.replaces === undefined || (c.profile && device(c.replaces))) &&
       device(c.challenge) && typeof c.keyId === 'string' && Number.isSafeInteger(c.deadline) && typeof c.publicKeyPem === 'string') &&
     Array.isArray(h.grants) && h.grants.every(g => validBinding(g) && session(g.sessionRef) &&
       workstation(g.workstationId) && (g.rememberedDeviceId === null || workstation(g.rememberedDeviceId)) &&

@@ -709,7 +709,7 @@ export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): 
     timestamp: new Date().toISOString(),
     ...entry,
   };
-  fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600 });
+  fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600, flush: true });
   return full;
 }
 

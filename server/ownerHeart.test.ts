@@ -30,15 +30,28 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const bearer = 'Bearer ' + signSessionToken(actor).token;
   const app = express();
   app.use(express.json({ verify(req, _, buf) { (req as AuthenticatedServiceRequest).rawBody = buf; } }));
-  let binding: unknown[] = [];
+  const devices = new Map<string, { hash: unknown; last_seen_at: Date | null; revoked_at: Date | null }>();
   let writes = 0;
   let revoked = false;
   const transaction: AccountTransactionRunner = async (id, operation) => {
     assert.equal(id, accountId);
     return operation({ query: async (sql: string, values: unknown[]) => {
-      if (sql.includes('INSERT INTO fx1_devices')) binding = values;
-      if (sql.includes('UPDATE fx1_devices')) {
-        return { rowCount: !revoked && JSON.stringify(values) === JSON.stringify(binding) ? 1 : 0 };
+      if (/fx1_devices/.test(sql)) {
+        assert.equal(values[0], accountId);
+        const id = String(values[1]);
+        const row = devices.get(id);
+        if (sql.includes('INSERT INTO')) {
+          assert.ok(!row);
+          devices.set(id, { hash: values[2], last_seen_at: null, revoked_at: null });
+        } else if (sql.includes('SELECT')) {
+          return { rows: row ? [row] : [] };
+        } else {
+          if (!row || revoked || row.revoked_at) return { rowCount: 0 };
+          if (sql.includes('SET revoked_at')) row.revoked_at = new Date();
+          else if (row.hash === values[2]) row.last_seen_at = new Date();
+          else return { rowCount: 0 };
+          return { rowCount: 1 };
+        }
       }
       if (sql.includes('INSERT INTO fx1_brain_interactions')) writes++;
       return { rows: [] };
@@ -69,7 +82,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
   const keyId = 'key-current';
   const expiresAt = new Date(Date.now() + 3600000).toISOString();
-  const scopes = ['brain:query', 'learning:read'];
+  const scopes = ['brain:query', 'learning:read', 'devices:read'];
   const permissions = ['service:verify', 'service:status:read', ...scopes, 'owner:session:revoke'];
   const registration = { keyId, accountId, permissions, publicKeyPem: pem(pair), expiresAt };
   assert.equal((await admin('keys', registration, '')).status, 401);
@@ -88,7 +101,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const enrollment = { keyId, accountId, challenge, signature, tokenHash };
   assert.equal((await admin('enroll', enrollment)).status, 201);
   assert.equal((await admin('enroll', enrollment)).status, 403);
-  assert.deepEqual(binding, [accountId, deviceId, tokenHash]);
+  assert.equal(devices.get(deviceId)?.hash, tokenHash);
   const sessionRef = 'a'.repeat(24);
   const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId: 'pc', rememberedDeviceId: null };
   const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
@@ -120,6 +133,64 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
   assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
   assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
+  const status = (targetDeviceId: string) => request('devices/capabilities',
+    { ...body, targetDeviceId }, 'devices:read')();
+  assert.equal((await (await status(deviceId)).json()).status, 'not_configured');
+  assert.equal((await (await status(crypto.randomUUID())).json()).status, 'requires_enrollment');
+  assert.equal((await request('devices/capabilities', { ...body, accountId: other }, 'devices:read')()).status, 403);
+  assert.equal((await request('devices/capabilities', body, 'brain:query')()).status, 403);
+
+  async function enroll(platform: string, replaces?: string) {
+    const devicePair = crypto.generateKeyPairSync('ed25519');
+    const profile = { platform, declared: ['camera', 'tv-control'] };
+    const scopes = ['devices:read'];
+    const response = await admin('challenge', { accountId, keyId, profile, replaces, scopes,
+      expiresAt, publicKeyPem: pem(devicePair) });
+    assert.equal(response.status, 201);
+    const c = await response.json();
+    const token = crypto.randomBytes(32).toString('base64url');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    const payload = ['FX1-DEVICE-V2', c.challenge, accountId, c.deviceId, scopes, c.expiresAt,
+      hash, platform, profile.declared, replaces ?? null];
+    const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), devicePair.privateKey).toString('base64url');
+    const input = { keyId, accountId, challenge: c.challenge, signature, tokenHash: hash };
+    assert.equal((await admin('enroll', { ...input, tokenHash: '0'.repeat(64) })).status, 403);
+    assert.equal((await admin('enroll', input)).status, 201);
+    return { deviceId: c.deviceId, deviceToken: token };
+  }
+
+  for (const platform of ['windows', 'kali-wsl2', 'iphone', 'itel-android', 'samsung-ue37d6500']) {
+    await t.test(platform, async () => {
+      const enrolled = await enroll(platform);
+      const identity = { deviceId: enrolled.deviceId, sessionRef: crypto.randomBytes(12).toString('hex') };
+      assert.equal((await (await status(enrolled.deviceId)).json()).status, 'requires_owner_approval');
+      assert.equal((await admin('grant', { ...grant, ...identity })).status, 403);
+      assert.equal((await admin('grant', { ...grant, ...identity, scopes: ['devices:read'] })).status, 201);
+      const check = (overrides = {}) => request('devices/capabilities',
+        { accountId, ...enrolled, ...overrides }, 'devices:read', identity)();
+      assert.equal((await check({ deviceToken })).status, 401);
+      assert.equal((await request('brain/query', { ...body, ...enrolled }, 'brain:query', identity)()).status, 403);
+      const info = await (await check()).json();
+      assert.equal(info.status, 'available');
+      assert.equal(info.platform, platform);
+      assert.ok(info.lastSeenAt);
+      assert.equal(info.capabilities.camera, 'unsupported_hardware_or_api');
+      assert.equal(info.capabilities.speaker, 'not_configured');
+      assert.ok(!Object.values(info.capabilities).includes('available'));
+      devices.get(enrolled.deviceId)!.last_seen_at = new Date(0);
+      assert.equal((await (await status(enrolled.deviceId)).json()).status, 'unavailable');
+      const replacement = await enroll(platform, enrolled.deviceId);
+      assert.notEqual(replacement.deviceId, enrolled.deviceId);
+      assert.ok(devices.get(enrolled.deviceId)!.revoked_at);
+      assert.equal((await check()).status, 403);
+      assert.equal((await (await status(replacement.deviceId)).json()).status, 'requires_owner_approval');
+    });
+  }
+  assert.ok(readAuditLogs().some(e => e.action === 'device:capabilities' && e.outcome === 'success'));
+  const { updateState } = await import('./store.ts');
+  updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.now() - 1; });
+  assert.equal((await brain()).status, 403);
+  updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.parse(expiresAt); });
   const once = request('brain/query', body, 'brain:query');
   assert.equal((await once()).status, 200);
   assert.equal((await once()).status, 401);

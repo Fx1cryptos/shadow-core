@@ -3,6 +3,7 @@ import type { AIProviderId } from '../src/types/fx1.ts';
 import type { createApplicationWork } from './applicationWork.ts';
 import { queryBrain } from './brain.ts';
 import {
+  authenticateDevice,
   isNeonUnavailable,
   LearningRequestError,
   loadApprovedKnowledge,
@@ -12,6 +13,8 @@ import {
 } from './learning.ts';
 import { checkInternetConnectivity } from './heart.ts';
 import type { AuthenticatedServiceRequest, ServiceAuthTimingObserver } from './serviceAuth.ts';
+import { withAccountTransaction } from './neonStore.ts';
+import { appendAuditLog } from './store.ts';
 import { requireHeart } from './ownerHeart.ts';
 
 const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
@@ -102,6 +105,9 @@ export function registerWhiteHackerBrainRoute(
       const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
       if (providerController.signal.aborted) return;
       const internetConnected = await checkConnectivity(false);
+      const transaction = dependencies.runAccountTransaction ?? withAccountTransaction;
+      await transaction(credential.accountId, client => authenticateDevice(client, credential));
+      if (providerController.signal.aborted) return;
       credential.recheck?.();
       const result = await runBrain({
         prompt,
@@ -121,6 +127,9 @@ export function registerWhiteHackerBrainRoute(
         requestId,
       }, dependencies.runAccountTransaction);
       credential.recheck?.();
+      appendAuditLog({ actor: 'white-hacker', role: 'service', actorType: 'service',
+        serviceId: 'white-hacker', serviceKeyId: serviceRequest.service!.keyId,
+        action: 'heart:brain:complete', outcome: 'success', detail: 'Authorized interaction persisted.' });
       res.json({ interactionId, requestId, message: result });
     } catch (error) {
       if (!providerController.signal.aborted) sendBrainLearningError(res, error);

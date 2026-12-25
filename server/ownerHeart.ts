@@ -59,7 +59,7 @@ function verifyAssertion(req: AuthenticatedServiceRequest, permission: ServicePe
   if (!grant || grant.expiresAt <= Date.now() || grant.approvedAt > (c.issuedAt + 1) * 1000 ||
     !grant.scopes.includes(scope) || revoked(active.heart, grant) ||
     !active.heart.devices.some(d => d.accountId === c.accountId && d.deviceId === c.deviceId &&
-      d.ownerId === grant.ownerId && d.expiresAt > Date.now() && d.scopes.includes(scope))) return;
+      d.retiredAt === undefined && d.ownerId === grant.ownerId && d.expiresAt > Date.now() && d.scopes.includes(scope))) return;
   return c;
 }
 
