@@ -33,6 +33,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   app.use(express.json({ verify(req, _, buf) { (req as AuthenticatedServiceRequest).rawBody = buf; } }));
   const devices = new Map<string, { hash: unknown; last_seen_at: Date | null; revoked_at: Date | null }>();
   let writes = 0;
+  let duringInference: (() => Promise<void>) | undefined;
   let revoked = false;
   const transaction: AccountTransactionRunner = async (id, operation) => {
     assert.equal(id, accountId);
@@ -75,7 +76,10 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   app.post(base + 'owner/session/revocations', requireServiceAuth('owner:session:revoke'), receiveRevocation);
   registerWhiteHackerBrainRoute(app, {
     runAccountTransaction: transaction, checkInternetConnectivity: async () => false,
-    queryBrain: async () => ({ id: 'fixture', role: 'brain', content: 'fixture', createdAt: actor.createdAt }),
+    queryBrain: async () => {
+      await duringInference?.();
+      return { id: 'fixture', role: 'brain', content: 'fixture', createdAt: actor.createdAt };
+    },
   });
   const server = app.listen(0, '127.0.0.1');
   t.after(() => { server.close(); });
@@ -151,17 +155,23 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
 
   // Opt in with an installed WHITE HACKER checkout; never substitute a local copy of its parsers.
   const peer = process.env.WHITE_HACKER_CHECKOUT;
+  const peerTest = { skip: !peer && 'set WHITE_HACKER_CHECKOUT to run cross-repository verification' };
+  const moduleUrl = (name: string) => pathToFileURL(path.resolve(peer!, 'lib', name)).href;
+  const peerEnv = (id: string, token: string) => ({
+    NODE_ENV: 'development', SHADOWCORE_ORIGIN: url, SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV: 'true',
+    SHADOWCORE_SERVICE_KEY_ID: keyId,
+    SHADOWCORE_SERVICE_PRIVATE_KEY: pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    FX1_ACCOUNT_ID: accountId, FX1_DEVICE_ID: id, FX1_DEVICE_TOKEN: token,
+  });
   await t.test('WHITE HACKER parses both signed routes and rejects swapped responses',
-    { skip: !peer && 'set WHITE_HACKER_CHECKOUT to run cross-repository verification' }, async () => {
-      const moduleUrl = (name: string) => pathToFileURL(path.resolve(peer!, 'lib', name)).href;
+    peerTest, async () => {
       const client = await import(moduleUrl('shadowcore-client.ts'));
       const { parseDeviceCapabilities } = await import(moduleUrl('shadowcore-device.ts'));
-      const env = {
-        NODE_ENV: 'development', SHADOWCORE_ORIGIN: url, SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV: 'true',
-        SHADOWCORE_SERVICE_KEY_ID: keyId,
-        SHADOWCORE_SERVICE_PRIVATE_KEY: pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
-        FX1_ACCOUNT_ID: accountId, FX1_DEVICE_ID: deviceId, FX1_DEVICE_TOKEN: deviceToken,
-      };
+      const env = peerEnv(deviceId, deviceToken);
+      const nonce = crypto.randomBytes(32).toString('base64url');
+      const probe = () => client.fetchShadowcoreCapabilities({ env, nonceFactory: () => nonce });
+      assert.equal((await probe()).state, 'verified');
+      assert.equal((await probe()).state, 'authentication_failed');
       const engine = await client.fetchShadowcoreCapabilities({ env });
       assert.equal(engine.state, 'verified');
       assert.equal(engine.engine, 'SHADOWCORE');
@@ -266,6 +276,83 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal(writes, 1);
   assert.ok(readAuditLogs().some(e => e.action === 'heart:brain:query' && e.outcome === 'denied'));
   assert.ok(!JSON.stringify([loadState(), readAuditLogs()]).includes(deviceToken));
+  await t.test('WHITE HACKER V2 owner grant and revocation during BRAIN execution', peerTest, async () => {
+    const client = await import(moduleUrl('shadowcore-client.ts'));
+    const { signDeviceEnrollmentV2 } = await import(moduleUrl('shadowcore-device.ts'));
+    const config = await import(moduleUrl('shadowcore-config.ts'));
+    assert.deepEqual([...config.SHADOWCORE_MANDATORY_PERMISSIONS, ...config.DEFAULT_REQUESTED_PERMISSIONS], permissions);
+
+    revoked = false;
+    const keys = crypto.generateKeyPairSync('ed25519');
+    const token = crypto.randomBytes(32).toString('base64url');
+    const response = await admin('challenge', {
+      accountId, keyId, scopes, expiresAt, publicKeyPem: pem(keys),
+      profile: { platform: 'windows', declared: ['speaker', 'camera'] },
+    });
+    assert.equal(response.status, 201);
+    const challenge = await response.json();
+    const signed = signDeviceEnrollmentV2(challenge, {
+      accountId, keyId, deviceKey: keys.privateKey, servicePublicKey: pair.publicKey, deviceToken: token,
+    });
+    assert.ok(signed);
+    assert.equal((await admin('enroll', { ...signed, tokenHash: '0'.repeat(64) })).status, 403);
+    assert.equal((await admin('enroll', signed)).status, 201);
+    assert.equal((await admin('enroll', signed)).status, 403);
+
+    const sessionReference = crypto.randomBytes(12).toString('hex');
+    const ownerSession = { accountId, deviceId: challenge.deviceId, sessionReference };
+    const env = peerEnv(challenge.deviceId, token);
+    const options = { env, ownerSession };
+    const checkDevice = () => client.fetchShadowcoreDeviceCapabilities(options);
+    assert.equal((await checkDevice()).state, 'permission_denied');
+    const approval = { ...grant, deviceId: challenge.deviceId, sessionRef: sessionReference, workstationId: 'peer' };
+    assert.equal((await admin('grant', { ...approval, accountId: other })).status, 403);
+    assert.equal((await admin('grant', approval)).status, 201);
+    const verified = await client.verifyShadowcoreHeartAuthorization('brain:query', options);
+    assert.equal(verified.state, 'verified');
+    assert.deepEqual(verified.permissions, permissions);
+    const health = await checkDevice();
+    assert.equal(health.state, 'response');
+    assert.equal(health.payload.status, 'available');
+    assert.equal(health.payload.capabilities.camera, 'unsupported_hardware_or_api');
+
+    const credential = { accountId, deviceId: challenge.deviceId, deviceToken: token };
+    const read = await client.callShadowcoreLearning('learning/read', credential, options);
+    assert.equal(read.state, 'response');
+    const query = (id = accountId) => client.callShadowcoreLearning('brain/query',
+      { ...credential, accountId: id, prompt: 'local check', requestId: crypto.randomUUID() }, options);
+    const before = writes;
+    assert.equal((await query(other)).state, 'permission_denied');
+    assert.equal((await query()).state, 'response');
+    assert.equal(writes, before + 1);
+
+    const event = { ...record, sessionRef: sessionReference, idempotencyKey: 'owner-session:' + sessionReference,
+      revokedAt: new Date().toISOString() };
+    const send = (id = accountId) => client.callShadowcoreOwnerRevocation({ ...event, accountId: id }, { env });
+    assert.equal((await send(other)).state, 'permission_denied');
+    let receipt: { outcome: string; acceptedAt: string } | undefined;
+    // Revoke over HTTP after the provider starts but before its answer is returned.
+    duringInference = async () => {
+      const result = await send();
+      if (result.state === 'response') receipt = result.payload;
+    };
+    try {
+      assert.equal((await query()).state, 'permission_denied');
+    } finally {
+      duringInference = undefined;
+    }
+    assert.equal(receipt?.outcome, 'accepted');
+    assert.equal(writes, before + 1);
+    const duplicate = await send();
+    assert.equal(duplicate.state, 'response');
+    assert.deepEqual(duplicate.payload, { outcome: 'duplicate', acceptedAt: receipt!.acceptedAt });
+    assert.equal((await checkDevice()).state, 'permission_denied');
+    const audit = readAuditLogs().filter(e => e.serviceKeyId === keyId);
+    assert.ok(audit.some(e => e.action === 'heart:brain:query' && e.detail === 'Owner grant no longer valid.'));
+    assert.ok(audit.some(e => e.action === 'owner:session:revoke' && e.detail === 'owner_session: duplicate'));
+    assert.ok(!JSON.stringify(audit).includes(token));
+  });
+
   const rotated = crypto.generateKeyPairSync('ed25519');
   const rotation = { ...registration, keyId: 'replacement', permissions: ['service:verify'], publicKeyPem: pem(rotated) };
   assert.equal((await admin('keys', rotation)).status, 201);
