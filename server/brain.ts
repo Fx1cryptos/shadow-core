@@ -44,13 +44,17 @@ export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean
   }
 }
 
-export async function getProviderStatuses(internetConnected: boolean): Promise<ProviderStatus[]> {
-  const state = loadState();
+export function cloudProviderConfiguration() {
   const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
   const openaiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
   const anthropicConfigured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
   const cerebrasConfigured = Boolean(process.env.CEREBRAS_API_KEY?.trim());
+  return { geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured };
+}
 
+export async function getProviderStatuses(internetConnected: boolean): Promise<ProviderStatus[]> {
+  const state = loadState();
+  const { geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured } = cloudProviderConfiguration();
   const ollamaProbe = await probeOllama(state.settings.ollamaBaseUrl);
 
   return [

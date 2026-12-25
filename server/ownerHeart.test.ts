@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+import express from 'express';
+import type { PoolClient } from 'pg';
+import type { AccountTransactionRunner } from './learning.ts';
+import type { AuthenticatedServiceRequest } from './serviceAuth.ts';
+import { signedRequest } from './testSupport/signedRequest.ts';
+
+test('signed owner workflow: independent approval, MIND, BRAIN and durable denial', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heart-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const accountId = 'fx1_' + 'a'.repeat(64);
+  const other = 'fx1_' + 'b'.repeat(64);
+  process.env.FX1_DATA_DIR = dir;
+  process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [accountId]: 'env-admin' });
+  process.env.FX1_ADMIN_PASSCODE = crypto.randomUUID();
+  const { registerOwnerApprovals } = await import('./ownerApproval.ts');
+  const { createApplicationWork } = await import('./applicationWork.ts');
+  const { receiveRevocation, requireHeart } = await import('./ownerHeart.ts');
+  const { requireServiceAuth, revokeWhiteHackerKey } = await import('./serviceAuth.ts');
+  const { signSessionToken } = await import('./security.ts');
+  const { loadState, readAuditLogs } = await import('./store.ts');
+  const { loadLearningSnapshot } = await import('./learning.ts');
+  const { registerWhiteHackerBrainRoute } = await import('./whiteHackerBrainRoute.ts');
+  const actor = { id: 'env-admin', username: 'admin', role: 'admin' as const, createdAt: new Date().toISOString() };
+  const bearer = 'Bearer ' + signSessionToken(actor).token;
+  const app = express();
+  app.use(express.json({ verify(req, _, buf) { (req as AuthenticatedServiceRequest).rawBody = buf; } }));
+  const devices = new Map<string, { hash: unknown; last_seen_at: Date | null; revoked_at: Date | null }>();
+  let writes = 0;
+  let duringInference: (() => Promise<void>) | undefined;
+  let revoked = false;
+  const transaction: AccountTransactionRunner = async (id, operation) => {
+    assert.equal(id, accountId);
+    return operation({ query: async (sql: string, values: unknown[]) => {
+      if (/fx1_devices/.test(sql)) {
+        assert.equal(values[0], accountId);
+        const id = String(values[1]);
+        const row = devices.get(id);
+        if (sql.includes('INSERT INTO')) {
+          assert.ok(!row);
+          devices.set(id, { hash: values[2], last_seen_at: null, revoked_at: null });
+        } else if (sql.includes('SELECT')) {
+          return { rows: row ? [row] : [] };
+        } else {
+          if (!row || revoked || row.revoked_at) return { rowCount: 0 };
+          if (sql.includes('SET revoked_at')) row.revoked_at = new Date();
+          else if (row.hash === values[2]) row.last_seen_at = new Date();
+          else return { rowCount: 0 };
+          return { rowCount: 1 };
+        }
+      }
+      if (sql.includes('INSERT INTO fx1_brain_interactions')) writes++;
+      return { rows: [] };
+    } } as unknown as PoolClient);
+  };
+  const { registerEngineCapabilities } = await import('./engineCapabilities.ts');
+  const { track } = createApplicationWork();
+  registerOwnerApprovals(app, track, transaction);
+  registerEngineCapabilities(app, track, {
+    storage: async () => ({ state: 'available' }),
+    local: async () => ({ reachable: false, models: [] }),
+  });
+  const base = '/api/integrations/white-hacker/v1/';
+  app.get(base + 'auth/verify', requireHeart('service:verify'), (req: AuthenticatedServiceRequest, res) =>
+    res.json({ authenticated: true, serviceId: req.service!.id, keyId: req.service!.keyId,
+      permissions: req.service!.permissions }));
+  app.post(base + 'learning/read', requireHeart('learning:read'), async (req: AuthenticatedServiceRequest, res) => {
+    res.json(await loadLearningSnapshot({ ...req.body, recheck: req.recheckOwner }, transaction));
+  });
+  app.post(base + 'owner/session/revocations', requireServiceAuth('owner:session:revoke'), receiveRevocation);
+  registerWhiteHackerBrainRoute(app, {
+    runAccountTransaction: transaction, checkInternetConnectivity: async () => false,
+    queryBrain: async () => {
+      await duringInference?.();
+      return { id: 'fixture', role: 'brain', content: 'fixture', createdAt: actor.createdAt };
+    },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { server.close(); });
+  await new Promise(resolve => server.once('listening', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = 'http://127.0.0.1:' + addr.port;
+  const admin = (route: string, body: object, authorization = bearer) =>
+    fetch(url + '/api/settings/service-integrations/white-hacker/' + route, {
+      method: 'POST', headers: { authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const keyId = 'key-current';
+  const expiresAt = new Date(Date.now() + 3600000).toISOString();
+  const scopes = ['brain:query', 'learning:read', 'devices:read'];
+  const permissions = ['service:verify', 'service:status:read', ...scopes, 'owner:session:revoke'];
+  const registration = { keyId, accountId, permissions, publicKeyPem: pem(pair), expiresAt };
+  assert.equal((await admin('keys', registration, '')).status, 401);
+  assert.equal((await admin('keys', { ...registration, accountId: other })).status, 400);
+  assert.equal((await admin('keys', { ...registration, permissions: ['admin'] })).status, 400);
+  const provision = await admin('keys', registration);
+  assert.equal(provision.status, 201);
+  assert.deepEqual((await provision.json()).service.permissions, permissions);
+  const proof = crypto.generateKeyPairSync('ed25519');
+  const c = await (await admin('challenge', { accountId, keyId, scopes, expiresAt, publicKeyPem: pem(proof) })).json();
+  const deviceToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(deviceToken).digest('hex');
+  const { deviceId, challenge } = c;
+  const signature = crypto.sign(null, Buffer.from(JSON.stringify(['FX1-DEVICE-V1', challenge, accountId,
+    deviceId, scopes, c.expiresAt, tokenHash])), proof.privateKey).toString('base64url');
+  const enrollment = { keyId, accountId, challenge, signature, tokenHash };
+  assert.equal((await admin('enroll', enrollment)).status, 201);
+  assert.equal((await admin('enroll', enrollment)).status, 403);
+  assert.equal(devices.get(deviceId)?.hash, tokenHash);
+  const sessionRef = 'a'.repeat(24);
+  const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId: 'pc', rememberedDeviceId: null };
+  const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
+  const version = 'FX1-OWNER-SESSION-V1';
+  function request(route: string, data?: object, scope?: string, changes = {}, bad = false) {
+    const method = data ? 'POST' : 'GET';
+    const originalUrl = base + route;
+    const rawBody = data && Buffer.from(JSON.stringify(data));
+    const { headers } = signedRequest({ method, originalUrl, rawBody, privateKey: pair.privateKey });
+    if (scope) {
+      const issuedAt = Math.floor(Date.now()/1000);
+      const claims = { version, serviceId: 'white-hacker', keyId, sessionRef, accountId, deviceId, scopes: [scope],
+        requestNonce: headers['x-fx1-nonce'], issuedAt, expiresAt: issuedAt + 60, jti: crypto.randomUUID().replaceAll('-', ''), ...changes };
+      const canonical = Object.values(claims).map(v => String(v));
+      headers['x-fx1-owner-assertion'] = Buffer.from(JSON.stringify(claims)).toString('base64url') + '.' +
+        crypto.sign(null, Buffer.from(JSON.stringify(canonical)), bad ? proof.privateKey : pair.privateKey).toString('base64url');
+    }
+    return () => fetch(url + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
+  }
+  const brain = (changes = {}) => request('brain/query', body, 'brain:query', changes)();
+  assert.equal((await brain()).status, 403);
+  assert.equal((await admin('grant', grant)).status, 201);
+  assert.equal((await request('auth/verify', undefined, 'brain:query')()).status, 200);
+  assert.equal((await request('brain/query', body)()).status, 403);
+  for (const changes of [{ accountId: other }, { audience: 'other' }, { sessionRef: 'b'.repeat(24) },
+    { requestNonce: 'wrong' }, { issuedAt: 1, expiresAt: 61 }, { deviceId: crypto.randomUUID() }]) {
+    assert.equal((await brain(changes)).status, 403);
+  }
+  assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
+  assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
+  assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
+  const status = (targetDeviceId: string) => request('devices/capabilities',
+    { ...body, targetDeviceId }, 'devices:read')();
+  assert.equal((await (await status(deviceId)).json()).status, 'not_configured');
+  assert.equal((await (await status(crypto.randomUUID())).json()).status, 'requires_enrollment');
+  assert.equal((await request('devices/capabilities', { ...body, accountId: other }, 'devices:read')()).status, 403);
+  assert.equal((await request('devices/capabilities', body, 'brain:query')()).status, 403);
+
+  // Opt in with an installed WHITE HACKER checkout; never substitute a local copy of its parsers.
+  const peer = process.env.WHITE_HACKER_CHECKOUT;
+  const peerTest = { skip: !peer && 'set WHITE_HACKER_CHECKOUT to run cross-repository verification' };
+  const moduleUrl = (name: string) => pathToFileURL(path.resolve(peer!, 'lib', name)).href;
+  const peerEnv = (id: string, token: string) => ({
+    NODE_ENV: 'development', SHADOWCORE_ORIGIN: url, SHADOWCORE_ALLOW_INSECURE_LOCAL_DEV: 'true',
+    SHADOWCORE_SERVICE_KEY_ID: keyId,
+    SHADOWCORE_SERVICE_PRIVATE_KEY: pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+    FX1_ACCOUNT_ID: accountId, FX1_DEVICE_ID: id, FX1_DEVICE_TOKEN: token,
+  });
+  await t.test('WHITE HACKER parses both signed routes and rejects swapped responses',
+    peerTest, async () => {
+      const client = await import(moduleUrl('shadowcore-client.ts'));
+      const { parseDeviceCapabilities } = await import(moduleUrl('shadowcore-device.ts'));
+      const env = peerEnv(deviceId, deviceToken);
+      const nonce = crypto.randomBytes(32).toString('base64url');
+      const probe = () => client.fetchShadowcoreCapabilities({ env, nonceFactory: () => nonce });
+      assert.equal((await probe()).state, 'verified');
+      assert.equal((await probe()).state, 'authentication_failed');
+      const engine = await client.fetchShadowcoreCapabilities({ env });
+      assert.equal(engine.state, 'verified');
+      assert.equal(engine.engine, 'SHADOWCORE');
+      assert.equal(engine.apiVersion, 'v1');
+      assert.deepEqual(engine.conversation, { endpoint: base + 'brain/query', streaming: false });
+      assert.deepEqual(engine.providers, ['deterministic']);
+      assert.ok(engine.reasoning.includes('deterministic-fallback'));
+      assert.deepEqual(engine.memory, ['account-scoped-approved-knowledge']);
+      assert.ok(engine.unavailable.includes('vision-api'));
+      const device = await client.fetchShadowcoreDeviceCapabilities({ env,
+        ownerSession: { sessionReference: sessionRef, accountId, deviceId } });
+      assert.equal(device.state, 'response');
+      assert.equal(device.payload.status, 'not_configured');
+      const engineResponse = await request('capabilities')();
+      assert.equal(engineResponse.status, 200);
+      assert.equal(parseDeviceCapabilities(await engineResponse.json()), null);
+      const deviceResponse = await status(deviceId);
+      assert.equal(deviceResponse.status, 200);
+      const swapped = await client.fetchShadowcoreCapabilities({ env, fetcher: async () => deviceResponse });
+      assert.equal(swapped.state, 'rejected');
+    });
+
+  async function enroll(platform: string, replaces?: string) {
+    const devicePair = crypto.generateKeyPairSync('ed25519');
+    const profile = { platform, declared: ['camera', 'tv-control'] };
+    const scopes = ['devices:read'];
+    const response = await admin('challenge', { accountId, keyId, profile, replaces, scopes,
+      expiresAt, publicKeyPem: pem(devicePair) });
+    assert.equal(response.status, 201);
+    const c = await response.json();
+    const token = crypto.randomBytes(32).toString('base64url');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    const payload = ['FX1-DEVICE-V2', c.challenge, accountId, c.deviceId, scopes, c.expiresAt,
+      hash, platform, profile.declared, replaces ?? null];
+    const signature = crypto.sign(null, Buffer.from(JSON.stringify(payload)), devicePair.privateKey).toString('base64url');
+    const input = { keyId, accountId, challenge: c.challenge, signature, tokenHash: hash };
+    assert.equal((await admin('enroll', { ...input, tokenHash: '0'.repeat(64) })).status, 403);
+    assert.equal((await admin('enroll', input)).status, 201);
+    return { deviceId: c.deviceId, deviceToken: token };
+  }
+
+  for (const platform of ['windows', 'kali-wsl2', 'iphone', 'itel-android', 'samsung-ue37d6500']) {
+    await t.test(platform, async () => {
+      const enrolled = await enroll(platform);
+      const identity = { deviceId: enrolled.deviceId, sessionRef: crypto.randomBytes(12).toString('hex') };
+      assert.equal((await (await status(enrolled.deviceId)).json()).status, 'requires_owner_approval');
+      assert.equal((await admin('grant', { ...grant, ...identity })).status, 403);
+      assert.equal((await admin('grant', { ...grant, ...identity, scopes: ['devices:read'] })).status, 201);
+      const check = (overrides = {}) => request('devices/capabilities',
+        { accountId, ...enrolled, ...overrides }, 'devices:read', identity)();
+      assert.equal((await check({ deviceToken })).status, 401);
+      assert.equal((await request('brain/query', { ...body, ...enrolled }, 'brain:query', identity)()).status, 403);
+      const info = await (await check()).json();
+      assert.equal(info.status, 'available');
+      assert.equal(info.platform, platform);
+      assert.ok(info.lastSeenAt);
+      assert.equal(info.capabilities.camera, 'unsupported_hardware_or_api');
+      assert.equal(info.capabilities.speaker, 'not_configured');
+      assert.ok(!Object.values(info.capabilities).includes('available'));
+      devices.get(enrolled.deviceId)!.last_seen_at = new Date(0);
+      assert.equal((await (await status(enrolled.deviceId)).json()).status, 'unavailable');
+      const replacement = await enroll(platform, enrolled.deviceId);
+      assert.notEqual(replacement.deviceId, enrolled.deviceId);
+      assert.ok(devices.get(enrolled.deviceId)!.revoked_at);
+      assert.equal((await check()).status, 403);
+      assert.equal((await (await status(replacement.deviceId)).json()).status, 'requires_owner_approval');
+    });
+  }
+  assert.ok(readAuditLogs().some(e => e.action === 'device:capabilities' && e.outcome === 'success'));
+  const { updateState } = await import('./store.ts');
+  updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.now() - 1; });
+  assert.equal((await brain()).status, 403);
+  updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.parse(expiresAt); });
+  const once = request('brain/query', body, 'brain:query');
+  assert.equal((await once()).status, 200);
+  assert.equal((await once()).status, 401);
+  revoked = true;
+  assert.equal((await brain()).status, 401);
+  const record = { version, accountId, sessionRef, subjectType: 'owner_session', deviceId: null,
+    idempotencyKey: 'owner-session:' + sessionRef, reason: 'owner_session_revoked', revokedAt: new Date().toISOString() };
+  const deliver = (overrides = {}) => request('owner/session/revocations', { ...record, ...overrides })();
+  assert.equal((await deliver({ accountId: other })).status, 403);
+  assert.equal((await deliver({ sessionRef: null })).status, 400);
+  const failWrite = t.mock.method(fs, 'fsyncSync', () => { throw new Error('fixture disk unavailable'); });
+  assert.equal((await deliver()).status, 503);
+  failWrite.mock.restore();
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 0);
+  const accepted = await (await deliver()).json();
+  assert.equal(accepted.outcome, 'accepted');
+  assert.deepEqual(await (await deliver()).json(), { outcome: 'duplicate', acceptedAt: accepted.acceptedAt });
+  assert.equal((await deliver({ reason: 'changed' })).status, 409);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 1);
+  assert.equal((await brain()).status, 403);
+  assert.equal((await admin('grant', grant)).status, 403);
+  const second = 'c'.repeat(24);
+  assert.equal((await admin('grant', { ...grant, sessionRef: second })).status, 201);
+  assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 200);
+  const pc = { subjectType: 'device', sessionRef: null, deviceId: 'pc', idempotencyKey: 'device:pc' };
+  assert.equal((await deliver(pc)).status, 200);
+  assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 403);
+  assert.equal(loadState().serviceIntegrations[0].heart!.devices[0].deviceId, deviceId);
+  assert.equal(writes, 1);
+  assert.ok(readAuditLogs().some(e => e.action === 'heart:brain:query' && e.outcome === 'denied'));
+  assert.ok(!JSON.stringify([loadState(), readAuditLogs()]).includes(deviceToken));
+  await t.test('WHITE HACKER V2 owner grant and revocation during BRAIN execution', peerTest, async () => {
+    const client = await import(moduleUrl('shadowcore-client.ts'));
+    const { signDeviceEnrollmentV2 } = await import(moduleUrl('shadowcore-device.ts'));
+    const config = await import(moduleUrl('shadowcore-config.ts'));
+    assert.deepEqual([...config.SHADOWCORE_MANDATORY_PERMISSIONS, ...config.DEFAULT_REQUESTED_PERMISSIONS], permissions);
+
+    revoked = false;
+    const keys = crypto.generateKeyPairSync('ed25519');
+    const token = crypto.randomBytes(32).toString('base64url');
+    const response = await admin('challenge', {
+      accountId, keyId, scopes, expiresAt, publicKeyPem: pem(keys),
+      profile: { platform: 'windows', declared: ['speaker', 'camera'] },
+    });
+    assert.equal(response.status, 201);
+    const challenge = await response.json();
+    const signed = signDeviceEnrollmentV2(challenge, {
+      accountId, keyId, deviceKey: keys.privateKey, servicePublicKey: pair.publicKey, deviceToken: token,
+    });
+    assert.ok(signed);
+    assert.equal((await admin('enroll', { ...signed, tokenHash: '0'.repeat(64) })).status, 403);
+    assert.equal((await admin('enroll', signed)).status, 201);
+    assert.equal((await admin('enroll', signed)).status, 403);
+
+    const sessionReference = crypto.randomBytes(12).toString('hex');
+    const ownerSession = { accountId, deviceId: challenge.deviceId, sessionReference };
+    const env = peerEnv(challenge.deviceId, token);
+    const options = { env, ownerSession };
+    const checkDevice = () => client.fetchShadowcoreDeviceCapabilities(options);
+    assert.equal((await checkDevice()).state, 'permission_denied');
+    const approval = { ...grant, deviceId: challenge.deviceId, sessionRef: sessionReference, workstationId: 'peer' };
+    assert.equal((await admin('grant', { ...approval, accountId: other })).status, 403);
+    assert.equal((await admin('grant', approval)).status, 201);
+    const verified = await client.verifyShadowcoreHeartAuthorization('brain:query', options);
+    assert.equal(verified.state, 'verified');
+    assert.deepEqual(verified.permissions, permissions);
+    const health = await checkDevice();
+    assert.equal(health.state, 'response');
+    assert.equal(health.payload.status, 'available');
+    assert.equal(health.payload.capabilities.camera, 'unsupported_hardware_or_api');
+
+    const credential = { accountId, deviceId: challenge.deviceId, deviceToken: token };
+    const read = await client.callShadowcoreLearning('learning/read', credential, options);
+    assert.equal(read.state, 'response');
+    const query = (id = accountId) => client.callShadowcoreLearning('brain/query',
+      { ...credential, accountId: id, prompt: 'local check', requestId: crypto.randomUUID() }, options);
+    const before = writes;
+    assert.equal((await query(other)).state, 'permission_denied');
+    assert.equal((await query()).state, 'response');
+    assert.equal(writes, before + 1);
+
+    const event = { ...record, sessionRef: sessionReference, idempotencyKey: 'owner-session:' + sessionReference,
+      revokedAt: new Date().toISOString() };
+    const send = (id = accountId) => client.callShadowcoreOwnerRevocation({ ...event, accountId: id }, { env });
+    assert.equal((await send(other)).state, 'permission_denied');
+    let receipt: { outcome: string; acceptedAt: string } | undefined;
+    // Revoke over HTTP after the provider starts but before its answer is returned.
+    duringInference = async () => {
+      const result = await send();
+      if (result.state === 'response') receipt = result.payload;
+    };
+    try {
+      assert.equal((await query()).state, 'permission_denied');
+    } finally {
+      duringInference = undefined;
+    }
+    assert.equal(receipt?.outcome, 'accepted');
+    assert.equal(writes, before + 1);
+    const duplicate = await send();
+    assert.equal(duplicate.state, 'response');
+    assert.deepEqual(duplicate.payload, { outcome: 'duplicate', acceptedAt: receipt!.acceptedAt });
+    assert.equal((await checkDevice()).state, 'permission_denied');
+    const audit = readAuditLogs().filter(e => e.serviceKeyId === keyId);
+    assert.ok(audit.some(e => e.action === 'heart:brain:query' && e.detail === 'Owner grant no longer valid.'));
+    assert.ok(audit.some(e => e.action === 'owner:session:revoke' && e.detail === 'owner_session: duplicate'));
+    assert.ok(!JSON.stringify(audit).includes(token));
+  });
+
+  const rotated = crypto.generateKeyPairSync('ed25519');
+  const rotation = { ...registration, keyId: 'replacement', permissions: ['service:verify'], publicKeyPem: pem(rotated) };
+  assert.equal((await admin('keys', rotation)).status, 201);
+  const signed = signedRequest({ keyId: rotation.keyId, privateKey: rotated.privateKey });
+  assert.equal((await fetch(url + base + 'auth/verify', { headers: signed.headers })).status, 200);
+  const route = base + 'owner/session/revocations';
+  const rawBody = Buffer.from(JSON.stringify(record));
+  const limited = signedRequest({ keyId: rotation.keyId, privateKey: rotated.privateKey, method: 'POST', originalUrl: route, rawBody });
+  assert.equal((await fetch(url + route, { method: 'POST', headers: { ...limited.headers, 'Content-Type': 'application/json' }, body: rawBody })).status, 403);
+  assert.ok(revokeWhiteHackerKey(keyId, actor));
+  assert.equal((await deliver()).status, 401);
+});
