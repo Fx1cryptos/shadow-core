@@ -1,0 +1,128 @@
+import type { createApplicationWork } from './applicationWork.ts';
+import { provisionWhiteHackerKey } from './serviceAuth.ts';
+import crypto from 'node:crypto';
+import type { Express, Response } from 'express';
+import { requireAuth, type AuthenticatedRequest } from './security.ts';
+import { appendAuditLog, updateState, type ServicePermission } from './store.ts';
+import { accountOwner, device, revoked, session, validScopes, workstation, type Challenge, type Grant } from './ownerPolicy.ts';
+import { activeKey } from './ownerHeart.ts';
+import { withAccountTransaction } from './neonStore.ts';
+import type { AccountTransactionRunner } from './learning.ts';
+
+function audit(req: AuthenticatedRequest, allowed: boolean) {
+  appendAuditLog({ actor: req.operator!.username, role: 'admin', actorType: 'human',
+    initiatedByOperatorId: req.operator!.id, action: 'heart:' + req.path.split('/').pop(),
+    outcome: allowed ? 'allowed' : 'denied', detail: 'Owner approval decision.' });
+}
+
+export function registerOwnerApprovals(app: Express, track: ReturnType<typeof createApplicationWork>['track'],
+  transaction: AccountTransactionRunner = withAccountTransaction) {
+  app.post(
+    '/api/settings/service-integrations/white-hacker/keys',
+    requireAuth(['admin']),
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const result = provisionWhiteHackerKey({
+          permissions: req.body?.permissions,
+          accountId: req.body?.accountId,
+          keyId: req.body?.keyId,
+          publicKeyPem: req.body?.publicKeyPem,
+          expiresAt: req.body?.expiresAt,
+          actor: req.operator!,
+        });
+        if (!result.ok) {
+          const status = result.reason === 'invalid' ? 400 : 409;
+          res.status(status).json({
+            error: result.reason === 'invalid'
+              ? 'A valid Ed25519 public key, key ID, and future expiration are required.'
+              : 'The service identity or key ID cannot be provisioned.',
+          });
+          return;
+        }
+        res.status(201).json({
+          service: { id: result.service.id, status: result.service.status, permissions: result.service.keys.find(k => k.id === result.key.id)!.permissions },
+          key: result.key,
+        });
+      } catch {
+        res.status(503).json({ error: 'Service credential storage is unavailable.' });
+      }
+    }
+  );
+
+  const root = '/api/settings/service-integrations/white-hacker/';
+  for (const operation of ['challenge', 'enroll', 'grant']) {
+    app.post(root + operation, requireAuth(['admin']), track(async (req: AuthenticatedRequest, res: Response) => {
+      res.set('Cache-Control', 'no-store');
+      const deny = () => {
+        audit(req, false);
+        res.status(403).json({ error: 'Approval denied.' });
+      };
+      try {
+        const ownerId = req.operator!.id;
+        const { accountId, keyId, scopes, deviceId, sessionRef, workstationId, rememberedDeviceId,
+          publicKeyPem, challenge, signature, tokenHash } = req.body ?? {};
+        const active = activeKey(keyId, accountId, 'service:verify');
+        if (!accountOwner(accountId, ownerId) || !active || active.key.ownerId !== ownerId) return deny();
+        const { heart, key } = active;
+        const now = Date.now();
+        if (operation === 'enroll') {
+          const c = heart.challenges.find(x => x.challenge === challenge && x.keyId === keyId && x.ownerId === ownerId &&
+            x.accountId === accountId && x.deadline > now && x.expiresAt > now);
+          if (!c || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature) ||
+            typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash) ||
+            !crypto.verify(null, Buffer.from(JSON.stringify(['FX1-DEVICE-V1', challenge, accountId,
+              c.deviceId, c.scopes, c.expiresAt, tokenHash])), c.publicKeyPem, Buffer.from(signature, 'base64url'))) return deny();
+          // Consume before awaiting SQL. Failed requests need a new challenge. Never upsert.
+          updateState(draft => {
+            const h = draft.serviceIntegrations[0].heart!;
+            h.challenges = h.challenges.filter(x => x.challenge !== challenge);
+          });
+          await transaction(accountId, async client => {
+            await client.query(`INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
+              VALUES ($1, $2, 'WHITE HACKER', $3)`, [accountId, c.deviceId, tokenHash]);
+          });
+          updateState(draft => draft.serviceIntegrations[0].heart!.devices.push({
+            accountId, ownerId, deviceId: c.deviceId, scopes: c.scopes, expiresAt: c.expiresAt,
+          }));
+          audit(req, true);
+          res.status(201).json({ deviceId: c.deviceId, expiresAt: c.expiresAt });
+          return;
+        }
+        const expiresAt = Date.parse(req.body.expiresAt);
+        if (!validScopes(scopes) || !scopes.every((p: ServicePermission) => activeKey(keyId, accountId, p)) ||
+          !(expiresAt > now && expiresAt <= Date.parse(key.expiresAt))) return deny();
+        if (operation === 'challenge') {
+          if (typeof publicKeyPem !== 'string' || !/^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/]{59}=\n-----END PUBLIC KEY-----\n?$/.test(publicKeyPem)) return deny();
+          let pub;
+          try { pub = crypto.createPublicKey(publicKeyPem); } catch { return deny(); }
+          if (pub.asymmetricKeyType !== 'ed25519' || key.publicKeyPem.trim() === publicKeyPem.trim()) return deny();
+          const c: Challenge = { keyId, accountId, ownerId, scopes, expiresAt, publicKeyPem,
+            challenge: crypto.randomUUID(), deadline: now + 300000, deviceId: crypto.randomUUID() };
+          updateState(draft => {
+            const h = draft.serviceIntegrations[0].heart!;
+            h.challenges = h.challenges.filter(x => x.deadline > now);
+            h.challenges.push(c);
+          });
+          audit(req, true);
+          res.status(201).json(c);
+          return;
+        }
+        const enrolled = heart.devices.find(d => d.deviceId === deviceId && d.accountId === accountId &&
+          d.ownerId === ownerId && d.expiresAt >= expiresAt && scopes.every(p => d.scopes.includes(p)));
+        if (!enrolled || !session(sessionRef) || !device(deviceId) || !workstation(workstationId) ||
+          !(rememberedDeviceId === null || workstation(rememberedDeviceId))) return deny();
+        const grant: Grant = { accountId, ownerId, keyId, deviceId, scopes, sessionRef,
+          workstationId, rememberedDeviceId, expiresAt, approvedAt: now };
+        if (revoked(heart, grant) || heart.grants.some(g => g.accountId === accountId &&
+          g.sessionRef === sessionRef && (g.keyId === keyId || g.ownerId !== ownerId ||
+            g.deviceId !== deviceId || g.workstationId !== workstationId ||
+            g.rememberedDeviceId !== rememberedDeviceId || g.expiresAt <= now))) return deny();
+        audit(req, true);
+        updateState(draft => draft.serviceIntegrations[0].heart!.grants.push(grant));
+        res.status(201).json({ approved: true, expiresAt });
+      } catch {
+        res.status(503).json({ error: 'Approval unavailable.' });
+      }
+    }));
+  }
+}

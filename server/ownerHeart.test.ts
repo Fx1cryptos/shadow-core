@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import express from 'express';
+import type { PoolClient } from 'pg';
+import type { AccountTransactionRunner } from './learning.ts';
+import type { AuthenticatedServiceRequest } from './serviceAuth.ts';
+import { signedRequest } from './testSupport/signedRequest.ts';
+
+test('signed owner workflow: independent approval, MIND, BRAIN and durable denial', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heart-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const accountId = 'fx1_' + 'a'.repeat(64);
+  const other = 'fx1_' + 'b'.repeat(64);
+  process.env.FX1_DATA_DIR = dir;
+  process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [accountId]: 'env-admin' });
+  process.env.FX1_ADMIN_PASSCODE = crypto.randomUUID();
+  const { registerOwnerApprovals } = await import('./ownerApproval.ts');
+  const { createApplicationWork } = await import('./applicationWork.ts');
+  const { receiveRevocation, requireHeart } = await import('./ownerHeart.ts');
+  const { requireServiceAuth, revokeWhiteHackerKey } = await import('./serviceAuth.ts');
+  const { signSessionToken } = await import('./security.ts');
+  const { loadState, readAuditLogs } = await import('./store.ts');
+  const { loadLearningSnapshot } = await import('./learning.ts');
+  const { registerWhiteHackerBrainRoute } = await import('./whiteHackerBrainRoute.ts');
+  const actor = { id: 'env-admin', username: 'admin', role: 'admin' as const, createdAt: new Date().toISOString() };
+  const bearer = 'Bearer ' + signSessionToken(actor).token;
+  const app = express();
+  app.use(express.json({ verify(req, _, buf) { (req as AuthenticatedServiceRequest).rawBody = buf; } }));
+  let binding: unknown[] = [];
+  let writes = 0;
+  let revoked = false;
+  const transaction: AccountTransactionRunner = async (id, operation) => {
+    assert.equal(id, accountId);
+    return operation({ query: async (sql: string, values: unknown[]) => {
+      if (sql.includes('INSERT INTO fx1_devices')) binding = values;
+      if (sql.includes('UPDATE fx1_devices')) {
+        return { rowCount: !revoked && JSON.stringify(values) === JSON.stringify(binding) ? 1 : 0 };
+      }
+      if (sql.includes('INSERT INTO fx1_brain_interactions')) writes++;
+      return { rows: [] };
+    } } as unknown as PoolClient);
+  };
+  registerOwnerApprovals(app, createApplicationWork().track, transaction);
+  const base = '/api/integrations/white-hacker/v1/';
+  app.get(base + 'auth/verify', requireHeart('service:verify'), (_, res) => res.json({ authenticated: true }));
+  app.post(base + 'learning/read', requireHeart('learning:read'), async (req: AuthenticatedServiceRequest, res) => {
+    res.json(await loadLearningSnapshot({ ...req.body, recheck: req.recheckOwner }, transaction));
+  });
+  app.post(base + 'owner/session/revocations', requireServiceAuth('owner:session:revoke'), receiveRevocation);
+  registerWhiteHackerBrainRoute(app, {
+    runAccountTransaction: transaction, checkInternetConnectivity: async () => false,
+    queryBrain: async () => ({ id: 'fixture', role: 'brain', content: 'fixture', createdAt: actor.createdAt }),
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { server.close(); });
+  await new Promise(resolve => server.once('listening', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = 'http://127.0.0.1:' + addr.port;
+  const admin = (route: string, body: object, authorization = bearer) =>
+    fetch(url + '/api/settings/service-integrations/white-hacker/' + route, {
+      method: 'POST', headers: { authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const keyId = 'key-current';
+  const expiresAt = new Date(Date.now() + 3600000).toISOString();
+  const scopes = ['brain:query', 'learning:read'];
+  const permissions = ['service:verify', 'service:status:read', ...scopes, 'owner:session:revoke'];
+  const registration = { keyId, accountId, permissions, publicKeyPem: pem(pair), expiresAt };
+  assert.equal((await admin('keys', registration, '')).status, 401);
+  assert.equal((await admin('keys', { ...registration, accountId: other })).status, 400);
+  assert.equal((await admin('keys', { ...registration, permissions: ['admin'] })).status, 400);
+  const provision = await admin('keys', registration);
+  assert.equal(provision.status, 201);
+  assert.deepEqual((await provision.json()).service.permissions, permissions);
+  const proof = crypto.generateKeyPairSync('ed25519');
+  const c = await (await admin('challenge', { accountId, keyId, scopes, expiresAt, publicKeyPem: pem(proof) })).json();
+  const deviceToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(deviceToken).digest('hex');
+  const { deviceId, challenge } = c;
+  const signature = crypto.sign(null, Buffer.from(JSON.stringify(['FX1-DEVICE-V1', challenge, accountId,
+    deviceId, scopes, c.expiresAt, tokenHash])), proof.privateKey).toString('base64url');
+  const enrollment = { keyId, accountId, challenge, signature, tokenHash };
+  assert.equal((await admin('enroll', enrollment)).status, 201);
+  assert.equal((await admin('enroll', enrollment)).status, 403);
+  assert.deepEqual(binding, [accountId, deviceId, tokenHash]);
+  const sessionRef = 'a'.repeat(24);
+  const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId: 'pc', rememberedDeviceId: null };
+  const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
+  const version = 'FX1-OWNER-SESSION-V1';
+  function request(route: string, data?: object, scope?: string, changes = {}, bad = false) {
+    const method = data ? 'POST' : 'GET';
+    const originalUrl = base + route;
+    const rawBody = data && Buffer.from(JSON.stringify(data));
+    const { headers } = signedRequest({ method, originalUrl, rawBody, privateKey: pair.privateKey });
+    if (scope) {
+      const issuedAt = Math.floor(Date.now()/1000);
+      const claims = { version, serviceId: 'white-hacker', keyId, sessionRef, accountId, deviceId, scopes: [scope],
+        requestNonce: headers['x-fx1-nonce'], issuedAt, expiresAt: issuedAt + 60, jti: crypto.randomUUID().replaceAll('-', ''), ...changes };
+      const canonical = Object.values(claims).map(v => String(v));
+      headers['x-fx1-owner-assertion'] = Buffer.from(JSON.stringify(claims)).toString('base64url') + '.' +
+        crypto.sign(null, Buffer.from(JSON.stringify(canonical)), bad ? proof.privateKey : pair.privateKey).toString('base64url');
+    }
+    return () => fetch(url + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
+  }
+  const brain = (changes = {}) => request('brain/query', body, 'brain:query', changes)();
+  assert.equal((await brain()).status, 403);
+  assert.equal((await admin('grant', grant)).status, 201);
+  assert.equal((await request('auth/verify', undefined, 'brain:query')()).status, 200);
+  assert.equal((await request('brain/query', body)()).status, 403);
+  for (const changes of [{ accountId: other }, { audience: 'other' }, { sessionRef: 'b'.repeat(24) },
+    { requestNonce: 'wrong' }, { issuedAt: 1, expiresAt: 61 }, { deviceId: crypto.randomUUID() }]) {
+    assert.equal((await brain(changes)).status, 403);
+  }
+  assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
+  assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
+  assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
+  const once = request('brain/query', body, 'brain:query');
+  assert.equal((await once()).status, 200);
+  assert.equal((await once()).status, 401);
+  revoked = true;
+  assert.equal((await brain()).status, 401);
+  const record = { version, accountId, sessionRef, subjectType: 'owner_session', deviceId: null,
+    idempotencyKey: 'owner-session:' + sessionRef, reason: 'owner_session_revoked', revokedAt: new Date().toISOString() };
+  const deliver = (overrides = {}) => request('owner/session/revocations', { ...record, ...overrides })();
+  assert.equal((await deliver({ accountId: other })).status, 403);
+  assert.equal((await deliver({ sessionRef: null })).status, 400);
+  const failWrite = t.mock.method(fs, 'fsyncSync', () => { throw new Error('fixture disk unavailable'); });
+  assert.equal((await deliver()).status, 503);
+  failWrite.mock.restore();
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 0);
+  const accepted = await (await deliver()).json();
+  assert.equal(accepted.outcome, 'accepted');
+  assert.deepEqual(await (await deliver()).json(), { outcome: 'duplicate', acceptedAt: accepted.acceptedAt });
+  assert.equal((await deliver({ reason: 'changed' })).status, 409);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 1);
+  assert.equal((await brain()).status, 403);
+  assert.equal((await admin('grant', grant)).status, 403);
+  const second = 'c'.repeat(24);
+  assert.equal((await admin('grant', { ...grant, sessionRef: second })).status, 201);
+  assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 200);
+  const pc = { subjectType: 'device', sessionRef: null, deviceId: 'pc', idempotencyKey: 'device:pc' };
+  assert.equal((await deliver(pc)).status, 200);
+  assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 403);
+  assert.equal(loadState().serviceIntegrations[0].heart!.devices[0].deviceId, deviceId);
+  assert.equal(writes, 1);
+  assert.ok(readAuditLogs().some(e => e.action === 'heart:brain:query' && e.outcome === 'denied'));
+  assert.ok(!JSON.stringify([loadState(), readAuditLogs()]).includes(deviceToken));
+  const rotated = crypto.generateKeyPairSync('ed25519');
+  const rotation = { ...registration, keyId: 'replacement', permissions: ['service:verify'], publicKeyPem: pem(rotated) };
+  assert.equal((await admin('keys', rotation)).status, 201);
+  const signed = signedRequest({ keyId: rotation.keyId, privateKey: rotated.privateKey });
+  assert.equal((await fetch(url + base + 'auth/verify', { headers: signed.headers })).status, 200);
+  const route = base + 'owner/session/revocations';
+  const rawBody = Buffer.from(JSON.stringify(record));
+  const limited = signedRequest({ keyId: rotation.keyId, privateKey: rotated.privateKey, method: 'POST', originalUrl: route, rawBody });
+  assert.equal((await fetch(url + route, { method: 'POST', headers: { ...limited.headers, 'Content-Type': 'application/json' }, body: rawBody })).status, 403);
+  assert.ok(revokeWhiteHackerKey(keyId, actor));
+  assert.equal((await deliver()).status, 401);
+});

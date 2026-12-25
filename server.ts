@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
+import { registerOwnerApprovals } from './server/ownerApproval.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -105,7 +107,6 @@ import {
   type WorkerAuthenticatedRequest,
 } from './server/workers.ts';
 import {
-  provisionWhiteHackerKey,
   requireServiceAuth,
   revokeWhiteHackerKey,
   revokeWhiteHackerService,
@@ -122,8 +123,9 @@ function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknow
     : {};
 }
 
-function serviceDeviceCredential(body: Record<string, unknown>): DeviceCredential {
+function serviceDeviceCredential(body: Record<string, unknown>, req: AuthenticatedServiceRequest): DeviceCredential {
   return {
+    recheck: req.recheckOwner,
     accountId: typeof body.accountId === 'string' ? body.accountId : '',
     deviceId: typeof body.deviceId === 'string' ? body.deviceId : '',
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : '',
@@ -328,7 +330,7 @@ async function startServer() {
 
   app.get(
     '/api/integrations/white-hacker/v1/auth/verify',
-    requireServiceAuth('service:verify'),
+    requireHeart('service:verify'),
     (req: AuthenticatedServiceRequest, res) => {
       res.json({
         authenticated: true,
@@ -366,10 +368,10 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/read',
-    requireServiceAuth('learning:read'),
+    requireHeart('learning:read'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
+      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
     })
   );
 
@@ -388,11 +390,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/revoke',
-    requireServiceAuth('devices:manage'),
+    requireHeart('devices:manage'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, async () => {
-        await revokeDevice(serviceDeviceCredential(body), stringField(body, 'targetDeviceId'));
+        await revokeDevice(serviceDeviceCredential(body, req), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
     })
@@ -400,11 +402,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/lesson',
-    requireServiceAuth('learning:write'),
+    requireHeart('learning:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => createLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         createLearningInput(body, 'lesson'),
       ), 201);
     })
@@ -412,11 +414,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/observations',
-    requireServiceAuth('observations:write'),
+    requireHeart('observations:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => createLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         createLearningInput(body, 'observation'),
       ), 201);
     })
@@ -424,11 +426,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/feedback',
-    requireServiceAuth('feedback:write'),
+    requireHeart('feedback:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => submitFeedback({
-        credential: serviceDeviceCredential(body),
+        credential: serviceDeviceCredential(body, req),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
         ...(typeof body.correction === 'object' && body.correction !== null && !Array.isArray(body.correction)
@@ -440,7 +442,7 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/review',
-    requireServiceAuth('learning:review'),
+    requireHeart('learning:review'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       if (body.decision !== 'approve' && body.decision !== 'reject') {
@@ -448,7 +450,7 @@ async function startServer() {
         return;
       }
       await respondLearning(res, () => reviewLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
       ));
@@ -456,36 +458,9 @@ async function startServer() {
   );
 
   registerWhiteHackerBrainRoute(app, { track });
-
-  app.post(
-    '/api/settings/service-integrations/white-hacker/keys',
-    requireAuth(['admin']),
-    (req: AuthenticatedRequest, res) => {
-      try {
-        const result = provisionWhiteHackerKey({
-          keyId: req.body?.keyId,
-          publicKeyPem: req.body?.publicKeyPem,
-          expiresAt: req.body?.expiresAt,
-          actor: req.operator!,
-        });
-        if (!result.ok) {
-          const status = result.reason === 'invalid' ? 400 : 409;
-          res.status(status).json({
-            error: result.reason === 'invalid'
-              ? 'A valid Ed25519 public key, key ID, and future expiration are required.'
-              : 'The service identity or key ID cannot be provisioned.',
-          });
-          return;
-        }
-        res.status(201).json({
-          service: { id: result.service.id, status: result.service.status, permissions: result.service.permissions },
-          key: result.key,
-        });
-      } catch {
-        res.status(503).json({ error: 'Service credential storage is unavailable.' });
-      }
-    }
-  );
+  registerOwnerApprovals(app, track);
+  app.post('/api/integrations/white-hacker/v1/owner/session/revocations',
+    requireServiceAuth('owner:session:revoke'), receiveRevocation);
 
   app.delete(
     '/api/settings/service-integrations/white-hacker/keys/:keyId',

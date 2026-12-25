@@ -10,11 +10,11 @@ export type LearningKind = 'lesson' | 'correction' | 'observation';
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
-  readonly status: 400 | 401 | 404 | 409 | 413;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413;
 
   constructor(
     message: string,
-    status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 403 | 404 | 409 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';
@@ -23,6 +23,7 @@ export class LearningRequestError extends Error {
 }
 
 export interface DeviceCredential {
+  recheck?: () => void;
   accountId: string;
   deviceId: string;
   deviceToken: string;
@@ -124,6 +125,7 @@ async function authenticateDevice(
   client: PoolClient,
   credential: DeviceCredential,
 ): Promise<void> {
+  credential.recheck?.();
   requireDeviceCredential(credential);
   const result = await client.query(
     `UPDATE fx1_devices
@@ -133,6 +135,7 @@ async function authenticateDevice(
      RETURNING device_id`,
     [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken)],
   );
+  credential.recheck?.();
   if (!result.rowCount) throw new LearningRequestError('Registered device is invalid or revoked.', 401);
 }
 

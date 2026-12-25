@@ -1,3 +1,4 @@
+import { validHeart } from './ownerPolicy.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -36,6 +37,8 @@ export interface StoredSession {
 }
 
 export interface ServicePublicKey {
+  accountId?: string;
+  ownerId?: string;
   id: string;
   publicKeyPem: string;
   createdAt: string;
@@ -54,11 +57,13 @@ export type ServicePermission =
   | 'feedback:write'
   | 'devices:read'
   | 'devices:manage'
+  | 'owner:session:revoke'
   | 'brain:query';
 
 const LEGACY_SERVICE_PERMISSIONS: ServicePermission[] = ['service:verify', 'service:status:read'];
 const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   ...LEGACY_SERVICE_PERMISSIONS,
+  'owner:session:revoke',
   'learning:read',
   'learning:write',
   'learning:review',
@@ -70,6 +75,7 @@ const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
 ];
 
 export interface ServiceIntegration {
+  heart?: import('./ownerPolicy.ts').HeartState;
   id: 'white-hacker';
   status: 'active' | 'revoked';
   permissions: ServicePermission[];
@@ -269,8 +275,12 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     )) return true;
     if ((service.status === 'revoked') !== (service.revokedAt !== undefined)) return true;
     const keys = service.keys as unknown[];
+    if (service.heart !== undefined && !validHeart(service.heart)) return true;
     return keys.some((entry) => {
       if (!isRecord(entry) || !isStringRecord(entry, ['id', 'publicKeyPem', 'createdAt', 'expiresAt'])) return true;
+      if ((entry.accountId !== undefined || entry.ownerId !== undefined) &&
+        (!service.heart || typeof entry.accountId !== 'string' || !/^fx1_[a-f0-9]{64}$/.test(entry.accountId) ||
+          typeof entry.ownerId !== 'string' || !entry.ownerId)) return true;
       const permissions = entry.permissions === undefined ? legacyServicePermissions : entry.permissions;
       return typeof entry.id !== 'string' ||
         !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(entry.id) ||

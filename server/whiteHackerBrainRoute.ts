@@ -11,11 +11,8 @@ import {
   type DeviceCredential,
 } from './learning.ts';
 import { checkInternetConnectivity } from './heart.ts';
-import {
-  requireServiceAuth,
-  type AuthenticatedServiceRequest,
-  type ServiceAuthTimingObserver,
-} from './serviceAuth.ts';
+import type { AuthenticatedServiceRequest, ServiceAuthTimingObserver } from './serviceAuth.ts';
+import { requireHeart } from './ownerHeart.ts';
 
 const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
 const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
@@ -70,6 +67,7 @@ export function registerWhiteHackerBrainRoute(
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
     const credential = serviceDeviceCredential(body);
+    credential.recheck = serviceRequest.recheckOwner;
     const prompt = stringField(body, 'prompt').trim();
     if (!prompt || prompt.length > 12_000) {
       res.status(400).json({ error: 'Prompt must contain between 1 and 12000 characters.' });
@@ -103,10 +101,12 @@ export function registerWhiteHackerBrainRoute(
     try {
       const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
       if (providerController.signal.aborted) return;
+      const internetConnected = await checkConnectivity(false);
+      credential.recheck?.();
       const result = await runBrain({
         prompt,
         preferredProvider,
-        internetConnected: await checkConnectivity(false),
+        internetConnected,
         operatorId: credential.accountId,
         accountId: credential.accountId,
         learningContext,
@@ -120,6 +120,7 @@ export function registerWhiteHackerBrainRoute(
         model: result.modelUsed || 'unknown',
         requestId,
       }, dependencies.runAccountTransaction);
+      credential.recheck?.();
       res.json({ interactionId, requestId, message: result });
     } catch (error) {
       if (!providerController.signal.aborted) sendBrainLearningError(res, error);
@@ -130,7 +131,7 @@ export function registerWhiteHackerBrainRoute(
   };
   app.post(
     BRAIN_PATH,
-    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
+    requireHeart('brain:query', dependencies.serviceAuthTimingObserver),
     dependencies.track ? dependencies.track(handleBrain) : handleBrain,
   );
 }
