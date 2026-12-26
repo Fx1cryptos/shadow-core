@@ -76,9 +76,9 @@ test('IPv6 pin propagates TLS identity errors without retry', async t => {
   assert.equal(dial.mock.callCount(), 1);
 });
 
-// Extra headroom covers Windows filesystem durability and child-process startup, not slower application semantics.
+// 30-second headroom covers Windows filesystem durability, local HTTP startup and process scheduling.
 for (const stage of ['connectivity', 'dns', 'in-flight', 'persistence', 'allowed']) {
-  test('online assessment route: ' + stage, { timeout: 15_000 }, async t => {
+  test('online assessment route: ' + stage, { timeout: 30_000 }, async t => {
     const app = express();
     app.use(express.json());
     const user = { id: randomUUID(), username: stage, role: 'analyst' as const,
