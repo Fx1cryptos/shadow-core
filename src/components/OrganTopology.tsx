@@ -104,7 +104,7 @@ export const OrganTopology: React.FC<OrganTopologyProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 id="living-architecture-heading" className="text-2xl font-semibold tracking-tight text-slate-100">
-            Living Intelligence System
+            AI Mind
           </h2>
           <p className="mt-1 text-sm text-slate-400">
             Real-time operational state reported directly by Heart telemetry, Breathing supervisor, and browser device permissions.

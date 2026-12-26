@@ -56,7 +56,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-              FX1 White Hacker
+              SHADOWCORE
             </h1>
             <p className="text-xs text-slate-400">
               {needsSetup

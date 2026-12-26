@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <title>SHADOWCORE</title>
   <rect width="512" height="512" rx="96" fill="#0B0F14"/>
   <rect x="28" y="28" width="456" height="456" rx="76" stroke="#1E293B" stroke-width="8"/>
   <path d="M256 96L396 156V258C396 346 336 412 256 436C176 412 116 346 116 258V156L256 96Z" fill="#121821" stroke="#10B981" stroke-width="14"/>

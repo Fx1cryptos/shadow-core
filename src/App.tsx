@@ -399,7 +399,7 @@ export default function App() {
             onClick={() => setActiveTab('command')}
             className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
           >
-            FX1 White Hacker
+            SHADOWCORE
           </button>
 
           {/* Zone 2: 5 concise single-line nav links */}

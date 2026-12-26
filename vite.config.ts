@@ -5,6 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+export const pwaIdentity = {
+  name: 'SHADOWCORE — AI Mind',
+  short_name: 'SHADOWCORE',
+  description: 'SHADOWCORE is the AI Mind and governed intelligence engine.',
+};
+
 export default defineConfig(() => {
   return {
     plugins: [
@@ -15,9 +21,7 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'FX1 White Hacker — Living Intelligence System',
-          short_name: 'FX1 Hacker',
-          description: 'Living, local-first cybersecurity command centre with Brain, Eyes, Ears, Heart, and Breathing.',
+          ...pwaIdentity,
           theme_color: '#0b0f14',
           background_color: '#0b0f14',
           display: 'standalone',
