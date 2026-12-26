@@ -370,7 +370,7 @@ export default function App() {
   if (!authStatus.loaded) {
     return (
       <div className="min-h-screen bg-[#0b0f14] flex items-center justify-center text-sm text-slate-400">
-        Initializing FX1 Heart...
+        Initializing SHADOWCORE Heart...
       </div>
     );
   }
