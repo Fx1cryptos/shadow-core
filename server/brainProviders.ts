@@ -81,7 +81,7 @@ function geminiClient(): GoogleGenAI | null {
   if (!key || key === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey: key,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { retryOptions: { attempts: 1 }, headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
@@ -107,7 +107,7 @@ function ollamaEndpoint(baseUrl: string): URL {
 
 function responseContent(provider: ProviderStatus['id'], payload: unknown): string {
   const record = parseJson(payload);
-  if (provider === 'openai' || provider === 'cerebras') {
+  if (provider === 'openai' || provider === 'cerebras' || provider === 'groq' || provider === 'openrouter') {
     const choices = record.choices;
     if (!Array.isArray(choices) || !choices.length) throw protocolFailure();
     const first = parseJson(choices[0]);
@@ -174,12 +174,15 @@ export async function requestBrainProvider(
     let endpoint: string | URL;
     let headers: Record<string, string>;
     let body: string;
-    if (provider.id === 'openai' || provider.id === 'cerebras') {
-      const key = provider.id === 'openai' ? process.env.OPENAI_API_KEY : process.env.CEREBRAS_API_KEY;
+    if (provider.id === 'openai' || provider.id === 'cerebras' || provider.id === 'groq' || provider.id === 'openrouter') {
+      const key = process.env[provider.id.toUpperCase() + '_API_KEY'];
       if (!key?.trim()) throw new BrainProviderError('unavailable');
-      endpoint = provider.id === 'openai'
-        ? 'https://api.openai.com/v1/chat/completions'
-        : 'https://api.cerebras.ai/v1/chat/completions';
+      endpoint = {
+        openai: 'https://api.openai.com/v1/chat/completions',
+        cerebras: 'https://api.cerebras.ai/v1/chat/completions',
+        groq: 'https://api.groq.com/openai/v1/chat/completions',
+        openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+      }[provider.id];
       headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
       body = JSON.stringify({
         model: provider.activeModel,

@@ -19,7 +19,13 @@ This is the proposed staging path. Browser adapter, WHITE HACKER client changes 
 
 ## Runtime inventory
 
-server.ts starts Express on 127.0.0.1. Minimal /livez and /readyz precede security headers, HTTPS enforcement, drain gate and raw JSON capture. The remaining routes cover operator setup/login/session, health, settings, operators and grants, scopes/assessments, camera sites, evidence/EYES, EAR consent, BRAIN, reports, queue/sync, worker heartbeat/jobs and audit. Keep these local, including all provisioning. Remote dispatch stays closed. Integration routes use signed service middleware; HEART adds independent owner and device checks. Errors are sanitized. Dev Vite or optional production dist SPA fallback comes last. See [runtime](runtime.md) for drain, restore and lock handling.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a25d59b287134d51c7fb433935aac640789d61266870332d87d81968a4521c87 -->
+
+Production exposes minimal probes and signed WHITE HACKER integration routes only. Local setup, login, provisioning, media and the SPA are development-only. Independent production bootstrap and grant administration are release blockers. See [production assessment](production.md) for the current contract, readiness and prerequisites.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Signed API
 
@@ -29,11 +35,17 @@ Base /api/integrations/white-hacker/v1/. See [HEART](OWNER_SESSION_HEART_CONTRAC
 
 <!-- coderabbit-ai-generated-section:v1:9d1827819c8366871679f31adfdacd87067361740593f2bae7d675097ab83c06 -->
 
-Both routes require signed POST application/json without query or extra fields. Send a fresh nonce and nonce-bound X-FX1-Owner-Assertion scoped devices:read, a matching service key, owner grant, account and active deployment credential. Use FX1-COMMAND-CENTRE-V1 and a new UUID per call. IDs correlate responses; they do not authorize a call or deduplicate retries. This replaces the unversioned PR #14 draft. Detailed health and audit records are intentionally excluded. Use signed GET capabilities for engine diagnostics.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4e3ccb28de83a9348d52963d7ee5ccf5345b8720f752a708b295e6c1c61f14d9 -->
+
+Both routes require signed POST application/json without query or extra fields. Send a fresh nonce and nonce-bound X-FX1-Owner-Assertion scoped devices:read, a matching service key, owner grant, account and active deployment credential. Use FX1-COMMAND-CENTRE-V1 and a new UUID per call. IDs correlate responses; they do not authorize a call or deduplicate retries. This explicit envelope is for target verification. Current PR #19 uses the URL-versioned caller-only contract instead; see [exact schemas and deployment gates](production.md). Do not interchange these responses. Use signed GET capabilities for engine diagnostics.
 
 - command-centre/status additionally requires service:status:read. Exact fields: version, requestId, accountId, deviceId, deviceToken. Response: version, echoed requestId, status (available if conversation storage ready, degraded otherwise), commands (only verify-device), checkedAt (UTC ISO). If the deployment cannot be authenticated, fail closed instead of returning a snapshot.
-- command-centre/commands requires version, commandId, command (verify-device), accountId, deviceId, deviceToken, targetDeviceId. The target is the WHITE HACKER workstation UUID bound to this session's independently approved HEART grant, never the SHADOWCORE enrollment UUID. Return version, echoed commandId and command, outcome (verified or rejected), verified boolean, fixed reason and checkedAt. An unmatched workstation returns rejected/false without disclosing registry membership. Revoked grants deny access. Verification proves the deployment credential and approved workstation association only; no physical connectivity, dispatch or BRAIN authority. Check verified and outcome even if the adapter reports accepted.
+- command-centre/commands requires version, commandId, command (verify-device), accountId, deviceId, deviceToken, targetDeviceId. The target is the WHITE HACKER workstation UUID bound to an independently approved, active grant under the same account, owner and key, with one unambiguous active enrollment, never the SHADOWCORE enrollment UUID. Return version, echoed commandId and command, outcome (verified or rejected), verified boolean, fixed reason and checkedAt. An unmatched workstation returns rejected/false without disclosing registry membership. Revoked grants deny access. Verification proves the deployment credential and approved workstation association only; no physical connectivity, dispatch or BRAIN authority. Check verified and outcome even if the adapter reports accepted.
 - Per authenticated service key with devices:read: status 30/min, commands 5/min, separate process-local fixed 60-second windows per route starting on first admission. Invalid owner assertions and malformed envelopes reaching this guard consume budget. Unauthenticated requests and service replays do not. Restart resets counters; keep one persistent Node process. Audit failure prevents success (503).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 - 400 invalid request, 401 invalid service/device or replay, 403 owner/scope denial, 426 HTTPS required, 429 back off per Retry-After, 5xx unavailable. Do not infer enrollment from denial. Suppress request bodies and authentication headers in logs.

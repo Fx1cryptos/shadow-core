@@ -18,7 +18,7 @@ import { appendAuditLog } from './store.ts';
 import { requireHeart } from './ownerHeart.ts';
 
 const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
-const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
+const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'groq', 'openrouter', 'ollama', 'deterministic'];
 
 export interface WhiteHackerBrainRouteDependencies {
   queryBrain?: typeof queryBrain;
@@ -113,6 +113,7 @@ export function registerWhiteHackerBrainRoute(
         prompt,
         preferredProvider,
         internetConnected,
+        assertWorkstationAccess: credential.recheck,
         operatorId: credential.accountId,
         accountId: credential.accountId,
         learningContext,

@@ -69,10 +69,10 @@ test('claim rejects revoked sessions, stale scope, unproven accounts and previou
   }
 });
 
-test('production denies concurrent signed enrollments and isolates operator histories across restart', {
+test('development operator surface denies concurrent signed enrollments and isolates operator histories across restart', {
   timeout: 60_000, skip: process.platform === 'win32' && 'requires graceful service-manager shutdown on Windows',
 }, async (t) => {
-  const fixture = await productionFixture(t);
+  const fixture = await productionFixture(t, 'development');
   await writeFile(path.join(fixture.dir, 'state.json'), JSON.stringify({
     version: 1, settings: { airGapForced: true },
     operators: ['alice', 'bob'].map((username) => ({ id: username + '-id', username, role: 'analyst',

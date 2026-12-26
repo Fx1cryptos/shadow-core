@@ -148,12 +148,15 @@ function sendLearningError(res: Response, error: unknown): void {
 }
 
 async function respondLearning<T>(
+  req: AuthenticatedServiceRequest,
   res: Response,
   operation: () => Promise<T>,
   statusCode = 200,
 ): Promise<void> {
   try {
-    res.status(statusCode).json(await operation());
+    const result = await operation();
+    req.recheckOwner!();
+    res.status(statusCode).json(result);
   } catch (error) {
     sendLearningError(res, error);
   }
@@ -225,6 +228,13 @@ async function startServer() {
   const probes = registerProbes(app);
   app.use(applyHttpSecurityHeaders);
   app.use(probes.gate);
+  if (startupMode === 'production') {
+    // Probes are registered above. No independent browser login or provisioning surface.
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/integrations/white-hacker/v1/')) return next();
+      res.status(404).end();
+    });
+  }
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -373,7 +383,7 @@ async function startServer() {
     requireHeart('learning:read'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
+      await respondLearning(req, res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
     })
   );
 
@@ -395,7 +405,7 @@ async function startServer() {
     requireHeart('devices:manage'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, async () => {
+      await respondLearning(req, res, async () => {
         await revokeDevice(serviceDeviceCredential(body, req), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
@@ -407,7 +417,7 @@ async function startServer() {
     requireHeart('learning:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => createLearningRecord(
+      await respondLearning(req, res, () => createLearningRecord(
         serviceDeviceCredential(body, req),
         createLearningInput(body, 'lesson'),
       ), 201);
@@ -419,7 +429,7 @@ async function startServer() {
     requireHeart('observations:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => createLearningRecord(
+      await respondLearning(req, res, () => createLearningRecord(
         serviceDeviceCredential(body, req),
         createLearningInput(body, 'observation'),
       ), 201);
@@ -431,7 +441,7 @@ async function startServer() {
     requireHeart('feedback:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => submitFeedback({
+      await respondLearning(req, res, () => submitFeedback({
         credential: serviceDeviceCredential(body, req),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
@@ -451,7 +461,7 @@ async function startServer() {
         res.status(400).json({ error: 'Knowledge review decision must be approve or reject.' });
         return;
       }
-      await respondLearning(res, () => reviewLearningRecord(
+      await respondLearning(req, res, () => reviewLearningRecord(
         serviceDeviceCredential(body, req),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',

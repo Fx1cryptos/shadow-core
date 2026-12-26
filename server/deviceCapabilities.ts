@@ -34,6 +34,7 @@ export function registerDeviceCapabilities(app: Express, track: ReturnType<typeo
         const lastSeen = row?.last_seen_at ? new Date(row.last_seen_at).getTime() : NaN;
         const recent = lastSeen <= now && now - lastSeen < 300_000;
         const approved = heart.grants.some(g => g.accountId === accountId && g.ownerId === key.ownerId &&
+          g.scopes.includes('devices:read') && target?.scopes.includes('devices:read') &&
           g.deviceId === targetDeviceId && g.keyId === keyId && g.expiresAt > now && !revoked(heart, g));
         const status = !target || !row ? 'requires_enrollment'
           : row.revoked_at || target.retiredAt !== undefined || target.expiresAt <= now ? 'unavailable'

@@ -15,7 +15,7 @@ export async function reservePort() {
   return server;
 }
 
-export async function productionFixture(t: TestContext) {
+export async function productionFixture(t: TestContext, mode: 'production' | 'development' = 'production') {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fx1-production-'));
   const children = new Set<ReturnType<typeof spawn>>();
   t.after(async () => {
@@ -35,6 +35,7 @@ export async function productionFixture(t: TestContext) {
   // Run the declared command directly so signals reach Node, not a package-manager wrapper.
   const [node, ...args] = scripts.start.split(/\s+/);
   assert.equal(node, 'node');
+  if (mode === 'development') args.splice(0, args.length, '--import', 'tsx', 'server.ts', '--start-mode=development');
   const password = randomBytes(32).toString('hex');
   const sessionSecret = randomBytes(32).toString('hex');
   const url = `http://127.0.0.1:${port}`;
@@ -48,7 +49,7 @@ export async function productionFixture(t: TestContext) {
         windowsHide: true,
         env: {
           PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR,
-          TEMP: os.tmpdir(), TMP: os.tmpdir(), NODE_ENV: 'production', PORT: portValue,
+          TEMP: os.tmpdir(), TMP: os.tmpdir(), NODE_ENV: mode, DISABLE_HMR: 'true', PORT: portValue,
           DOTENV_CONFIG_PATH: path.join(dir, 'unused.env'), FX1_DATA_DIR: dir,
           FX1_ADMIN_PASSCODE: password, FX1_SESSION_SECRET: sessionSecret,
           ...(trustProxy ? { FX1_TRUSTED_PROXY: 'loopback' } : {}),

@@ -68,7 +68,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   registerCommandCentre(app, track, transaction, async () => ({
     memory: 'unavailable', conversation: 'unavailable', providers: { deterministic: 'available',
       ollama: 'unavailable', gemini: 'disabled', anthropic: 'disabled', openai: 'disabled',
-      cerebras: 'disabled', altare: 'disabled' },
+      groq: 'disabled', openrouter: 'disabled', cerebras: 'disabled', altare: 'disabled' },
   }));
   registerEngineCapabilities(app, track, {
     storage: async () => ({ state: 'available' }),
@@ -149,7 +149,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await admin('grant', grant)).status, 201);
   assert.equal((await request('auth/verify', undefined, 'brain:query')()).status, 200);
   assert.equal((await request('brain/query', body)()).status, 403);
-  for (const changes of [{ accountId: other }, { audience: 'other' }, { sessionRef: 'b'.repeat(24) },
+  for (const changes of [{ accountId: other }, { serviceId: 'other' }, { audience: 'other' }, { sessionRef: 'b'.repeat(24) },
     { requestNonce: 'wrong' }, { issuedAt: 1, expiresAt: 61 }, { deviceId: crypto.randomUUID() }]) {
     assert.equal((await brain(changes)).status, 403);
   }
@@ -234,6 +234,22 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.equal(different.verified, false);
   });
 
+  const current = process.env.WHITE_HACKER_CURRENT_CHECKOUT;
+  await t.test('PR #19 c16b59a verifies the calling deployment only', {
+    skip: !current && 'set WHITE_HACKER_CURRENT_CHECKOUT to test current adapter',
+  }, async () => {
+    const adapter = await import(pathToFileURL(path.resolve(current!, 'lib/shadowcore-command-centre.ts')).href);
+    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
+    const ownerSession = { accountId, deviceId, sessionReference: sessionRef };
+    const info = await adapter.fetchCommandCentreStatus({ env, ownerSession });
+    assert.equal(info.state, 'verified');
+    assert.equal(info.overall, 'degraded');
+    const result = await adapter.sendCommandCentreCommand(
+      { command: 'verify-device', targetDeviceId: workstationId, ownerSession }, { env });
+    assert.equal(result.state, 'accepted');
+    assert.equal(result.verified, true);
+  });
+
   await t.test('Command Centre V1: strict envelopes, service limits, redaction and durable audit', async t => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
@@ -251,6 +267,18 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     for (const invalid of [{ requestId: 'invalid' }, { commandId: cmd.commandId }, { version: 'v2' }])
       assert.equal((await snapshot(invalid)).status, 400);
     assert.equal((await snapshot({ accountId: other })).status, 403);
+    advance();
+    const target = await enroll('windows');
+    const targetDeviceId = crypto.randomUUID();
+    const check = async () => (await (await verify({ targetDeviceId })).json()).verified;
+    assert.equal(await check(), false);
+    assert.equal((await admin('grant', { ...grant, deviceId: target.deviceId, workstationId: targetDeviceId,
+      sessionRef: crypto.randomBytes(12).toString('hex'), scopes: ['devices:read'] })).status, 201);
+    assert.equal(await check(), true);
+    devices.get(target.deviceId)!.revoked_at = new Date();
+    assert.equal(await check(), false);
+    const race = request(run, cmd, 'devices:read');
+    assert.deepEqual((await Promise.all([race(), race()])).map(r => r.status).sort(), [200, 401]);
     advance();
     const once = request(run, cmd, 'devices:read');
     const success = await (await once()).json();

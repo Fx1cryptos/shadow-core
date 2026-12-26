@@ -3,6 +3,7 @@ import type { createApplicationWork } from './applicationWork.ts';
 import { cloudProviderConfiguration, probeOllama } from './brain.ts';
 import { checkNeonConnection } from './neonStore.ts';
 import { requireServiceAuth } from './serviceAuth.ts';
+import { enabled } from './providerPolicy.ts';
 import { loadState } from './store.ts';
 
 type Health = 'available' | 'unavailable' | 'not_configured' | 'disabled' | 'unverified';
@@ -12,27 +13,29 @@ async function inspectEngine(probes: Probes) {
   const { airGapForced, ollamaBaseUrl } = loadState().settings;
   const [storage, local] = await Promise.all([
     probes.storage().catch(() => ({ state: 'unavailable' as const })),
-    probes.local(ollamaBaseUrl).catch(() => ({ reachable: false, models: [] })),
+    enabled('ollama') ? probes.local(ollamaBaseUrl).catch(() => ({ reachable: false, models: [] })) : null,
   ]);
   const memory: Health = storage.state === 'available' || storage.state === 'not_configured'
     ? storage.state : 'unavailable';
-  const ollama: Health = !ollamaBaseUrl ? 'not_configured'
+  const ollama: Health = !local ? 'disabled' : !ollamaBaseUrl ? 'not_configured'
     : local.reachable && local.models[0]?.trim() ? 'available' : 'unavailable';
   return { memory, ollama, airGapForced };
 }
 
 function declaration({ memory, ollama, airGapForced }: Awaited<ReturnType<typeof inspectEngine>>) {
   // No inference or cloud probes. A configured credential is not evidence of liveness.
-  const cloud = (configured: boolean): Health =>
-    airGapForced ? 'disabled' : configured ? 'unverified' : 'not_configured';
+  const cloud = (id: string, configured: boolean): Health =>
+    airGapForced || !enabled(id) ? 'disabled' : configured ? 'unverified' : 'not_configured';
   const config = cloudProviderConfiguration();
   const providers = {
     deterministic: 'available',
     ollama,
-    gemini: cloud(config.geminiConfigured),
-    openai: cloud(config.openaiConfigured),
-    anthropic: cloud(config.anthropicConfigured),
-    cerebras: cloud(config.cerebrasConfigured),
+    gemini: cloud('gemini', config.geminiConfigured),
+    openai: cloud('openai', config.openaiConfigured),
+    anthropic: cloud('anthropic', config.anthropicConfigured),
+    cerebras: cloud('cerebras', config.cerebrasConfigured),
+    groq: cloud('groq', config.groqConfigured),
+    openrouter: cloud('openrouter', config.openrouterConfigured),
     altare: 'disabled',
   } satisfies Record<string, Health>;
   const ready = Object.entries(providers).filter(([, state]) => state === 'available').map(([id]) => id);
