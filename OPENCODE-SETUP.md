@@ -111,7 +111,7 @@ Keep the existing private Tailscale Serve configuration. Identify which server t
 Use a clean development environment. After suspected exposure, start only the server type you need and use only replacement credentials.
 
 - **Foreground:** For routine recovery, stop the exact foreground PID as described above and confirm it exited. Supply `OPENCODE_PASSWORD` through a protected environment or OS secret facility, then run `opencode serve --hostname 127.0.0.1 --port 4096`, substituting your configured port. Keep the launch terminal private.
-- **Managed:** Run `opencode service set hostname 127.0.0.1` before starting. Changing a setting stops the background service. If the password needs replacing, the documented `opencode service set password <value>` passes the secret in process arguments. Keeping it out of shell history does not hide it from process inspection, and the OpenCode docs do not show a stdin or secret-file input. Use this command only on an isolated single-user host or session where untrusted local users cannot inspect process arguments. Otherwise, use the foreground server with protected `OPENCODE_PASSWORD`. Run `opencode service start` and verify the address with `opencode service status`. Explicit start works even with automatic service use disabled.
+- **Managed:** Run `opencode service set hostname 127.0.0.1` before starting. Changing a setting stops the background service. If the password needs replacing, the documented `opencode service set password <value>` passes the secret in process arguments. Keeping it out of shell history does not hide it from process inspection, and the OpenCode docs do not show a stdin or secret-file input. Use this command only on an isolated, trusted single-user host where untrusted users and processes cannot inspect process arguments. Otherwise, use the foreground server with protected `OPENCODE_PASSWORD`. Run `opencode service start` and verify the address with `opencode service status`. Explicit start works even with automatic service use disabled.
 
 Inspect all TCP listeners on the configured port (replace `4096` if different):
 
@@ -119,6 +119,8 @@ Inspect all TCP listeners on the configured port (replace `4096` if different):
 - Kali/Linux: `sudo ss -ltnp 'sport = :4096'`
 
 Confirm the expected PID owns the `127.0.0.1` listener. Check every row on that port and look for other listeners owned by that PID. Verify the password locally. If you see a wildcard bind (`0.0.0.0`, `::`, or `*`), a LAN, tailnet or public bind, or cannot verify the listener and its owner, stop and correct the configuration before using private access. Treat evidence of exposure as a containment incident.
+
+Explicitly starting the managed service does not clear `disabled`. While it is set, `opencode pair` cannot run. After the listener and password checks pass, run `opencode service unset disabled` only if you explicitly want pairing or automatic use of the managed service. Clearing this setting re-enables automatic service use.
 
 After containment, restore private Serve only if needed and only after these checks pass. Run `tailscale serve --bg 4096` with the verified port, check `tailscale serve status`, and reconnect clients to the private HTTPS URL. Never use Funnel.
 
