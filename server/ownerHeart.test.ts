@@ -222,6 +222,39 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const input = { version: 'FX1-COMMAND-CENTRE-V1', accountId, deviceId, deviceToken };
   const cmd = { ...input, commandId: crypto.randomUUID(), command: 'verify-device', targetDeviceId: workstationId };
   const probe = { ...input, requestId: crypto.randomUUID() };
+  await t.test('Command Centre denies a device revoked during credential verification', async t => {
+    const origin = await freshCommandCentre(t);
+    const sessionRef = crypto.randomBytes(12).toString('hex');
+    const targetDeviceId = crypto.randomUUID();
+    assert.equal((await admin('grant', { ...grant, sessionRef, workstationId: targetDeviceId })).status, 201);
+    const verify = () => request(run, { ...cmd, targetDeviceId }, 'devices:read', { sessionRef }, false, origin)();
+    const before = await verify();
+    assert.equal(before.status, 200);
+    assert.equal((await before.json()).verified, true);
+
+    let receipt: Response | undefined;
+    const revokeDuringCredential = async () => {
+      receipt = await request('owner/session/revocations', {
+        version, accountId, sessionRef: null, subjectType: 'device', deviceId: targetDeviceId,
+        idempotencyKey: 'device:' + targetDeviceId, reason: 'owner_session_revoked', revokedAt: new Date().toISOString(),
+      })();
+    };
+    duringCredential = revokeDuringCredential;
+    let status: number;
+    try {
+      status = (await verify()).status;
+    } finally {
+      duringCredential = undefined;
+    }
+    assert.ok(receipt, 'Expected the revocation request to complete during credential verification');
+    assert.equal(receipt.status, 200, 'Expected HEART to persist the revocation');
+    assert.equal((await receipt.json()).outcome, 'accepted');
+    assert.equal(status, 403);
+    assert.equal((await verify()).status, 403);
+  });
+
+  const realNow = Date.now;
+  const realAppend = fs.appendFileSync;
   await t.test('Command Centre V1: strict envelopes, service limits, redaction and durable audit', async t => {
     const origin = await freshCommandCentre(t);
     const centreRequest = (route: string, data: object, scope?: string, changes = {}, bad = false) =>
@@ -319,6 +352,9 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     for (const value of [deviceToken, sessionRef, workstationId, 'private storage failure'])
       assert.ok(!JSON.stringify(events).includes(value));
   });
+
+  assert.equal(Date.now, realNow, 'Command Centre must restore Date.now');
+  assert.equal(fs.appendFileSync, realAppend, 'Command Centre must restore fs.appendFileSync');
 
   const centrePeer = process.env.WHITE_HACKER_COMMAND_CENTRE_CHECKOUT;
   await t.test('PR #19 adapter signs both calls and validates loopback handler echoes', {
@@ -421,12 +457,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const failWrite = t.mock.method(fs, 'fsyncSync', () => { throw new Error('fixture disk unavailable'); });
   assert.equal((await deliver()).status, 503);
   failWrite.mock.restore();
-  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 0);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.filter(r => r.record.subjectType === 'owner_session').length, 0);
   const accepted = await (await deliver()).json();
   assert.equal(accepted.outcome, 'accepted');
   assert.deepEqual(await (await deliver()).json(), { outcome: 'duplicate', acceptedAt: accepted.acceptedAt });
   assert.equal((await deliver({ reason: 'changed' })).status, 409);
-  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 1);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.filter(r => r.record.subjectType === 'owner_session').length, 1);
   assert.equal((await brain()).status, 403);
   assert.equal((await admin('grant', grant)).status, 403);
   const second = 'c'.repeat(24);
@@ -435,9 +471,13 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const pc = { subjectType: 'device', sessionRef: null, deviceId: workstationId, idempotencyKey: 'device:' + workstationId };
   revoked = false;
   const retry = () => request(run, cmd, 'devices:read', { sessionRef: second })();
-  duringCredential = async () => { assert.equal((await deliver(pc)).status, 200); };
-  assert.equal((await retry()).status, 403);
+  let deviceRevocation: Response | undefined;
+  duringCredential = async () => { deviceRevocation = await deliver(pc); };
+  const raced = await retry();
   duringCredential = undefined;
+  assert.ok(deviceRevocation, 'Expected the revocation request to complete during credential verification');
+  assert.equal(deviceRevocation.status, 200, 'Expected HEART to persist the revocation');
+  assert.equal(raced.status, 403);
   assert.equal((await retry()).status, 403);
   assert.ok(readAuditLogs().some(e => e.action === 'owner:session:revoke' && e.detail === 'device: accepted'));
   assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 403);
