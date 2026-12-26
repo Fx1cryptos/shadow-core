@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { productionFixture, reservePort } from './testSupport/production.ts';
 
 function waitForOutput(child: ChildProcess, marker: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -167,5 +168,45 @@ test('independent processes cannot share the persistent-state lock', async () =>
     ));
     process.chdir(originalCwd);
     await removeTemporaryDirectory(testDir);
+  }
+});
+
+test('production startup owns the lock and distinguishes lock refusal from initialization failures', { timeout: 75_000 }, async (t) => {
+  const fixture = await productionFixture(t);
+  const { dir, owner } = fixture;
+  const state = path.join(dir, 'state.json');
+  fs.writeFileSync(state, '{');
+  const damaged = await fixture.start().exited;
+  assert.equal(damaged.code, 1);
+  assert.match(damaged.stderr, /persisted application state is unavailable/);
+  assert.equal(fs.existsSync(owner), false);
+  assert.equal(fs.readFileSync(state, 'utf8'), '{');
+  fs.writeFileSync(state, JSON.stringify({ version: 1, operators: [], settings: { airGapForced: true } }));
+
+  const reservation = await reservePort();
+  const address = reservation.address();
+  assert.ok(address && typeof address === 'object');
+  try {
+    const bindFailure = await fixture.start(String(address.port)).exited;
+    assert.equal(bindFailure.code, 1);
+    assert.match(bindFailure.stderr, /HTTP listener failed/);
+    assert.doesNotMatch(bindFailure.stderr, /SHADOWCORE_STATE_LOCK_HELD/);
+    assert.equal(fs.existsSync(owner), false);
+  } finally {
+    await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  }
+
+  const first = fixture.start();
+  await first.ready();
+  const original = fs.readFileSync(owner, 'utf8');
+  const second = await fixture.start().exited;
+  assert.equal(second.code, 1);
+  assert.match(second.stderr, /SHADOWCORE_STATE_LOCK_HELD/);
+  assert.equal(fs.readFileSync(owner, 'utf8'), original);
+  // Windows service-manager shutdown is a separate qualification test.
+  if (process.platform !== 'win32') {
+    first.child.kill('SIGTERM');
+    assert.equal((await first.exited).code, 0);
+    assert.equal(fs.existsSync(owner), false);
   }
 });

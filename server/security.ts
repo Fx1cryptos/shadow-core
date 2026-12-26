@@ -45,6 +45,7 @@ export function clearAuthAttempts(key: string): void {
 
 export interface AuthenticatedRequest extends Request {
   operator?: OperatorUser;
+  sessionId?: string;
 }
 
 export function hashPassword(password: string): string {
@@ -93,7 +94,7 @@ export function signSessionToken(user: OperatorUser): { token: string; expiresAt
   updateState((draft) => {
     const now = Date.now();
     draft.sessions = draft.sessions.filter((session) => Date.parse(session.expiresAt) > now);
-    draft.sessions.push({ tokenHash, operatorId: user.id, expiresAt: new Date(exp).toISOString() });
+    draft.sessions.push({ id: payloadObj.jti, tokenHash, operatorId: user.id, expiresAt: new Date(exp).toISOString() });
   });
   return { token, expiresAt: new Date(exp).toISOString() };
 }
@@ -121,7 +122,7 @@ export function verifySessionToken(token: string): OperatorUser | null {
     if (!decoded.exp || Date.now() >= decoded.exp || !decoded.jti) return null;
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     const session = loadState().sessions.find((entry) => entry.tokenHash === tokenHash);
-    if (!session || session.operatorId !== decoded.sub || Date.parse(session.expiresAt) <= Date.now()) return null;
+    if (!session || session.id !== decoded.jti || session.operatorId !== decoded.sub || !(Date.parse(session.expiresAt) > Date.now())) return null;
     if (decoded.sub === 'env-admin') {
       if (!process.env.FX1_ADMIN_PASSCODE?.trim()) return null;
       return {
@@ -208,6 +209,10 @@ export function requireAuth(roles?: UserRole[]) {
       return;
     }
     req.operator = user;
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    req.sessionId = loadState().sessions.find((session) =>
+      session.tokenHash === hash && session.operatorId === user.id
+    )?.id;
     next();
   };
 }

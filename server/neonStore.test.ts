@@ -110,3 +110,113 @@ test('approved knowledge retrieval is bounded and term-ranked', () => {
   );
   assert.deepEqual(retrieveApprovedKnowledge('unrelated weather', knowledge), []);
 });
+
+test('rollback uncertainty discards the client before another account can use the pool', async (t) => {
+  const { default: pg } = await import('pg');
+  const { withAccountTransaction } = await import('./neonStore.ts');
+  const host = 'ep-rollback-fixture.neon.tech';
+  const project = 'polished-silence-80760517';
+  const branch = 'br-super-forest-bbnh7sgr';
+  const environment = {
+    FX1_NEON_DATABASE_URL: `postgresql://fixture:fixture@${host}/fixture`,
+    FX1_NEON_PROJECT_ID: project, FX1_NEON_BRANCH_ID: branch, FX1_NEON_API_KEY: 'synthetic-test-key',
+  };
+  const original = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, environment);
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ endpoints: [{ host, project_id: project, branch_id: branch }] }));
+  const released: Array<{ clientId: number; discard?: boolean }> = [];
+  const checkedAccounts: unknown[] = [];
+  let clientId = 1;
+  t.mock.method(pg.Pool.prototype, 'connect', async () => {
+    const current = clientId;
+    return {
+      query: async (sql: string, parameters?: unknown[]) => {
+        if (sql.startsWith('SELECT set_config')) checkedAccounts.push(parameters?.[0]);
+        if (sql === 'ROLLBACK' && current === 1) throw new Error('synthetic unconfirmed rollback');
+      },
+      release: (discard?: boolean) => {
+        released.push({ clientId: current, discard });
+        if (discard) clientId++;
+      },
+    };
+  });
+  const a = 'fx1_' + 'a'.repeat(64);
+  const b = 'fx1_' + 'b'.repeat(64);
+  await assert.rejects(withAccountTransaction(a, async () => { throw new Error('synthetic application failure'); }),
+    { name: 'AggregateError', message: 'Neon transaction failed and could not be rolled back.' });
+  assert.deepEqual(released, [{ clientId: 1, discard: true }]);
+  assert.equal(await withAccountTransaction(b, async () => 'committed'), 'committed');
+  assert.deepEqual(checkedAccounts, [a, b]);
+  assert.deepEqual(released, [{ clientId: 1, discard: true }, { clientId: 2, discard: false }]);
+});
+
+test('drain blocks late checkout after verification and lets an admitted transaction finish', async (t) => {
+  const { default: pg } = await import('pg');
+  const store = await import('./neonStore.ts');
+  const host = 'ep-disposable-test.neon.tech';
+  const project = 'polished-silence-80760517';
+  const branch = 'br-super-forest-bbnh7sgr';
+  const environment = {
+    FX1_NEON_DATABASE_URL: `postgresql://fixture:fixture@${host}/fixture`,
+    FX1_NEON_PROJECT_ID: project, FX1_NEON_BRANCH_ID: branch, FX1_NEON_API_KEY: 'synthetic-test-key',
+  };
+  const original = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, environment);
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const verificationStarted = Promise.withResolvers<void>();
+  const lateVerification = Promise.withResolvers<void>();
+  const activeTransaction = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (requests++ === 0) {
+      verificationStarted.resolve();
+      await lateVerification.promise;
+    }
+    return Response.json({ endpoints: [{ host, project_id: project, branch_id: branch }] });
+  });
+  t.mock.method(pg.Pool.prototype, 'connect', async () => {
+    calls.push('checkout');
+    return {
+      query: async (statement: string) => { calls.push(statement); },
+      release: () => { calls.push('release'); },
+    };
+  });
+  t.mock.method(pg.Pool.prototype, 'end', async () => { calls.push('end'); });
+
+  const late = store.withAccountTransaction('fx1_' + 'a'.repeat(64), async () => {
+    assert.fail('a late transaction must never execute');
+  });
+  const denied = assert.rejects(late, store.NeonStoreUnavailableError);
+  await verificationStarted.promise;
+  const active = store.withAccountTransaction('fx1_' + 'b'.repeat(64), async () => {
+    activeTransaction.resolve();
+    await finish.promise;
+    return 'committed';
+  });
+  await activeTransaction.promise;
+  store.beginNeonDrain();
+  lateVerification.resolve();
+  await denied;
+  assert.deepEqual(await store.checkNeonConnection(), { state: 'unavailable' });
+  assert.equal(calls.filter((entry) => entry === 'checkout').length, 1);
+  assert.ok(!calls.includes('COMMIT') && !calls.includes('end'));
+  finish.resolve();
+  assert.equal(await active, 'committed');
+  await store.closeNeonPool();
+  assert.deepEqual(calls.slice(-3), ['COMMIT', 'release', 'end']);
+});

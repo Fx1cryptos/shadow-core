@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { test } from 'node:test';
 import type { EvidenceItem } from '../src/types/fx1.ts';
 import type { Request, Response } from 'express';
@@ -29,9 +30,9 @@ async function removeTemporaryDirectory(directory: string): Promise<void> {
 test('private camera access, image privacy, Brain filtering, and audit data fail closed', async () => {
   const originalCwd = process.cwd();
   const originalNodeEnv = process.env.NODE_ENV;
-  const testRoot = path.join(originalCwd, '.test-tmp');
-  fs.mkdirSync(testRoot, { recursive: true });
-  const testDir = fs.mkdtempSync(path.join(testRoot, 'fx1-eyes-privacy-'));
+  const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-eyes-privacy-'));
+  const originalDataDir = process.env.FX1_DATA_DIR;
+  process.env.FX1_DATA_DIR = path.join(testDir, '.fx1-data');
   process.chdir(testDir);
   process.env.NODE_ENV = 'test';
   delete process.env.FX1_SESSION_SECRET;
@@ -173,14 +174,10 @@ test('private camera access, image privacy, Brain filtering, and audit data fail
     assert.equal(cameras.canAccessEvidence(siteBOperator.id, publicClaim), false);
   } finally {
     process.chdir(originalCwd);
+    if (originalDataDir === undefined) delete process.env.FX1_DATA_DIR;
+    else process.env.FX1_DATA_DIR = originalDataDir;
     if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = originalNodeEnv;
     await removeTemporaryDirectory(testDir);
-    try {
-      fs.rmdirSync(testRoot);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY' &&
-          (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
   }
 });

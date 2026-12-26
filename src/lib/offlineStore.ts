@@ -1,6 +1,5 @@
 import type {
   AssessmentRecord,
-  BrainMessage,
   EvidenceItem,
   SecurityReport,
   SyncQueueItem,
@@ -10,6 +9,7 @@ import type {
 
 const DB_NAME = 'fx1-local-db';
 const DB_VERSION = 1;
+const LEGACY_BRAIN_KEY = 'brainMessages';
 
 const STORES = {
   CACHE: 'cache',
@@ -32,12 +32,18 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'clientMutationId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    let blocked = false;
+    req.onblocked = () => {
+      blocked = true;
+      reject(new Error('IndexedDB upgrade blocked'));
+    };
+    req.onsuccess = () => blocked ? req.result.close() : resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
   });
 }
 
 export async function cacheSet<T>(key: string, value: T): Promise<void> {
+  if (key === LEGACY_BRAIN_KEY) return;
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -56,6 +62,7 @@ export async function cacheSet<T>(key: string, value: T): Promise<void> {
 }
 
 export async function cacheGet<T>(key: string): Promise<T | null> {
+  if (key === LEGACY_BRAIN_KEY) return null;
   try {
     const db = await openDb();
     return await new Promise<T | null>((resolve, reject) => {
@@ -72,13 +79,32 @@ export async function cacheGet<T>(key: string): Promise<T | null> {
   }
 }
 
+export async function purgeLegacyBrainHistory(): Promise<boolean> {
+  try {
+    const db = await openDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORES.CACHE, 'readwrite');
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error);
+        tx.objectStore(STORES.CACHE).delete(LEGACY_BRAIN_KEY);
+      });
+    } finally {
+      db.close();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface OfflineWorkspaceSnapshot {
   health: SystemHealthSnapshot | null;
   scopes: TargetScope[];
   assessments: AssessmentRecord[];
   evidence: EvidenceItem[];
   reports: SecurityReport[];
-  brainMessages: BrainMessage[];
 }
 
 export async function saveWorkspaceSnapshot(snapshot: Partial<OfflineWorkspaceSnapshot>): Promise<void> {
@@ -89,22 +115,22 @@ export async function saveWorkspaceSnapshot(snapshot: Partial<OfflineWorkspaceSn
   }
 }
 
-export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot> {
-  const [health, scopes, assessments, evidence, reports, brainMessages] = await Promise.all([
+export async function loadWorkspaceSnapshot(): Promise<OfflineWorkspaceSnapshot & { historyCleared: boolean }> {
+  const [health, scopes, assessments, evidence, reports, historyCleared] = await Promise.all([
     cacheGet<SystemHealthSnapshot>('health'),
     cacheGet<TargetScope[]>('scopes'),
     cacheGet<AssessmentRecord[]>('assessments'),
     cacheGet<EvidenceItem[]>('evidence'),
     cacheGet<SecurityReport[]>('reports'),
-    cacheGet<BrainMessage[]>('brainMessages'),
+    purgeLegacyBrainHistory(),
   ]);
   return {
+    historyCleared,
     health,
     scopes: scopes || [],
     assessments: assessments || [],
     evidence: evidence || [],
     reports: reports || [],
-    brainMessages: brainMessages || [],
   };
 }
 

@@ -1,3 +1,4 @@
+import { accountOwner } from './ownerPolicy.ts';
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { OperatorUser } from '../src/types/fx1.ts';
@@ -30,6 +31,8 @@ const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 
 export interface AuthenticatedServiceRequest extends Request {
+  ownerWorkstationId?: string;
+  recheckOwner?: () => void;
   rawBody?: Buffer;
   service?: {
     id: typeof SERVICE_ID;
@@ -219,7 +222,7 @@ export function requireServiceAuth(
       const replayPersistenceStartedAt = performance.now();
       updateState((draft) => {
         draft.serviceReplayRecords = draft.serviceReplayRecords.filter(
-          (entry) => Date.parse(entry.expiresAt) > now
+          (entry) => Date.parse(entry.expiresAt) >= now
         );
         replayed = draft.serviceReplayRecords.some(
           (entry) => entry.serviceId === SERVICE_ID && entry.keyId === keyId && entry.nonce === nonce
@@ -272,11 +275,20 @@ export function requireServiceAuth(
 }
 
 export function provisionWhiteHackerKey(params: {
+  permissions?: unknown;
+  accountId?: unknown;
   keyId: unknown;
   publicKeyPem: unknown;
   expiresAt: unknown;
   actor: OperatorUser;
 }): ServiceKeyProvisionResult {
+  const { permissions, accountId } = params;
+  const scoped = accountId !== undefined || permissions !== undefined;
+  if (scoped && (!accountOwner(accountId, params.actor.id) || !Array.isArray(permissions) ||
+    !permissions.length || new Set(permissions).size !== permissions.length ||
+    permissions.some(p => ![...SERVICE_PERMISSIONS, 'owner:session:revoke'].includes(p)))) {
+    return { ok: false, reason: 'invalid' };
+  }
   const keyId = typeof params.keyId === 'string' ? params.keyId.trim() : '';
   const publicKeyPem = typeof params.publicKeyPem === 'string' ? params.publicKeyPem.trim() : '';
   const expiresAt = typeof params.expiresAt === 'string' ? params.expiresAt : '';
@@ -326,13 +338,19 @@ export function provisionWhiteHackerKey(params: {
       };
       draft.serviceIntegrations.push(service);
     }
-    service.permissions = [...SERVICE_PERMISSIONS];
+    const requested = permissions as ServicePermission[] | undefined;
+    if (requested?.some(p => p !== 'owner:session:revoke' && !service!.permissions.includes(p))) return;
+    if (requested?.includes('owner:session:revoke') && !service.permissions.includes('owner:session:revoke')) {
+      service.permissions.push('owner:session:revoke');
+    }
+    if (scoped) service.heart ??= { grants: [], revocations: [], challenges: [], devices: [] };
     const key = {
+      ...(scoped ? { accountId: accountId as string, ownerId: params.actor.id } : {}),
       id: keyId,
       publicKeyPem: canonicalPublicKey,
       createdAt: now,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      permissions: [...SERVICE_PERMISSIONS],
+      permissions: requested ?? service.permissions.filter(p => p !== 'owner:session:revoke'),
     };
     service.keys.push(key);
     result = {
@@ -342,7 +360,7 @@ export function provisionWhiteHackerKey(params: {
     };
   });
   if (result.ok) {
-    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key with the fixed WHITE HACKER integration permissions.');
+    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.');
   }
   return result;
 }

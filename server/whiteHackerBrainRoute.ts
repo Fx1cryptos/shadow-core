@@ -1,7 +1,9 @@
 import type { Express, Request, Response } from 'express';
 import type { AIProviderId } from '../src/types/fx1.ts';
+import type { createApplicationWork } from './applicationWork.ts';
 import { queryBrain } from './brain.ts';
 import {
+  authenticateDevice,
   isNeonUnavailable,
   LearningRequestError,
   loadApprovedKnowledge,
@@ -10,17 +12,17 @@ import {
   type DeviceCredential,
 } from './learning.ts';
 import { checkInternetConnectivity } from './heart.ts';
-import {
-  requireServiceAuth,
-  type AuthenticatedServiceRequest,
-  type ServiceAuthTimingObserver,
-} from './serviceAuth.ts';
+import type { AuthenticatedServiceRequest, ServiceAuthTimingObserver } from './serviceAuth.ts';
+import { withAccountTransaction } from './neonStore.ts';
+import { appendAuditLog } from './store.ts';
+import { requireHeart } from './ownerHeart.ts';
 
 const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
-const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
+const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'groq', 'openrouter', 'ollama', 'deterministic'];
 
 export interface WhiteHackerBrainRouteDependencies {
   queryBrain?: typeof queryBrain;
+  track?: ReturnType<typeof createApplicationWork>['track'];
   checkInternetConnectivity?: typeof checkInternetConnectivity;
   runAccountTransaction?: AccountTransactionRunner;
   serviceAuthTimingObserver?: ServiceAuthTimingObserver;
@@ -64,13 +66,11 @@ export function registerWhiteHackerBrainRoute(
   const runBrain = dependencies.queryBrain ?? queryBrain;
   const checkConnectivity = dependencies.checkInternetConnectivity ?? checkInternetConnectivity;
 
-  app.post(
-    BRAIN_PATH,
-    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
-    async (req: Request, res: Response) => {
+  const handleBrain = async (req: Request, res: Response): Promise<void> => {
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
     const credential = serviceDeviceCredential(body);
+    credential.recheck = serviceRequest.recheckOwner;
     const prompt = stringField(body, 'prompt').trim();
     if (!prompt || prompt.length > 12_000) {
       res.status(400).json({ error: 'Prompt must contain between 1 and 12000 characters.' });
@@ -104,16 +104,24 @@ export function registerWhiteHackerBrainRoute(
     try {
       const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
       if (providerController.signal.aborted) return;
+      const internetConnected = await checkConnectivity(false);
+      const transaction = dependencies.runAccountTransaction ?? withAccountTransaction;
+      await transaction(credential.accountId, client => authenticateDevice(client, credential));
+      if (providerController.signal.aborted) return;
+      credential.recheck?.();
       const result = await runBrain({
         prompt,
         preferredProvider,
-        internetConnected: await checkConnectivity(false),
+        internetConnected,
+        assertWorkstationAccess: credential.recheck,
         operatorId: credential.accountId,
+        accountId: credential.accountId,
         learningContext,
         signal: providerController.signal,
       });
       if (providerController.signal.aborted) return;
-      if (result.offlineFallback === true || result.providerUsed === 'deterministic') {
+      if (preferredProvider !== 'deterministic' &&
+          (result.offlineFallback === true || result.providerUsed === 'deterministic')) {
         res.status(503).json({ error: 'No generative AI provider is currently available.' });
         return;
       }
@@ -124,6 +132,10 @@ export function registerWhiteHackerBrainRoute(
         model: result.modelUsed || 'unknown',
         requestId,
       }, dependencies.runAccountTransaction);
+      credential.recheck?.();
+      appendAuditLog({ actor: 'white-hacker', role: 'service', actorType: 'service',
+        serviceId: 'white-hacker', serviceKeyId: serviceRequest.service!.keyId,
+        action: 'heart:brain:complete', outcome: 'success', detail: 'Authorized interaction persisted.' });
       res.json({ interactionId, requestId, message: result });
     } catch (error) {
       if (!providerController.signal.aborted) sendBrainLearningError(res, error);
@@ -131,6 +143,10 @@ export function registerWhiteHackerBrainRoute(
       req.off('aborted', abortOnRequestAborted);
       res.off('close', abortOnRequestClose);
     }
-    },
+  };
+  app.post(
+    BRAIN_PATH,
+    requireHeart('brain:query', dependencies.serviceAuthTimingObserver),
+    dependencies.track ? dependencies.track(handleBrain) : handleBrain,
   );
 }

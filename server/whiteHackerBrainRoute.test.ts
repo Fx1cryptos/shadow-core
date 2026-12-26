@@ -22,13 +22,17 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
     runAccountTransaction: (async (_accountId, operation) => {
       transactionCalls += 1;
       return operation({
-        query: async (sql: string) => sql.includes('UPDATE fx1_devices')
+        query: async (sql: string) => {
+          assert.doesNotMatch(sql, /INSERT INTO fx1_brain_interactions/);
+          return sql.includes('UPDATE fx1_devices')
           ? { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] }
-          : { rowCount: 0, rows: [] },
+          : { rowCount: 0, rows: [] };
+        },
       } as unknown as PoolClient);
     }) as AccountTransactionRunner,
     queryBrain: async (params) => {
       assert.ok(params.signal);
+      assert.equal(params.accountId, `fx1_${'a'.repeat(64)}`);
       receivedSignal = params.signal;
       resolveProviderStart();
       return new Promise((_, reject) => {
@@ -63,7 +67,8 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   response.emit('close');
   await routePromise;
   assert.equal(receivedSignal?.aborted, true);
-  assert.equal(transactionCalls, 1);
+  // Knowledge read and pre-provider device recheck only; no interaction write.
+  assert.equal(transactionCalls, 2);
   assert.equal(response.jsonCalls, 0);
 });
 

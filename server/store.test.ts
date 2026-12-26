@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -14,13 +15,13 @@ async function inTemporaryDataDirectory<T>(
   run: (store: typeof import('./store.ts'), dataDir: string) => T | Promise<T>,
   useBaseModule = false
 ): Promise<T> {
-  const testRoot = path.join(originalCwd, '.test-tmp');
-  fs.mkdirSync(testRoot, { recursive: true });
-  const root = fs.mkdtempSync(path.join(testRoot, 'fx1-store-test-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-store-test-'));
+  const originalDataDir = process.env.FX1_DATA_DIR;
   const dataDir = path.join(root, '.fx1-data');
   fs.mkdirSync(dataDir, { recursive: true });
   const stateFile = path.join(dataDir, 'state.json');
   initialize(stateFile);
+  process.env.FX1_DATA_DIR = dataDir;
   process.chdir(root);
   try {
     const store = useBaseModule
@@ -30,12 +31,8 @@ async function inTemporaryDataDirectory<T>(
   } finally {
     process.chdir(originalCwd);
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    try {
-      fs.rmdirSync(testRoot);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY' &&
-          (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    if (originalDataDir === undefined) delete process.env.FX1_DATA_DIR;
+    else process.env.FX1_DATA_DIR = originalDataDir;
   }
 }
 
@@ -369,6 +366,94 @@ test('a failed atomic replacement preserves the previous state and removes the t
     assert.equal(fs.readFileSync(statePath, 'utf8'), lastValidContents);
     assert.deepEqual(fs.readdirSync(dataDir).filter((entry) => entry.includes('.tmp')), []);
     assert.equal(store.loadState().settings.supervisorIntervalMs, 10_000);
+  });
+});
+
+test('post-replacement fsync failure reports an error but the new state can be visible', {
+  skip: process.platform === 'win32' && 'POSIX directory fsync path',
+}, async () => {
+  await inTemporaryDataDirectory('post-replacement-failure', () => {}, async (store) => {
+    store.loadState();
+    const rename = fs.renameSync;
+    const fsync = fs.fsyncSync;
+    let replaced = false;
+    fs.renameSync = (source, dest) => {
+      rename(source, dest);
+      replaced = true;
+    };
+    fs.fsyncSync = (fd) => {
+      if (replaced) throw new Error('Synthetic directory fsync failure');
+      fsync(fd);
+    };
+    try {
+      assert.throws(() => store.updateState((draft) => {
+        draft.settings.supervisorIntervalMs = 40_000;
+      }), store.PersistentStateError);
+      assert.equal(replaced, true);
+    } finally {
+      fs.renameSync = rename;
+      fs.fsyncSync = fsync;
+    }
+    const restarted = await import(`./store.ts?store-test=${'post-replacement-reader'}`);
+    assert.equal(restarted.loadState().settings.supervisorIntervalMs, 40_000);
+  });
+});
+
+test('a failed update cannot leak into the cache or a later commit', async () => {
+  await inTemporaryDataDirectory('abort-update', () => {}, (store, dir) => {
+    const original = store.loadState().settings.airGapForced;
+    assert.throws(() => store.updateState((draft) => {
+      draft.settings.airGapForced = !original;
+      throw new Error('abort update');
+    }), /abort update/);
+    assert.equal(store.loadState().settings.airGapForced, original);
+    store.updateState((draft) => { draft.settings.supervisorIntervalMs = 20_000; });
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.equal(persisted.settings.airGapForced, original);
+    assert.equal(persisted.settings.supervisorIntervalMs, 20_000);
+  });
+});
+
+test('retention failure cannot leak a partial purge into cache or disk', async (t) => {
+  await inTemporaryDataDirectory('failed-retention', () => {}, (store, dir) => {
+    store.updateState((draft) => {
+      draft.tasks.push({ id: 'old', status: 'completed', updatedAt: '2001-01-01' } as never);
+      draft.tasks.push({ id: 'bad-date', status: 'failed', updatedAt: 'trigger-retention-failure' } as never);
+      draft.assessments.push({ id: 'old-assessment', startedAt: '2000-01-01' } as never);
+    });
+    const original = structuredClone(store.loadState());
+    const stateFile = path.join(dir, 'state.json');
+    const disk = fs.readFileSync(stateFile);
+    const parse = Date.parse;
+    const fault = t.mock.method(Date, 'parse', (value: string) => {
+      if (value === 'trigger-retention-failure') throw new Error('synthetic retention failure');
+      return parse(value);
+    });
+    try {
+      assert.throws(() => store.purgeExpiredRecords(), /synthetic retention failure/);
+    } finally {
+      fault.mock.restore();
+    }
+    assert.deepEqual(store.loadState(), original);
+    assert.deepEqual(fs.readFileSync(stateFile), disk);
+  });
+});
+
+test('retention preserves old queued, running and claimed work while expiring terminal records', async () => {
+  await inTemporaryDataDirectory('queue-retention', () => {}, (store, dir) => {
+    const makeTask = (id: string, status: 'queued' | 'running' | 'completed') => ({
+      id, idempotencyKey: id, kind: 'assessment' as const, title: 'fixture', payload: {}, status,
+      attempts: 0, maxAttempts: 1, createdAt: '2001-01-01', updatedAt: '2001-01-01',
+    });
+    store.updateState((draft) => {
+      draft.tasks = [makeTask('queued', 'queued'), makeTask('running', 'running'),
+        { ...makeTask('claimed', 'completed'), claim: { id: 'claim', expiresAt: 1 } },
+        makeTask('terminal', 'completed')];
+    });
+    assert.equal(store.purgeExpiredRecords(), 1);
+    assert.deepEqual(store.loadState().tasks.map((item) => item.id), ['queued', 'running', 'claimed']);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(persisted.tasks.map((item: { id: string }) => item.id), ['queued', 'running', 'claimed']);
   });
 });
 

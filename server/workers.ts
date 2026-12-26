@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import type { WorkerRecord } from '../src/types/fx1.ts';
 import { hashWorkerToken, requireAuth } from './security.ts';
@@ -44,72 +43,6 @@ export function createWorkerScriptRoute(configuredOrigin: string | undefined): R
     res.json({ script: generateKaliWorkerScript(origin) });
   };
   return [requireAdmin, handler];
-}
-
-export function registerWorker(params: {
-  name: string;
-  environment: string;
-  capabilities: string[];
-  actor: string;
-}): { worker: WorkerRecord; rawToken: string } {
-  const id = crypto.randomUUID();
-  const rawToken = `fx1w_${crypto.randomBytes(24).toString('base64url')}`;
-  const tokenHash = hashWorkerToken(rawToken);
-  const now = new Date().toISOString();
-
-  const worker: WorkerRecord = {
-    id,
-    name: params.name.trim(),
-    environment: params.environment.trim() || 'Kali Linux WSL',
-    status: 'offline',
-    capabilities: params.capabilities.length > 0 ? params.capabilities : ['dns_lookup', 'http_headers', 'nmap_parse'],
-    installedTools: [],
-    createdAt: now,
-  };
-
-  updateState((draft) => {
-    draft.workers.push({
-      ...worker,
-      tokenHash,
-    });
-  });
-
-  appendAuditLog({
-    actor: params.actor,
-    role: 'admin',
-    action: 'worker:register',
-    target: worker.name,
-    outcome: 'success',
-    detail: `Registered worker ${worker.id} (${worker.environment}).`,
-  });
-
-  return { worker, rawToken };
-}
-
-export function rotateWorkerToken(workerId: string, actor: string): string | null {
-  const rawToken = `fx1w_${crypto.randomBytes(24).toString('base64url')}`;
-  const tokenHash = hashWorkerToken(rawToken);
-  let updated = false;
-
-  updateState((draft) => {
-    const w = draft.workers.find((item) => item.id === workerId);
-    if (w && w.status !== 'revoked') {
-      w.tokenHash = tokenHash;
-      updated = true;
-    }
-  });
-
-  if (!updated) return null;
-
-  appendAuditLog({
-    actor,
-    role: 'admin',
-    action: 'worker:rotate_token',
-    target: workerId,
-    outcome: 'success',
-    detail: 'Rotated worker credential hash.',
-  });
-  return rawToken;
 }
 
 export function revokeWorker(workerId: string, actor: string): boolean {

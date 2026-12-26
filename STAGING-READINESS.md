@@ -1,6 +1,19 @@
 # FX1 staging readiness: SHADOWCORE + WHITE HACKER
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ecd74894fa7faae1eae3332f48d4fbbed146aca1440a90767bdbf47a5c022d83 -->
+
 This is a preparation guide only. No Neon resource or runtime configuration was changed, and no migration was applied. Do not put real credentials in this file.
+
+> **After reconciling PR #12 with main:** [MIGRATION-SAFETY.md](MIGRATION-SAFETY.md) supersedes the historical commands and target assumptions below. Apply uses the manifest and checksum ledger, an approved staging target, a fresh read-only preflight receipt, an apply approval, a job-wide advisory lock and per-transaction timeouts. The current command is `bun run neon:migrate:apply --receipt-file <path>`, only after the required approvals; do not use the older command below.
+>
+> The signed learning snapshot remains privacy-filtered. An enrolled device does not gain account-wide access to private conversations or metadata. Proposed instructions are never trusted until approved; approved instructions are passed to BRAIN as preferences only, not authorization. Deleting an approved revision does not reintroduce its predecessor. Schema 001 remains compatible with existing general-category proposals and reads; instructions, custom categories, and deletion require the unchanged migration 002.
+>
+> A signed request for generative inference returns 503 when only deterministic fallback is available. Existing clients that explicitly select `preferredProvider: "deterministic"` still receive a labeled deterministic response; do not use that path as evidence of generative staging acceptance.
+
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Database identity and current readiness
 

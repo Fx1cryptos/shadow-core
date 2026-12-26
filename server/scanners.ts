@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -12,12 +14,13 @@ function makeProvenanceHash(data: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
-export async function runDnsIntel(host: string): Promise<{
+export async function runDnsIntel(host: string, resolver: Pick<typeof dns, 'resolve4' | 'resolve6' | 'resolveMx' | 'resolveTxt' | 'resolveNs' | 'resolveCname' | 'resolveSoa'> = dns, assertAuthority?: () => void): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const safeSet = async <T>(fn: () => Promise<T>, fallback: T): Promise<T> => {
+    assertAuthority?.();
     try {
       return await fn();
     } catch {
@@ -26,13 +29,13 @@ export async function runDnsIntel(host: string): Promise<{
   };
 
   const [a, aaaa, mx, txt, ns, cname, soa] = await Promise.all([
-    safeSet(() => dns.resolve4(host), [] as string[]),
-    safeSet(() => dns.resolve6(host), [] as string[]),
-    safeSet(() => dns.resolveMx(host), [] as Array<{ exchange: string; priority: number }>),
-    safeSet(() => dns.resolveTxt(host), [] as string[][]),
-    safeSet(() => dns.resolveNs(host), [] as string[]),
-    safeSet(() => dns.resolveCname(host), [] as string[]),
-    safeSet(() => dns.resolveSoa(host), null),
+    safeSet(() => resolver.resolve4(host), [] as string[]),
+    safeSet(() => resolver.resolve6(host), [] as string[]),
+    safeSet(() => resolver.resolveMx(host), [] as Array<{ exchange: string; priority: number }>),
+    safeSet(() => resolver.resolveTxt(host), [] as string[][]),
+    safeSet(() => resolver.resolveNs(host), [] as string[]),
+    safeSet(() => resolver.resolveCname(host), [] as string[]),
+    safeSet(() => resolver.resolveSoa(host), null),
   ]);
 
   const findings: AssessmentFinding[] = [];
@@ -77,17 +80,21 @@ export async function runDnsIntel(host: string): Promise<{
   };
 }
 
-export async function runIpIntel(target: string): Promise<{
+export async function runIpIntel(target: string, resolver: Pick<typeof dns, 'reverse'> = dns, signal?: AbortSignal, assertAuthority?: () => void): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const { host } = normalizeTargetHost(target);
+  assertAuthority?.();
   const resolvedIps = await verifySafePublicResolution(host);
+  signal?.throwIfAborted();
   const reverseLookups: Record<string, string[]> = {};
   for (const ip of resolvedIps.slice(0, 5)) {
+    signal?.throwIfAborted();
+    assertAuthority?.();
     try {
-      reverseLookups[ip] = await dns.reverse(ip);
+      reverseLookups[ip] = await resolver.reverse(ip);
     } catch {
       reverseLookups[ip] = [];
     }
@@ -110,14 +117,16 @@ export async function runIpIntel(target: string): Promise<{
   };
 }
 
-export async function runEmailSecurity(host: string): Promise<{
+export async function runEmailSecurity(host: string, resolver: Pick<typeof dns, 'resolveTxt'> = dns, signal?: AbortSignal, assertAuthority?: () => void): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const safeTxt = async (name: string): Promise<string[]> => {
+    signal?.throwIfAborted();
+    assertAuthority?.();
     try {
-      const rows = await dns.resolveTxt(name);
+      const rows = await resolver.resolveTxt(name);
       return rows.map((parts) => parts.join(''));
     } catch {
       return [];
@@ -253,36 +262,54 @@ export async function runEmailSecurity(host: string): Promise<{
   };
 }
 
-export async function runHttpHeaderAudit(targetInput: string): Promise<{
+export async function runHttpHeaderAudit(targetInput: string, signal?: AbortSignal, assertAuthority?: () => void): Promise<{
   summary: string;
   rawOutput: Record<string, unknown>;
   findings: AssessmentFinding[];
 }> {
   const { host, url } = normalizeTargetHost(targetInput);
-  await verifySafePublicResolution(host);
-
-  const probeUrl = url ? url.toString() : `https://${host}/`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-
-  let response: Response;
-  try {
-    response = await fetch(probeUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'FX1-WhiteHacker-HeaderAudit/1.0',
-      },
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-
-  const headersObj: Record<string, string> = {};
-  response.headers.forEach((val, key) => {
-    headersObj[key.toLowerCase()] = val;
+  const deadline = AbortSignal.timeout(8000);
+  const abort = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  abort.throwIfAborted();
+  assertAuthority?.();
+  const destination = url ?? new URL(`https://${host}/`);
+  const probeUrl = destination.toString();
+  const hostname = host.replace(/^\[|\]$/g, '');
+  const response = await new Promise<{ status: number; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+    const cancelled = () => reject(abort.reason);
+    abort.addEventListener('abort', cancelled, { once: true });
+    // OS lookup may settle after cancellation. Never dial from a late callback.
+    void verifySafePublicResolution(hostname).then(([address]) => {
+      abort.removeEventListener('abort', cancelled);
+      abort.throwIfAborted();
+      assertAuthority?.();
+      abort.throwIfAborted();
+      const secure = destination.protocol === 'https:';
+      const transport = secure ? https : http;
+      // No redirect traversal, connection pooling, proxy agent or second DNS lookup.
+      const request = transport.request({
+        hostname: address,
+        family: net.isIP(address),
+        port: destination.port || (secure ? 443 : 80),
+        path: destination.pathname + destination.search,
+        agent: false,
+        signal: abort,
+        ...(secure ? { servername: net.isIP(hostname) ? '' : hostname, rejectUnauthorized: true } : {}),
+        headers: { Host: destination.host, 'User-Agent': 'FX1-WhiteHacker-HeaderAudit/1.0' },
+      }, (incoming) => {
+        incoming.destroy();
+        resolve({ status: incoming.statusCode ?? 0, headers: incoming.headers });
+      });
+      request.once('error', reject);
+      request.end();
+    }).catch(reject).finally(() => abort.removeEventListener('abort', cancelled));
   });
+  abort.throwIfAborted();
+  assertAuthority?.();
+  const headersObj: Record<string, string> = {};
+  for (const [key, value] of Object.entries(response.headers)) {
+    if (value !== undefined) headersObj[key] = String(value);
+  }
 
   const findings: AssessmentFinding[] = [];
   const checkHeader = (
@@ -450,25 +477,39 @@ export async function executeAssessmentAdapter(params: {
   moduleId: AssessmentModuleId;
   executedBy: string;
   nmapContent?: string;
+  signal?: AbortSignal;
+  assertAuthority?: () => void;
 }): Promise<AssessmentRecord> {
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
   let result: { summary: string; rawOutput: Record<string, unknown>; findings: AssessmentFinding[] };
 
-  if (params.moduleId === 'dns_intel') {
-    const { host } = normalizeTargetHost(params.target);
-    result = await runDnsIntel(host);
-  } else if (params.moduleId === 'ip_intel') {
-    result = await runIpIntel(params.target);
-  } else if (params.moduleId === 'email_sec') {
-    const { host } = normalizeTargetHost(params.target);
-    result = await runEmailSecurity(host);
-  } else if (params.moduleId === 'http_headers') {
-    result = await runHttpHeaderAudit(params.target);
-  } else if (params.moduleId === 'nmap_import') {
-    result = parseNmapImport(params.nmapContent || '', params.target);
-  } else {
-    throw new Error(`Unsupported assessment module: ${params.moduleId}`);
+  const { signal, assertAuthority } = params;
+  signal?.throwIfAborted();
+  // Cancel this task's DNS queries without interrupting other requests.
+  const resolver = signal ? new dns.Resolver() : undefined;
+  resolver?.setServers(dns.getServers());
+  const cancelDns = () => resolver?.cancel();
+  signal?.addEventListener('abort', cancelDns, { once: true });
+  try {
+    if (params.moduleId === 'dns_intel') {
+      const { host } = normalizeTargetHost(params.target);
+      result = await runDnsIntel(host, resolver, assertAuthority);
+    } else if (params.moduleId === 'ip_intel') {
+      result = await runIpIntel(params.target, resolver, signal, assertAuthority);
+    } else if (params.moduleId === 'email_sec') {
+      const { host } = normalizeTargetHost(params.target);
+      result = await runEmailSecurity(host, resolver, signal, assertAuthority);
+    } else if (params.moduleId === 'http_headers') {
+      result = await runHttpHeaderAudit(params.target, signal, assertAuthority);
+    } else if (params.moduleId === 'nmap_import') {
+      result = parseNmapImport(params.nmapContent || '', params.target);
+    } else {
+      throw new Error(`Unsupported assessment module: ${params.moduleId}`);
+    }
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener('abort', cancelDns);
   }
 
   const completedAt = new Date().toISOString();

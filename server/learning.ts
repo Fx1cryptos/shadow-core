@@ -10,11 +10,11 @@ export type LearningKind = 'lesson' | 'correction' | 'observation' | 'instructio
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
-  readonly status: 400 | 401 | 404 | 409 | 413;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413;
 
   constructor(
     message: string,
-    status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 403 | 404 | 409 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';
@@ -23,6 +23,7 @@ export class LearningRequestError extends Error {
 }
 
 export interface DeviceCredential {
+  recheck?: () => void;
   accountId: string;
   deviceId: string;
   deviceToken: string;
@@ -69,24 +70,18 @@ export interface ApprovedKnowledge {
   sourceSha256: string;
   confidence: number;
   version: number;
-  kind: LearningKind;
-  category: string;
+  kind?: LearningKind;
+  category?: string;
 }
 
+// Device authentication establishes no operator ownership. Only constant
+// compatibility fields are safe to serialize across an account.
 export interface LearningSnapshot {
-  records: LearningRecord[];
-  devices: RegisteredDevice[];
-  events: Array<{ eventId: string; action: string; detail: Record<string, unknown>; createdAt: string }>;
-  feedback: Array<{ feedbackId: string; category: string; note: string; correctionRecordId: string | null; createdAt: string }>;
-  interactions: Array<{ interactionId: string; prompt: string; answer: string; provider: string; model: string; createdAt: string }>;
-  metrics: {
-    proposed: number;
-    approved: number;
-    rejected: number;
-    corrections: number;
-    observations: number;
-    feedbackCount: number;
-  };
+  records: [];
+  devices: [];
+  events: [];
+  feedback: [];
+  interactions: [];
 }
 
 export interface CreateLearningInput {
@@ -95,8 +90,8 @@ export interface CreateLearningInput {
   content: string;
   sourceName: string;
   uploaded?: boolean;
-  confidence: number;
   category?: string;
+  confidence: number;
   supersedesId?: string;
 }
 
@@ -108,8 +103,8 @@ export interface BrainInteractionInput {
   requestId?: string;
 }
 
-function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
 function requiredText(value: unknown, label: string, maximum: number): string {
@@ -122,7 +117,7 @@ function requiredText(value: unknown, label: string, maximum: number): string {
 }
 
 function requireDeviceCredential(credential: DeviceCredential): void {
-  if (!isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
+  if (typeof credential.deviceToken !== 'string' || !isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
     throw new LearningRequestError('A registered device credential is required.', 401);
   }
 }
@@ -131,10 +126,11 @@ function tokenHash(token: string): string {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
-async function authenticateDevice(
+export async function authenticateDevice(
   client: PoolClient,
   credential: DeviceCredential,
 ): Promise<void> {
+  credential.recheck?.();
   requireDeviceCredential(credential);
   const result = await client.query(
     `UPDATE fx1_devices
@@ -144,6 +140,7 @@ async function authenticateDevice(
      RETURNING device_id`,
     [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken)],
   );
+  credential.recheck?.();
   if (!result.rowCount) throw new LearningRequestError('Registered device is invalid or revoked.', 401);
 }
 
@@ -185,6 +182,13 @@ function mapRecord(row: Record<string, unknown>): LearningRecord {
   };
 }
 
+function rejectSensitive(...fields: string[]) {
+  const sensitive = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:password|api[_-]?key|deviceToken|access_token)\s*["']?\s*[:=]|\bsk-[\w-]{16,}|file:\/\/|(?:\/home\/|\/Users\/|[a-z]:\\Users\\)/i;
+  if (fields.some(text => sensitive.test(text))) {
+    throw new LearningRequestError('Sensitive learning material is not accepted.', 400);
+  }
+}
+
 function validateCreateInput(input: CreateLearningInput): {
   kind: LearningKind;
   title: string;
@@ -192,8 +196,8 @@ function validateCreateInput(input: CreateLearningInput): {
   sourceName: string;
   sourceType: string;
   confidence: number;
-  category: string;
   supersedesId: string | null;
+  category: string;
 } {
   if (!['lesson', 'correction', 'observation', 'instruction'].includes(input.kind)) {
     throw new LearningRequestError('Unsupported learning record type.', 400);
@@ -203,6 +207,9 @@ function validateCreateInput(input: CreateLearningInput): {
     throw new LearningRequestError('Confidence must be a number from 0 to 1.', 400);
   }
   const content = requiredText(input.content, 'Content', MAX_LEARNING_CONTENT);
+  const title = requiredText(input.title, 'Title', 160);
+  const sourceName = requiredText(input.sourceName, 'Source name', 255);
+  rejectSensitive(content, title, sourceName);
   const supersedesId = input.supersedesId ? requiredText(input.supersedesId, 'Version reference', 36) : null;
   if (supersedesId && !isUuid(supersedesId)) {
     throw new LearningRequestError('Version reference is invalid.', 400);
@@ -214,15 +221,15 @@ function validateCreateInput(input: CreateLearningInput): {
     ? input.uploaded ? 'uploaded_text' : 'owner_lesson'
     : input.kind === 'correction' ? 'answer_correction'
       : input.kind === 'instruction' ? 'owner_instruction' : 'manual_observation';
-  const category = typeof input.category === 'string' ? input.category.trim().toLowerCase() : 'general';
+  const category = input.category?.trim().toLowerCase() ?? 'general';
   if (!/^[a-z0-9][a-z0-9 _-]{0,39}$/.test(category)) {
     throw new LearningRequestError('Category must use 1 to 40 letters, numbers, spaces, underscores, or hyphens.', 400);
   }
   return {
     kind: input.kind,
-    title: requiredText(input.title, 'Title', 160),
+    title,
     content,
-    sourceName: requiredText(input.sourceName, 'Source name', 255),
+    sourceName,
     sourceType,
     confidence: input.confidence,
     category,
@@ -242,16 +249,18 @@ async function insertLearningRecord(
 
   const recordId = crypto.randomUUID();
   const sourceSha256 = crypto.createHash('sha256').update(input.content, 'utf8').digest('hex');
+  const hasCategory = input.category !== 'general';
   const result = await client.query(
     `INSERT INTO fx1_learning_records
        (account_id, record_id, kind, status, title, content, source_type, source_name,
-        source_sha256, confidence, version, supersedes_id, created_by_device_id, category)
-     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        source_sha256, confidence, version, supersedes_id, created_by_device_id${hasCategory ? ', category' : ''})
+     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12${hasCategory ? ', $13' : ''})
      RETURNING *`,
     [
       credential.accountId, recordId, input.kind, input.title, input.content,
       input.sourceType, input.sourceName, sourceSha256, input.confidence,
-      version, input.supersedesId, credential.deviceId, input.category,
+      version, input.supersedesId, credential.deviceId,
+      ...(hasCategory ? [input.category] : []),
     ],
   );
   await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.proposed', {
@@ -271,7 +280,8 @@ export async function nextLearningVersion(
   const previous = await client.query(
     `SELECT version, status
        FROM fx1_learning_records
-      WHERE account_id = $1 AND record_id = $2 AND deleted_at IS NULL
+      WHERE account_id = $1 AND record_id = $2
+        AND (to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL
       FOR UPDATE`,
     [accountId, supersedesId],
   );
@@ -291,35 +301,6 @@ export async function nextLearningVersion(
   return Number(previous.rows[0].version) + 1;
 }
 
-export async function registerDevice(params: {
-  accountId: string;
-  deviceId: string;
-  deviceToken: string;
-  label: string;
-}): Promise<RegisteredDevice> {
-  if (!isUuid(params.deviceId) || !DEVICE_TOKEN_PATTERN.test(params.deviceToken)) {
-    throw new LearningRequestError('Device enrollment details are invalid.', 400);
-  }
-  const label = requiredText(params.label, 'Device name', 80);
-  return withAccountTransaction(params.accountId, async (client) => {
-    const created = await client.query(
-      `INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING device_id, label, created_at, last_seen_at, revoked_at`,
-      [params.accountId, params.deviceId, label, tokenHash(params.deviceToken)],
-    );
-    await appendEvent(client, params.accountId, params.deviceId, 'device.registered');
-    const row = created.rows[0];
-    return {
-      deviceId: String(row.device_id),
-      label: String(row.label),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-      lastSeenAt: null,
-      revokedAt: null,
-    };
-  });
-}
-
 export async function revokeDevice(
   credential: DeviceCredential,
   targetDeviceId: string,
@@ -337,6 +318,7 @@ export async function revokeDevice(
     await appendEvent(client, credential.accountId, credential.deviceId, 'device.revoked', {
       targetDeviceId,
     });
+    credential.recheck?.();
   });
 }
 
@@ -347,7 +329,9 @@ export async function createLearningRecord(
   const validated = validateCreateInput(input);
   return withAccountTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
-    return insertLearningRecord(client, credential, validated);
+    const record = await insertLearningRecord(client, credential, validated);
+    credential.recheck?.();
+    return record;
   });
 }
 
@@ -355,17 +339,25 @@ export async function reviewLearningRecord(
   credential: DeviceCredential,
   recordId: string,
   decision: 'approve' | 'reject',
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningRecord> {
   if (!isUuid(recordId) || !['approve', 'reject'].includes(decision)) {
     throw new LearningRequestError('Knowledge review request is invalid.', 400);
   }
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const status: LearningStatus = decision === 'approve' ? 'approved' : 'rejected';
     const result = await client.query(
       `UPDATE fx1_learning_records
           SET status = $3, reviewed_by_device_id = $4, updated_at = now()
-        WHERE account_id = $1 AND record_id = $2 AND status = 'proposed' AND deleted_at IS NULL
+        WHERE account_id = $1 AND record_id = $2 AND status = 'proposed'
+          AND (to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL
+          AND (supersedes_id IS NULL OR EXISTS (
+            SELECT 1 FROM fx1_learning_records parent
+             WHERE parent.account_id = $1 AND parent.record_id = fx1_learning_records.supersedes_id
+               AND parent.status = 'approved' AND (to_jsonb(parent)->>'deleted_at') IS NULL
+             FOR UPDATE
+          ))
         RETURNING *`,
       [credential.accountId, recordId, status, credential.deviceId],
     );
@@ -375,6 +367,7 @@ export async function reviewLearningRecord(
       decision === 'approve' ? 'knowledge.approved' : 'knowledge.rejected', {
       version: record.version,
     }, recordId);
+    credential.recheck?.();
     return record;
   });
 }
@@ -389,6 +382,7 @@ export async function submitFeedback(params: {
     throw new LearningRequestError('Feedback category is invalid.', 400);
   }
   const note = requiredText(params.note, 'Feedback', 4_000);
+  rejectSensitive(note);
   if (params.correction && !['incorrect', 'incomplete'].includes(params.category)) {
     throw new LearningRequestError('A correction requires incorrect or incomplete feedback.', 400);
   }
@@ -412,93 +406,18 @@ export async function submitFeedback(params: {
       category: params.category,
       hasCorrection: Boolean(correction),
     }, correction?.recordId || null);
+    params.credential.recheck?.();
     return { feedbackId, correction };
   });
 }
 
 export async function loadLearningSnapshot(
   credential: DeviceCredential,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningSnapshot> {
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
-    const records = await client.query(
-      `SELECT * FROM fx1_learning_records
-        WHERE account_id = $1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100`,
-      [credential.accountId],
-    );
-    const devices = await client.query(
-      `SELECT device_id, label, created_at, last_seen_at, revoked_at
-         FROM fx1_devices WHERE account_id = $1
-        ORDER BY created_at DESC LIMIT 100`,
-      [credential.accountId],
-    );
-    const events = await client.query(
-      `SELECT event_id, action, detail, created_at FROM fx1_learning_events
-        WHERE account_id = $1 ORDER BY created_at DESC LIMIT 100`,
-      [credential.accountId],
-    );
-    const feedback = await client.query(
-      `SELECT feedback_id, category, note, correction_record_id, created_at
-         FROM fx1_learning_feedback WHERE account_id = $1
-        ORDER BY created_at DESC LIMIT 100`,
-      [credential.accountId],
-    );
-    const interactions = await client.query(
-      `SELECT interaction_id, prompt, answer, provider, model, created_at
-         FROM fx1_brain_interactions WHERE account_id = $1
-        ORDER BY created_at DESC LIMIT 20`,
-      [credential.accountId],
-    );
-    const metrics = await client.query(
-      `SELECT
-           count(*) FILTER (WHERE status = 'proposed' AND deleted_at IS NULL)::int AS proposed,
-           count(*) FILTER (WHERE status = 'approved' AND deleted_at IS NULL)::int AS approved,
-           count(*) FILTER (WHERE status = 'rejected' AND deleted_at IS NULL)::int AS rejected,
-           count(*) FILTER (WHERE kind = 'correction' AND deleted_at IS NULL)::int AS corrections,
-           count(*) FILTER (WHERE kind = 'observation' AND deleted_at IS NULL)::int AS observations,
-           (SELECT count(*)::int FROM fx1_learning_feedback WHERE account_id = $1) AS feedback_count
-         FROM fx1_learning_records WHERE account_id = $1`,
-        [credential.accountId],
-    );
-    return {
-      records: records.rows.map(mapRecord),
-      devices: devices.rows.map((row) => ({
-        deviceId: String(row.device_id),
-        label: String(row.label),
-        createdAt: new Date(String(row.created_at)).toISOString(),
-        lastSeenAt: row.last_seen_at ? new Date(String(row.last_seen_at)).toISOString() : null,
-        revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
-      })),
-      events: events.rows.map((row) => ({
-        eventId: String(row.event_id),
-        action: String(row.action),
-        detail: (row.detail && typeof row.detail === 'object' ? row.detail : {}) as Record<string, unknown>,
-        createdAt: new Date(String(row.created_at)).toISOString(),
-      })),
-      feedback: feedback.rows.map((row) => ({
-        feedbackId: String(row.feedback_id),
-        category: String(row.category),
-        note: String(row.note),
-        correctionRecordId: row.correction_record_id ? String(row.correction_record_id) : null,
-        createdAt: new Date(String(row.created_at)).toISOString(),
-      })),
-      interactions: interactions.rows.map((row) => ({
-        interactionId: String(row.interaction_id),
-        prompt: String(row.prompt),
-        answer: String(row.answer),
-        provider: String(row.provider),
-        model: String(row.model),
-        createdAt: new Date(String(row.created_at)).toISOString(),
-      })),
-      metrics: {
-        proposed: Number(metrics.rows[0].proposed),
-        approved: Number(metrics.rows[0].approved),
-        rejected: Number(metrics.rows[0].rejected),
-        corrections: Number(metrics.rows[0].corrections),
-        observations: Number(metrics.rows[0].observations),
-        feedbackCount: Number(metrics.rows[0].feedback_count),
-      },
-    };
+    return { records: [], devices: [], events: [], feedback: [], interactions: [] };
   });
 }
 
@@ -508,16 +427,26 @@ export async function loadApprovedKnowledge(
 ): Promise<ApprovedKnowledge[]> {
   return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
+    // 001 has no tombstone column. On 002 use the native predicate;
+    // never retry a failed read with a weaker query.
+    const schema = await client.query(`SELECT EXISTS (
+      SELECT FROM pg_catalog.pg_attribute
+      WHERE attrelid = 'fx1_learning_records'::regclass AND attname = 'deleted_at'
+        AND attnum > 0 AND NOT attisdropped
+    ) AS tombstones`);
+    const deletionGuard = schema.rows[0]?.tombstones === false
+      ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
+      : 'deleted_at IS NULL';
     const result = await client.query(
-      `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind, category
+      `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind,
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category
          FROM fx1_learning_records
-        WHERE account_id = $1 AND status = 'approved' AND deleted_at IS NULL
+        WHERE account_id = $1 AND status = 'approved'
+          AND ${deletionGuard}
           AND NOT EXISTS (
-            SELECT 1 FROM fx1_learning_records AS successor
-             WHERE successor.account_id = fx1_learning_records.account_id
-               AND successor.supersedes_id = fx1_learning_records.record_id
-               AND successor.status = 'approved'
-               AND successor.deleted_at IS NULL
+            SELECT 1 FROM fx1_learning_records revision
+             WHERE revision.account_id = $1 AND revision.supersedes_id = fx1_learning_records.record_id
+               AND revision.status = 'approved'
           )
         ORDER BY updated_at DESC LIMIT 20`,
       [credential.accountId],
@@ -540,6 +469,7 @@ export async function loadApprovedKnowledge(
         category: String(row.category ?? 'general'),
       });
     }
+    credential.recheck?.();
     return items;
   });
 }
@@ -565,6 +495,7 @@ export async function deleteLearningRecord(
       recordId,
       sourceSha256: String(result.rows[0].source_sha256).trim(),
     }, recordId);
+    credential.recheck?.();
   });
 }
 
@@ -592,6 +523,7 @@ export async function saveBrainInteraction(
       model,
       promptSha256: crypto.createHash('sha256').update(prompt, 'utf8').digest('hex'),
     });
+    credential.recheck?.();
     return interactionId;
   });
 }
