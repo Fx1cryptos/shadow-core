@@ -98,8 +98,8 @@ export interface BrainInteractionInput {
   requestId?: string;
 }
 
-function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
 function requiredText(value: unknown, label: string, maximum: number): string {

@@ -25,25 +25,38 @@ server.ts starts Express on 127.0.0.1. Minimal /livez and /readyz precede securi
 
 Base /api/integrations/white-hacker/v1/. See [HEART](OWNER_SESSION_HEART_CONTRACT.md) for Ed25519 request and owner assertion signing, independent mapping, approval, rotation and revocations. Use a separate key per environment. V1 has no separate audience field. Minimum integration permissions: service:verify, service:status:read, devices:read, brain:query, learning:read, owner:session:revoke. Keep device and grant scopes aligned.
 
-Both new routes require POST application/json without query or extra fields, fresh signed request and X-FX1-Owner-Assertion scoped devices:read, matching service key, owner grant, account and live credential. Use a new nonce and assertion for each request. No caching. Limits per authenticated key in process-local fixed minute windows.
+<!-- coderabbit-ai-generated:v1 -->
 
-- command-centre/status (30/min) additionally requires service:status:read. Body fields accountId, deviceId, deviceToken. Read-only except replay, audit and authenticated last-seen bookkeeping. Returns overall (ready/degraded for the signed conversation path), mind (storage), brain (conversation readiness, not inference), providers (per-provider available/unavailable/not_configured/disabled/unverified), heart=authorized, device={enrolled:true,authorized:true}, whiteHacker=authenticated (this request only), ear/eyes/mouth/sentinel=unverified (no account probes). Optional components never gate HEART. recent contains up to ten selected events for this service key from the last 500 records, timestamp/action/outcome only. No hardware connection claim. A storage failure preventing device verification fails closed instead of returning a partial snapshot. Use signed GET capabilities for engine-only diagnostics, POST devices/capabilities for target enrollment and approval states.
-- command-centre/commands (5/min) same fields plus command exactly "verify-device". Returns {"command":"verify-device","verified":true}. Only verifies the calling credential. No arguments, execution, dispatch or BRAIN authority. Use existing signed brain/query separately with brain:query.
+<!-- coderabbit-ai-generated-section:v1:9d1827819c8366871679f31adfdacd87067361740593f2bae7d675097ab83c06 -->
+
+Both routes require signed POST application/json without query or extra fields. Send a fresh nonce and nonce-bound X-FX1-Owner-Assertion scoped devices:read, a matching service key, owner grant, account and active deployment credential. Use FX1-COMMAND-CENTRE-V1 and a new UUID per call. IDs correlate responses; they do not authorize a call or deduplicate retries. This replaces the unversioned PR #14 draft. Detailed health and audit records are intentionally excluded. Use signed GET capabilities for engine diagnostics.
+
+- command-centre/status additionally requires service:status:read. Exact fields: version, requestId, accountId, deviceId, deviceToken. Response: version, echoed requestId, status (available if conversation storage ready, degraded otherwise), commands (only verify-device), checkedAt (UTC ISO). If the deployment cannot be authenticated, fail closed instead of returning a snapshot.
+- command-centre/commands requires version, commandId, command (verify-device), accountId, deviceId, deviceToken, targetDeviceId. The target is the WHITE HACKER workstation UUID bound to this session's independently approved HEART grant, never the SHADOWCORE enrollment UUID. Return version, echoed commandId and command, outcome (verified or rejected), verified boolean, fixed reason and checkedAt. An unmatched workstation returns rejected/false without disclosing registry membership. Revoked grants deny access. Verification proves the deployment credential and approved workstation association only; no physical connectivity, dispatch or BRAIN authority. Check verified and outcome even if the adapter reports accepted.
+- Per authenticated service key with devices:read: status 30/min, commands 5/min, separate process-local fixed 60-second windows per route starting on first admission. Invalid owner assertions and malformed envelopes reaching this guard consume budget. Unauthenticated requests and service replays do not. Restart resets counters; keep one persistent Node process. Audit failure prevents success (503).
+
+<!-- /coderabbit-ai-generated:v1 -->
 - 400 invalid request, 401 invalid service/device or replay, 403 owner/scope denial, 426 HTTPS required, 429 back off per Retry-After, 5xx unavailable. Do not infer enrollment from denial. Suppress request bodies and authentication headers in logs.
 
 ## Build, staging and checks
 
-Use Node 24, Bun 1.4 and an installed trusted peer checkout. From repo root:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:122af63fde88b5e44d64f0ef2c2173d7924caaa6e2bf947bba06fad500080658 -->
+
+Use Node 24 and Bun 1.4. Install dependencies in two trusted WHITE HACKER checkouts: white-pr18 at ec3db1a for V2 enrollment and wh19 at d9f6d82 for Command Centre. The latter does not include the former's device module. From the SHADOWCORE root:
 
 ```sh
 bun install --frozen-lockfile
 bun run lint
-WHITE_HACKER_CHECKOUT=../Fx1-white-hacker bun run test
+WHITE_HACKER_CHECKOUT=../white-pr18 WHITE_HACKER_COMMAND_CENTRE_CHECKOUT=../wh19 bun run test
 bun run build
 bun run build:backend
 cloudflared tunnel --config deploy/tunnel.example.yml ingress validate
 cloudflared tunnel --config deploy/tunnel.example.yml ingress rule https://shadow-api.example.invalid/api/settings
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Expect a 404 rule for settings. Follow [Cloudflare ingress configuration](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/). On an authorized staging host only, install locked production packages (bun install --production --frozen-lockfile), package.json and build/server.mjs. dist is optional and separate. Supply NODE_ENV=production, PORT=3000, FX1_TRUSTED_PROXY=127.0.0.1, FX1_SESSION_SECRET (32+ random bytes), absolute persistent FX1_DATA_DIR and FX1_HEART_ACCOUNT_OWNERS via protected host configuration. Run one unprivileged process on an isolated host with no other loopback clients. No rolling overlap. Allow more than 15 seconds to stop.
 

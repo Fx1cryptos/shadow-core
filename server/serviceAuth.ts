@@ -31,6 +31,7 @@ const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 
 export interface AuthenticatedServiceRequest extends Request {
+  ownerWorkstationId?: string;
   recheckOwner?: () => void;
   rawBody?: Buffer;
   service?: {

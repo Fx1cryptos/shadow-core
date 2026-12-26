@@ -24,7 +24,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const { receiveRevocation, requireHeart } = await import('./ownerHeart.ts');
   const { requireServiceAuth, revokeWhiteHackerKey } = await import('./serviceAuth.ts');
   const { signSessionToken } = await import('./security.ts');
-  const { loadState, readAuditLogs } = await import('./store.ts');
+  const { loadState, readAuditLogs, updateState } = await import('./store.ts');
   const { loadLearningSnapshot } = await import('./learning.ts');
   const { registerWhiteHackerBrainRoute } = await import('./whiteHackerBrainRoute.ts');
   const actor = { id: 'env-admin', username: 'admin', role: 'admin' as const, createdAt: new Date().toISOString() };
@@ -34,6 +34,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const devices = new Map<string, { hash: unknown; last_seen_at: Date | null; revoked_at: Date | null }>();
   let writes = 0;
   let duringInference: (() => Promise<void>) | undefined;
+  let duringCredential: (() => Promise<void>) | undefined;
   let revoked = false;
   const transaction: AccountTransactionRunner = async (id, operation) => {
     assert.equal(id, accountId);
@@ -52,6 +53,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
           if (sql.includes('SET revoked_at')) row.revoked_at = new Date();
           else if (row.hash === values[2]) row.last_seen_at = new Date();
           else return { rowCount: 0 };
+          await duringCredential?.();
           return { rowCount: 1 };
         }
       }
@@ -122,7 +124,9 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await admin('enroll', enrollment)).status, 403);
   assert.equal(devices.get(deviceId)?.hash, tokenHash);
   const sessionRef = 'a'.repeat(24);
-  const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId: 'pc', rememberedDeviceId: null };
+  // PR #19's local target is independent of the deployment UUID.
+  const workstationId = '44444444-4444-4444-8444-444444444444';
+  const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId, rememberedDeviceId: null };
   const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
   const version = 'FX1-OWNER-SESSION-V1';
   function request(route: string, data?: object, scope?: string, changes = {}, bad = false) {
@@ -152,35 +156,6 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
   assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
   assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
-  await t.test('Command Centre: signed status, redaction, device proof and command limits', async () => {
-    const input = { accountId, deviceId, deviceToken };
-    const read = 'command-centre/status';
-    const run = 'command-centre/commands';
-    const cmd = { ...input, command: 'verify-device' };
-    assert.equal((await request(run, cmd)()).status, 403);
-    assert.equal((await request(run, cmd, 'brain:query')()).status, 403);
-    assert.equal((await request(run, cmd, 'devices:read', {}, true)()).status, 403);
-    assert.equal((await request(run, cmd, 'devices:read', { issuedAt: 1, expiresAt: 30 })()).status, 403);
-    assert.equal((await request(read, { ...input, accountId: other }, 'devices:read')()).status, 403);
-    assert.equal((await request(run, { ...cmd, command: 'unknown' }, 'devices:read')()).status, 400);
-    assert.equal((await request(run, { ...cmd, deviceToken: 'x'.repeat(43) }, 'devices:read')()).status, 401);
-    const verify = () => request(run, cmd, 'devices:read');
-    const once = verify();
-    assert.deepEqual(await (await once()).json(), { command: 'verify-device', verified: true });
-    assert.equal((await once()).status, 401);
-    for (const expected of [200, 200, 429]) assert.equal((await verify()()).status, expected);
-    const result = await request(read, input, 'devices:read')();
-    assert.equal(result.status, 200);
-    const snapshot = await result.json();
-    assert.equal(snapshot.overall, 'degraded');
-    assert.equal(snapshot.providers.ollama, 'unavailable');
-    assert.equal(snapshot.heart, 'authorized');
-    assert.equal(snapshot.sentinel, 'unverified');
-    assert.deepEqual(snapshot.device, { enrolled: true, authorized: true });
-    assert.ok(snapshot.recent.some((e: any) => e.action === 'centre:verify-device' && e.outcome === 'success'));
-    for (const value of [accountId, deviceToken, deviceId, keyId, sessionRef, 'detail'])
-      assert.ok(!JSON.stringify(snapshot).includes(value));
-  });
   const status = (targetDeviceId: string) => request('devices/capabilities',
     { ...body, targetDeviceId }, 'devices:read')();
   assert.equal((await (await status(deviceId)).json()).status, 'not_configured');
@@ -229,6 +204,109 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       assert.equal(swapped.state, 'rejected');
     });
 
+  const read = 'command-centre/status';
+  const run = 'command-centre/commands';
+  const input = { version: 'FX1-COMMAND-CENTRE-V1', accountId, deviceId, deviceToken };
+  const cmd = { ...input, commandId: crypto.randomUUID(), command: 'verify-device', targetDeviceId: workstationId };
+  const probe = { ...input, requestId: crypto.randomUUID() };
+  const verify = (changes = {}) => request(run, { ...cmd, ...changes }, 'devices:read')();
+  const snapshot = (changes = {}) => request(read, { ...probe, ...changes }, 'devices:read')();
+
+  const centrePeer = process.env.WHITE_HACKER_COMMAND_CENTRE_CHECKOUT;
+  await t.test('PR #19 adapter signs both calls and validates loopback handler echoes', {
+    skip: !centrePeer && 'set WHITE_HACKER_COMMAND_CENTRE_CHECKOUT to test PR #19',
+  }, async () => {
+    const adapter = await import(pathToFileURL(path.resolve(centrePeer!, 'lib/shadowcore-command-centre.ts')).href);
+    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
+    const ownerSession = { accountId, deviceId, sessionReference: sessionRef };
+    const info = await adapter.fetchCommandCentreStatus({ env, ownerSession });
+    assert.equal(info.state, 'verified');
+    assert.equal(info.status, 'degraded');
+    assert.deepEqual(info.commands, ['verify-device']);
+    const send = (targetDeviceId: string) => adapter.sendCommandCentreCommand(
+      { command: 'verify-device', targetDeviceId, ownerSession }, { env });
+    const ok = await send(workstationId);
+    assert.equal(ok.state, 'accepted');
+    assert.equal(ok.outcome, 'verified');
+    assert.equal(ok.verified, true);
+    const different = await send(deviceId);
+    assert.equal(different.outcome, 'rejected');
+    assert.equal(different.verified, false);
+  });
+
+  await t.test('Command Centre V1: strict envelopes, service limits, redaction and durable audit', async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const advance = () => { now += 61_000; };
+    advance();
+    assert.equal((await request(run, cmd)()).status, 403);
+    assert.equal((await request(run, cmd, 'brain:query')()).status, 403);
+    assert.equal((await request(run, cmd, 'devices:read', {}, true)()).status, 403);
+    assert.equal((await request(run, cmd, 'devices:read', { issuedAt: 1, expiresAt: 30 })()).status, 403);
+    assert.equal((await verify({ accountId: other })).status, 403);
+    assert.equal((await verify()).status, 429);
+    advance();
+    for (const invalid of [{ command: 'other' }, { commandId: 'invalid' }, { extra: true },
+      { targetDeviceId: 'invalid' }, { version: 'v2' }]) assert.equal((await verify(invalid)).status, 400);
+    for (const invalid of [{ requestId: 'invalid' }, { commandId: cmd.commandId }, { version: 'v2' }])
+      assert.equal((await snapshot(invalid)).status, 400);
+    assert.equal((await snapshot({ accountId: other })).status, 403);
+    advance();
+    const once = request(run, cmd, 'devices:read');
+    const success = await (await once()).json();
+    assert.deepEqual(success, { version: input.version, commandId: cmd.commandId, command: cmd.command,
+      outcome: 'verified', verified: true, reason: 'Workstation matches the active owner grant.',
+      checkedAt: new Date(success.checkedAt).toISOString() });
+    assert.equal((await once()).status, 401);
+    assert.equal((await verify({ deviceToken: 'x'.repeat(43) })).status, 401);
+    const row = devices.get(deviceId)!;
+    row.revoked_at = new Date();
+    assert.equal((await verify()).status, 401);
+    row.revoked_at = null;
+    const foreign = crypto.randomUUID();
+    updateState(draft => {
+      const heart = draft.serviceIntegrations[0].heart!;
+      heart.grants.push({ ...heart.grants[0], accountId: other, workstationId: foreign, keyId: 'foreign' });
+    });
+    const denied = await (await verify({ targetDeviceId: foreign })).json();
+    assert.equal(denied.outcome, 'rejected');
+    assert.equal(denied.verified, false);
+    assert.equal((await verify()).status, 200);
+    assert.equal((await verify()).status, 429);
+    const info = await (await snapshot()).json();
+    assert.deepEqual(info, { version: input.version, requestId: probe.requestId, status: 'degraded',
+      commands: ['verify-device'], checkedAt: new Date(info.checkedAt).toISOString() });
+    for (let n = 2; n <= 30; n++) assert.equal((await snapshot()).status, 200);
+    assert.equal((await snapshot()).status, 429);
+    advance();
+    updateState(draft => {
+      const key = draft.serviceIntegrations[0].keys[0];
+      key.permissions = key.permissions.filter(p => p !== 'service:status:read');
+    });
+    assert.equal((await snapshot()).status, 403);
+    updateState(draft => { draft.serviceIntegrations[0].keys[0].permissions.splice(1, 0, 'service:status:read'); });
+    const early = t.mock.method(fs, 'appendFileSync', () => { throw new Error('private storage failure'); });
+    const unavailable = await verify();
+    assert.equal(unavailable.status, 503);
+    assert.ok(!(await unavailable.text()).includes('private storage failure'));
+    early.mock.restore();
+    const append = fs.appendFileSync;
+    const fault = t.mock.method(fs, 'appendFileSync', (...args: Parameters<typeof append>) => {
+      if (String(args[1]).includes('centre:')) throw new Error('private storage failure');
+      append(...args);
+    });
+    for (const response of [await verify(), await snapshot(), await verify({ extra: true })]) {
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { error: 'Command Centre request rejected.' });
+    }
+    fault.mock.restore();
+    const events = readAuditLogs(500).filter(e => e.action === 'centre:verify-device');
+    assert.ok(events.some(e => e.outcome === 'success'));
+    assert.ok(events.some(e => e.outcome === 'denied'));
+    for (const value of [deviceToken, sessionRef, workstationId, 'private storage failure'])
+      assert.ok(!JSON.stringify(events).includes(value));
+  });
+
   async function enroll(platform: string, replaces?: string) {
     const devicePair = crypto.generateKeyPairSync('ed25519');
     const profile = { platform, declared: ['camera', 'tv-control'] };
@@ -276,7 +354,6 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     });
   }
   assert.ok(readAuditLogs().some(e => e.action === 'device:capabilities' && e.outcome === 'success'));
-  const { updateState } = await import('./store.ts');
   updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.now() - 1; });
   assert.equal((await brain()).status, 403);
   updateState(draft => { draft.serviceIntegrations[0].heart!.devices[0].expiresAt = Date.parse(expiresAt); });
@@ -304,8 +381,14 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const second = 'c'.repeat(24);
   assert.equal((await admin('grant', { ...grant, sessionRef: second })).status, 201);
   assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 200);
-  const pc = { subjectType: 'device', sessionRef: null, deviceId: 'pc', idempotencyKey: 'device:pc' };
-  assert.equal((await deliver(pc)).status, 200);
+  const pc = { subjectType: 'device', sessionRef: null, deviceId: workstationId, idempotencyKey: 'device:' + workstationId };
+  revoked = false;
+  const retry = () => request(run, cmd, 'devices:read', { sessionRef: second })();
+  duringCredential = async () => { assert.equal((await deliver(pc)).status, 200); };
+  assert.equal((await retry()).status, 403);
+  duringCredential = undefined;
+  assert.equal((await retry()).status, 403);
+  assert.ok(readAuditLogs().some(e => e.action === 'owner:session:revoke' && e.detail === 'device: accepted'));
   assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 403);
   assert.equal(loadState().serviceIntegrations[0].heart!.devices[0].deviceId, deviceId);
   assert.equal(writes, 1);
