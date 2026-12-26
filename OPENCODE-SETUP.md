@@ -96,8 +96,8 @@ CodeRabbit is not connected or configured here, and has not reviewed these branc
 - If there is no suspected secret exposure, check `opencode --version` and `opencode service status`; use `opencode service restart` or `opencode service start` to recover the local server.
 - If a server password or inherited secret may have been exposed:
   1. Disable Tailscale Serve with `tailscale serve reset` and confirm with `tailscale serve status`. Stop the exact OpenCode server process. Closing the client shell does not stop that process.
-  2. Generate a new unique server password in the protected secret store and rotate any other credentials that were present in the old server environment.
-  3. Start a fresh server process with the replacement environment. Confirm the old PID has exited and no stale server process remains. Verify the new PID is bound to the expected loopback port and the new password works locally.
+  2. Generate a new unique server password in the protected secret store and rotate every credential inherited from the old server process environment. Rotate every credential saved in the OpenCode server credential store, including provider API keys and OAuth tokens saved via `/connect` or `opencode auth login`. Changing the server password alone does not revoke those credentials.
+  3. Start a fresh server process with a clean environment containing only replacement credentials for development. Confirm the old PID has exited and no stale server process remains. Verify the new PID is bound to the expected loopback port and the new password works locally.
 - After recovery, re-enable Tailscale Serve and re-pair clients only if private exposure is still needed. If exposure should remain disabled, leave Serve off; if it is active, run `tailscale serve reset` and confirm with `tailscale serve status`. Never use Funnel.
 - If a repo is unexpectedly dirty, stop OpenCode and inspect `git status --short --branch`; never clean or reset.
 
