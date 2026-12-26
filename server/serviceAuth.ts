@@ -6,6 +6,7 @@ import {
   appendAuditLog,
   loadState,
   updateState,
+  updateStateWithAudit,
   type ServiceIntegration,
   type ServicePermission,
   type ServicePublicKey,
@@ -123,13 +124,13 @@ function recordServiceAudit(
   });
 }
 
-function recordAdminAudit(
+function adminAudit(
   actor: OperatorUser,
   keyId: string,
   action: string,
   detail: string
-): void {
-  appendAuditLog({
+) {
+  return {
     actor: actor.username,
     role: actor.role,
     actorType: 'human',
@@ -139,7 +140,7 @@ function recordAdminAudit(
     action,
     outcome: 'success',
     detail,
-  });
+  } as const;
 }
 
 export function requireServiceAuth(
@@ -313,9 +314,8 @@ export function provisionWhiteHackerKey(params: {
   }
 
   let result: ServiceKeyProvisionResult = { ok: false, reason: 'invalid' };
-  let grantedLearningDelete = false;
   const now = new Date().toISOString();
-  updateState((draft) => {
+  updateStateWithAudit((draft, audit) => {
     let service = draft.serviceIntegrations.find((entry) => entry.id === SERVICE_ID);
     if (service?.status === 'revoked') {
       result = { ok: false, reason: 'revoked' };
@@ -343,9 +343,9 @@ export function provisionWhiteHackerKey(params: {
     const requested = permissions as ServicePermission[] | undefined;
     const explicitlyRequestsDelete = scoped && requested?.includes('learning:delete') === true;
     if (requested?.some(p => p !== 'owner:session:revoke' && p !== 'learning:delete' && !service!.permissions.includes(p))) return;
-    if (explicitlyRequestsDelete && !service.permissions.includes('learning:delete')) {
+    const grantedLearningDelete = explicitlyRequestsDelete && !service.permissions.includes('learning:delete');
+    if (grantedLearningDelete) {
       service.permissions.push('learning:delete');
-      grantedLearningDelete = true;
     }
     if (requested?.includes('owner:session:revoke') && !service.permissions.includes('owner:session:revoke')) {
       service.permissions.push('owner:session:revoke');
@@ -365,14 +365,12 @@ export function provisionWhiteHackerKey(params: {
       service: structuredClone(service),
       key: { id: key.id, createdAt: key.createdAt, expiresAt: key.expiresAt },
     };
-  });
-  if (result.ok) {
-    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.');
+    audit(adminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.'));
     if (grantedLearningDelete) {
-      recordAdminAudit(params.actor, keyId, 'service:permission_grant',
-        'Granted the service-level learning:delete capability through explicit owner-scoped key provisioning.');
+      audit(adminAudit(params.actor, keyId, 'service:permission_grant',
+        'Granted the service-level learning:delete capability through explicit owner-scoped key provisioning.'));
     }
-  }
+  });
   return result;
 }
 
@@ -387,7 +385,7 @@ export function revokeWhiteHackerKey(keyId: string, actor: OperatorUser): boolea
     }
   });
   if (revoked) {
-    recordAdminAudit(actor, keyId, 'service:key_revoke', 'Revoked a service public key.');
+    appendAuditLog(adminAudit(actor, keyId, 'service:key_revoke', 'Revoked a service public key.'));
   }
   return revoked;
 }
@@ -403,7 +401,7 @@ export function revokeWhiteHackerService(actor: OperatorUser): boolean {
     }
   });
   if (revoked) {
-    recordAdminAudit(actor, 'all', 'service:revoke', 'Revoked the service identity.');
+    appendAuditLog(adminAudit(actor, 'all', 'service:revoke', 'Revoked the service identity.'));
   }
   return revoked;
 }

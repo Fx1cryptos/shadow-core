@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import express from 'express';
 import fs from 'node:fs';
@@ -261,15 +262,73 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     const existingSecondaryPermissions = [...store.loadState().serviceIntegrations[0].keys
       .find((key) => key.id === 'key-secondary')!.permissions];
     const deletionPair = crypto.generateKeyPairSync('ed25519');
-    const deletionProvision = serviceAuth.provisionWhiteHackerKey({
+    const deleteKey = {
       accountId,
       permissions: ['service:verify', 'learning:delete'],
       keyId: 'key-delete',
       publicKeyPem: deletionPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
       expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
       actor,
+    };
+    const deleteRequest = () => signedRequest({ privateKey: deletionPair.privateKey, keyId: deleteKey.keyId }).request;
+    const auditPath = path.join(testDir, '.fx1-data', 'audit.jsonl');
+    const eventsForDeleteKey = () => fs.readFileSync(auditPath, 'utf8').split('\n')
+      .flatMap(line => {
+        try { return [JSON.parse(line)]; } catch { return []; }
+      })
+      .filter(event => event.serviceKeyId === deleteKey.keyId);
+    const append = fs.appendFileSync;
+
+    await testContext.test('a failed provisioning audit keeps delete unavailable', t => {
+      t.mock.method(fs, 'appendFileSync', (...args: Parameters<typeof append>) => {
+        const [file, data, options] = args;
+        if (typeof file === 'number') throw new Error('Provision audit unavailable');
+        return append(file, data, options);
+      });
+      assert.throws(() => serviceAuth.provisionWhiteHackerKey(deleteKey), store.PersistentStateError);
+      assert.equal(invoke(deleteRequest(), 'learning:delete').statusCode, 503);
+      assert.equal(eventsForDeleteKey().length, 0);
     });
-    assert.equal(deletionProvision.ok, true);
+
+    await testContext.test('a torn permission grant audit keeps delete unavailable', t => {
+      t.mock.method(fs, 'appendFileSync', (...args: Parameters<typeof append>) => {
+        const [file, data, options] = args;
+        if (typeof file === 'number' && String(data).includes('service:permission_grant')) {
+          // Persist a prefix to model interruption during the append.
+          append(file, Buffer.from(data).subarray(0, 20), options);
+          throw new Error('Grant audit interrupted');
+        }
+        return append(file, data, options);
+      });
+      assert.throws(() => serviceAuth.provisionWhiteHackerKey(deleteKey), store.PersistentStateError);
+      assert.deepEqual(eventsForDeleteKey().map(event => event.action), ['service:key_provision']);
+      // Check authorization again while the completion write is still unavailable.
+      t.mock.restoreAll();
+      t.mock.method(fs, 'appendFileSync', (...args: Parameters<typeof append>) => {
+        const [file, data, options] = args;
+        if (typeof file === 'number') throw new Error('Grant audit unavailable');
+        return append(file, data, options);
+      });
+      assert.equal(invoke(deleteRequest(), 'learning:delete').statusCode, 503);
+    });
+
+    await testContext.test('a fresh process completes the audit and retry returns duplicate', () => {
+      const storeUrl = new URL('./store.ts', import.meta.url).href;
+      const recovered = spawnSync(process.execPath, [
+        '--import', import.meta.resolve('tsx'), '--input-type=module', '-e',
+        `import { loadState } from ${JSON.stringify(storeUrl)};
+         const service = loadState().serviceIntegrations[0];
+         if (!service.permissions.includes('learning:delete') ||
+             !service.keys.some(key => key.id === 'key-delete')) process.exit(1);`,
+      ], { encoding: 'utf8' });
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.deepEqual(serviceAuth.provisionWhiteHackerKey(deleteKey), { ok: false, reason: 'duplicate' });
+      assert.deepEqual(eventsForDeleteKey().map(event => event.action),
+        ['service:key_provision', 'service:permission_grant']);
+      assert.ok(eventsForDeleteKey().every(event => event.initiatedByOperatorId === actor.id));
+      assert.equal(invoke(deleteRequest(), 'learning:delete').nextCalled, true);
+    });
+
     const afterDeletionGrant = store.loadState().serviceIntegrations[0];
     assert.ok(afterDeletionGrant.permissions.includes('learning:delete'));
     assert.deepEqual(afterDeletionGrant.keys.find((key) => key.id === 'key-delete')!.permissions,

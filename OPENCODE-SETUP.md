@@ -93,11 +93,12 @@ CodeRabbit is not connected or configured here, and has not reviewed these branc
 
 ## Recovery
 
-- Check `opencode --version` and `opencode service status`; use `opencode service restart` or `opencode service start` to recover the local server.
-- If a server password or inherited secret may have been exposed, first stop the exact OpenCode server process and disable its Tailscale Serve exposure. Do not merely close or sanitize the client shell.
-- Generate a new unique server password in the protected secret store, replace the server process environment, and start a fresh server process. Confirm the old PID has exited, the new PID is the one bound to the expected loopback port, and no stale process remains.
-- Re-enable Tailscale Serve only after verifying the new server process and password; then re-pair clients. Rotate any other credentials that were present in the old server environment.
-- Disable private exposure with `tailscale serve reset`, then confirm `tailscale serve status`; never use Funnel.
+- If there is no suspected secret exposure, check `opencode --version` and `opencode service status`; use `opencode service restart` or `opencode service start` to recover the local server.
+- If a server password or inherited secret may have been exposed:
+  1. Disable Tailscale Serve with `tailscale serve reset` and confirm with `tailscale serve status`. Stop the exact OpenCode server process. Closing the client shell does not stop that process.
+  2. Generate a new unique server password in the protected secret store and rotate any other credentials that were present in the old server environment.
+  3. Start a fresh server process with the replacement environment. Confirm the old PID has exited and no stale server process remains. Verify the new PID is bound to the expected loopback port and the new password works locally.
+- After recovery, re-enable Tailscale Serve and re-pair clients only if private exposure is still needed. If exposure should remain disabled, leave Serve off; if it is active, run `tailscale serve reset` and confirm with `tailscale serve status`. Never use Funnel.
 - If a repo is unexpectedly dirty, stop OpenCode and inspect `git status --short --branch`; never clean or reset.
 
 ## References

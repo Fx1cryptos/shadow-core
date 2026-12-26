@@ -94,7 +94,10 @@ export interface ServiceReplayRecord {
   expiresAt: string;
 }
 
+type AuditInput = Omit<AuditLogEntry, 'id' | 'timestamp'>;
+
 export interface FX1PersistedState {
+  pendingAudit?: { offset: number; entries: AuditLogEntry[] };
   providerBudget?: { day: string; reservedMicros: number };
   version: number;
   operators: StoredOperator[];
@@ -501,6 +504,15 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     if (settings[field] !== undefined && !valid(settings[field])) throw new PersistentStateError();
   }
 
+  const pendingAudit = value.pendingAudit;
+  if (pendingAudit !== undefined && (
+    !isRecord(pendingAudit) || typeof pendingAudit.offset !== 'number' ||
+    !Number.isSafeInteger(pendingAudit.offset) || pendingAudit.offset < 0 ||
+    !Array.isArray(pendingAudit.entries) || !pendingAudit.entries.length ||
+    pendingAudit.entries.some(entry =>
+      !isStringRecord(entry, ['id', 'timestamp', 'actor', 'role', 'action', 'outcome', 'detail']))
+  )) throw new PersistentStateError();
+
   return {
     ...structuredClone(DEFAULT_STATE),
     ...value,
@@ -553,12 +565,17 @@ function replaceStateFileDurably(temporaryFile: string): void {
     if (result.error || result.status !== 0) throw result.error ?? new Error('Atomic state replacement failed on Windows.');
   } else {
     fs.renameSync(temporaryFile, STATE_FILE);
-    const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
-    try {
-      fs.fsyncSync(directoryDescriptor);
-    } finally {
-      fs.closeSync(directoryDescriptor);
-    }
+    syncDataDirectory();
+  }
+}
+
+function syncDataDirectory(): void {
+  if (process.platform === 'win32') return;
+  const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
+  try {
+    fs.fsyncSync(directoryDescriptor);
+  } finally {
+    fs.closeSync(directoryDescriptor);
   }
 }
 
@@ -624,7 +641,7 @@ export function loadState(): FX1PersistedState {
   if (stateCache) {
     try {
       if (!readExistingState()) throw new PersistentStateError();
-      return stateCache;
+      return reconcilePendingAudit(stateCache);
     } catch (error) {
       stateCache = null;
       throw new PersistentStateError({ cause: error });
@@ -633,7 +650,7 @@ export function loadState(): FX1PersistedState {
   const existing = readExistingState();
   if (existing) {
     stateCache = existing;
-    return stateCache;
+    return reconcilePendingAudit(stateCache);
   }
   const initialState = structuredClone(DEFAULT_STATE);
   saveState(initialState);
@@ -683,6 +700,73 @@ export function updateState(mutator: (draft: FX1PersistedState) => void): FX1Per
   return draft;
 }
 
+// The single writer journals the audit batch in the same replacement as the
+// grant. No caller may use that state until the audit has reached the JSONL log.
+export function updateStateWithAudit(
+  mutator: (draft: FX1PersistedState, audit: (entry: AuditInput) => void) => void,
+): void {
+  updateState(draft => {
+    const entries: AuditLogEntry[] = [];
+    mutator(draft, entry => entries.push(createAuditEntry(entry)));
+    if (entries.length) {
+      draft.pendingAudit = { offset: fs.statSync(AUDIT_FILE, { throwIfNoEntry: false })?.size ?? 0, entries };
+    }
+  });
+  loadState();
+}
+
+function reconcilePendingAudit(state: FX1PersistedState): FX1PersistedState {
+  const pending = state.pendingAudit;
+  if (!pending) return state;
+  const { offset, entries } = pending;
+  try {
+    const descriptor = fs.openSync(AUDIT_FILE, 'a+', 0o600);
+    try {
+      const size = fs.fstatSync(descriptor).size;
+      const boundary = Buffer.alloc(1);
+      if (size < offset || (offset > 0 && fs.readSync(descriptor, boundary, 0, 1, offset - 1) !== 1)) {
+        throw new Error('Audit log changed during a pending transaction.');
+      }
+      const lines = entries.map((entry, index) => Buffer.from(
+        (index === 0 && offset > 0 && boundary[0] !== 0x0a ? '\n' : '') + JSON.stringify(entry) + '\n'
+      ));
+      const expected = Buffer.concat(lines);
+      let remaining = size - offset;
+      if (remaining > expected.length) throw new Error('Audit log changed during a pending transaction.');
+      const written = Buffer.alloc(remaining);
+      let read = 0;
+      while (read < written.length) {
+        const count = fs.readSync(descriptor, written, read, written.length - read, offset + read);
+        if (!count) throw new Error('Audit log changed during a pending transaction.');
+        read += count;
+      }
+      if (!written.equals(expected.subarray(0, remaining))) {
+        throw new Error('Audit log changed during a pending transaction.');
+      }
+      // Resume after the exact prefix already written, including a torn line.
+      for (const line of lines) {
+        if (remaining < line.length) fs.appendFileSync(descriptor, line.subarray(remaining));
+        remaining = Math.max(0, remaining - line.length);
+      }
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    syncDataDirectory();
+    const { pendingAudit: _completed, ...completed } = state;
+    saveState(completed);
+    return completed;
+  } catch (error) {
+    throw new PersistentStateError({ cause: error });
+  }
+}
+
+function finishPendingAudit(): void {
+  // Audit writers must not append behind an unfinished transaction.
+  const state = stateCache ?? readExistingState();
+  if (state?.pendingAudit) loadState();
+}
+
 export function createInitialAdmin(operator: StoredOperator): boolean {
   ensureDataDir();
   // Validate or initialize state before reserving the one-time claim marker.
@@ -709,13 +793,18 @@ export function createInitialAdmin(operator: StoredOperator): boolean {
   }
 }
 
-export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): AuditLogEntry {
-  ensureDataDir();
-  const full: AuditLogEntry = {
+function createAuditEntry(entry: AuditInput): AuditLogEntry {
+  return {
     id: crypto.randomUUID(),
     timestamp: new Date().toISOString(),
     ...entry,
   };
+}
+
+export function appendAuditLog(entry: AuditInput): AuditLogEntry {
+  finishPendingAudit();
+  ensureDataDir();
+  const full = createAuditEntry(entry);
   fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600, flush: true });
   if (entry.actorType === 'service') observeService(entry.outcome === 'denied');
   return full;
@@ -784,6 +873,7 @@ function readAuditTail(filePath: string, limit: number): string[] {
 }
 
 export function readAuditLogs(limit = 100): AuditLogEntry[] {
+  finishPendingAudit();
   ensureDataDir();
   if (!fs.existsSync(AUDIT_FILE)) return [];
   const boundedLimit = Math.max(0, Math.min(Math.trunc(limit), 500));
