@@ -23,6 +23,7 @@ test('authentication and startup show the SHADOWCORE identity', () => {
   const login = renderToStaticMarkup(createElement(AuthGate, {
     needsSetup: false, hasEnvPasscode: false, onAuthenticated: () => {},
   }));
+  assert.match(login, /<h1\b[^>]*>\s*SHADOWCORE\s*<\/h1>/);
   assert.match(login, /Sign in with your local SHADOWCORE operator credentials\./);
   assert.match(renderToStaticMarkup(createElement(App)), /Initializing SHADOWCORE Heart\.\.\./);
 });
