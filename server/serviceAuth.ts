@@ -21,13 +21,13 @@ const SERVICE_PERMISSIONS: ServicePermission[] = [
   'learning:read',
   'learning:write',
   'learning:review',
-  'learning:delete',
   'observations:write',
   'feedback:write',
   'devices:read',
   'devices:manage',
   'brain:query',
 ];
+const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [...SERVICE_PERMISSIONS, 'learning:delete'];
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 
@@ -287,7 +287,7 @@ export function provisionWhiteHackerKey(params: {
   const scoped = accountId !== undefined || permissions !== undefined;
   if (scoped && (!accountOwner(accountId, params.actor.id) || !Array.isArray(permissions) ||
     !permissions.length || new Set(permissions).size !== permissions.length ||
-    permissions.some(p => ![...SERVICE_PERMISSIONS, 'owner:session:revoke'].includes(p)))) {
+    permissions.some(p => ![...ALL_SERVICE_PERMISSIONS, 'owner:session:revoke'].includes(p)))) {
     return { ok: false, reason: 'invalid' };
   }
   const keyId = typeof params.keyId === 'string' ? params.keyId.trim() : '';
@@ -313,6 +313,7 @@ export function provisionWhiteHackerKey(params: {
   }
 
   let result: ServiceKeyProvisionResult = { ok: false, reason: 'invalid' };
+  let grantedLearningDelete = false;
   const now = new Date().toISOString();
   updateState((draft) => {
     let service = draft.serviceIntegrations.find((entry) => entry.id === SERVICE_ID);
@@ -340,7 +341,12 @@ export function provisionWhiteHackerKey(params: {
       draft.serviceIntegrations.push(service);
     }
     const requested = permissions as ServicePermission[] | undefined;
-    if (requested?.some(p => p !== 'owner:session:revoke' && !service!.permissions.includes(p))) return;
+    const explicitlyRequestsDelete = scoped && requested?.includes('learning:delete') === true;
+    if (requested?.some(p => p !== 'owner:session:revoke' && p !== 'learning:delete' && !service!.permissions.includes(p))) return;
+    if (explicitlyRequestsDelete && !service.permissions.includes('learning:delete')) {
+      service.permissions.push('learning:delete');
+      grantedLearningDelete = true;
+    }
     if (requested?.includes('owner:session:revoke') && !service.permissions.includes('owner:session:revoke')) {
       service.permissions.push('owner:session:revoke');
     }
@@ -351,7 +357,7 @@ export function provisionWhiteHackerKey(params: {
       publicKeyPem: canonicalPublicKey,
       createdAt: now,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      permissions: requested ?? service.permissions.filter(p => p !== 'owner:session:revoke'),
+      permissions: requested ?? service.permissions.filter(p => p !== 'owner:session:revoke' && p !== 'learning:delete'),
     };
     service.keys.push(key);
     result = {
@@ -362,6 +368,10 @@ export function provisionWhiteHackerKey(params: {
   });
   if (result.ok) {
     recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.');
+    if (grantedLearningDelete) {
+      recordAdminAudit(params.actor, keyId, 'service:permission_grant',
+        'Granted the service-level learning:delete capability through explicit owner-scoped key provisioning.');
+    }
   }
   return result;
 }

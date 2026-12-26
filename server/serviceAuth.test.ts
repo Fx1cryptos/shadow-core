@@ -60,6 +60,7 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
   const originalCwd = process.cwd();
   const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-service-auth-'));
   const originalNodeEnv = process.env.NODE_ENV;
+  const originalHeartOwners = process.env.FX1_HEART_ACCOUNT_OWNERS;
   process.chdir(testDir);
   process.env.NODE_ENV = 'test';
 
@@ -107,7 +108,6 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       'learning:read',
       'learning:write',
       'learning:review',
-      'learning:delete',
       'observations:write',
       'feedback:write',
       'devices:read',
@@ -255,6 +255,38 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.deepEqual(store.loadState().serviceIntegrations[0].permissions, ['service:verify']);
     assert.equal(invoke(secondary(), 'brain:query').statusCode, 403);
     assert.equal(invoke(secondary()).nextCalled, true);
+
+    const accountId = 'fx1_' + 'a'.repeat(64);
+    process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [accountId]: actor.id });
+    const existingSecondaryPermissions = [...store.loadState().serviceIntegrations[0].keys
+      .find((key) => key.id === 'key-secondary')!.permissions];
+    const deletionPair = crypto.generateKeyPairSync('ed25519');
+    const deletionProvision = serviceAuth.provisionWhiteHackerKey({
+      accountId,
+      permissions: ['service:verify', 'learning:delete'],
+      keyId: 'key-delete',
+      publicKeyPem: deletionPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.equal(deletionProvision.ok, true);
+    const afterDeletionGrant = store.loadState().serviceIntegrations[0];
+    assert.ok(afterDeletionGrant.permissions.includes('learning:delete'));
+    assert.deepEqual(afterDeletionGrant.keys.find((key) => key.id === 'key-delete')!.permissions,
+      ['service:verify', 'learning:delete']);
+    assert.deepEqual(afterDeletionGrant.keys.find((key) => key.id === 'key-secondary')!.permissions,
+      existingSecondaryPermissions);
+
+    const defaultPair = crypto.generateKeyPairSync('ed25519');
+    const defaultProvision = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-default-after-delete',
+      publicKeyPem: defaultPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.equal(defaultProvision.ok, true);
+    assert.equal(store.loadState().serviceIntegrations[0].keys
+      .find((key) => key.id === 'key-default-after-delete')!.permissions.includes('learning:delete'), false);
     store.updateState((draft) => {
       draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(0).toISOString();
     });
@@ -333,6 +365,8 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     process.chdir(originalCwd);
     if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = originalNodeEnv;
+    if (originalHeartOwners === undefined) delete process.env.FX1_HEART_ACCOUNT_OWNERS;
+    else process.env.FX1_HEART_ACCOUNT_OWNERS = originalHeartOwners;
     await removeTemporaryDirectory(testDir);
   }
 });

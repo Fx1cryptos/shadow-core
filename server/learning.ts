@@ -491,26 +491,28 @@ export async function loadApprovedKnowledge(
         FROM approved_lineage
        WHERE supersedes_id IS NOT NULL
     ) `;
-    const instructionResult = await client.query(
+    const retrieval = await client.query(
       `${lineage}
-       SELECT ${selectColumns}
-         FROM fx1_learning_records
-        WHERE account_id = $1 AND status = 'approved'
-          AND kind = 'instruction'
-          AND ${deletionGuard}
-          AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
-        ORDER BY updated_at DESC LIMIT 10`,
-      [credential.accountId],
-    );
-    const referenceResult = await client.query(
-      `${lineage}
-       SELECT ${selectColumns}
-         FROM fx1_learning_records
-        WHERE account_id = $1 AND status = 'approved'
-          AND kind <> 'instruction'
-          AND ${deletionGuard}
-          AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
-        ORDER BY updated_at DESC LIMIT 20`,
+       , instructions AS (
+         SELECT ${selectColumns}, 'instruction'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND kind = 'instruction'
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC LIMIT 10
+       ), reference_items AS (
+         SELECT ${selectColumns}, 'reference'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND kind <> 'instruction'
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC LIMIT 20
+       )
+       SELECT * FROM instructions
+       UNION ALL
+       SELECT * FROM reference_items`,
       [credential.accountId],
     );
     const mapRows = (rows: Array<Record<string, unknown>>, limit: number): ApprovedKnowledge[] => {
@@ -537,8 +539,8 @@ export async function loadApprovedKnowledge(
     // Owner instructions have their own bounded retrieval budget and cannot be
     // displaced by reference notes filling the reference window.
     const items = [
-      ...mapRows(instructionResult.rows, 8_000),
-      ...mapRows(referenceResult.rows, 16_000),
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'instruction'), 8_000),
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'reference'), 16_000),
     ];
     credential.recheck?.();
     return items;

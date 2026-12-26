@@ -144,15 +144,14 @@ test('approved knowledge retrieval omits a predecessor only after its successor 
     deviceId: '123e4567-e89b-42d3-a456-426614174000',
     deviceToken: 'A'.repeat(43),
   }, runner);
-  const retrieval = statements.find((sql) => sql.includes('SELECT record_id, title, content')) ?? '';
+  const retrieval = statements.find((sql) => sql.includes('WITH RECURSIVE approved_lineage') && sql.includes('reference_items')) ?? '';
   assert.match(retrieval, /account_id = \$1 AND status = 'approved'/);
-  assert.match(retrieval, /WITH RECURSIVE approved_lineage/);
   assert.match(retrieval, /JOIN approved_lineage child ON child\.supersedes_id = parent\.record_id/);
-  assert.match(retrieval, /LIMIT 10/);
-  const reference = statements.find((sql) => sql.includes("kind <> 'instruction'")) ?? '';
-  assert.match(reference, /WITH RECURSIVE approved_lineage/);
-  assert.match(reference, /LIMIT 20/);
+  assert.match(retrieval, /kind = 'instruction'[\s\S]*LIMIT 10/);
+  assert.match(retrieval, /kind <> 'instruction'[\s\S]*LIMIT 20/);
+  assert.equal((retrieval.match(/NOT EXISTS \(SELECT 1 FROM superseded WHERE superseded\.record_id = fx1_learning_records\.record_id\)/g) ?? []).length, 2);
   assert.match(retrieval, /deleted_at IS NULL/);
+  assert.equal(statements.filter((sql) => sql.includes('reference_items')).length, 1);
 });
 
 test('learning deletion erases content, scopes by account, and records a content-free audit event', async () => {
