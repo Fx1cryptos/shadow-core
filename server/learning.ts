@@ -243,8 +243,30 @@ async function insertLearningRecord(
   input: ReturnType<typeof validateCreateInput>,
 ): Promise<LearningRecord> {
   let version = 1;
+  let kind = input.kind;
+  let sourceType = input.sourceType;
   if (input.supersedesId) {
     version = await nextLearningVersion(client, credential.accountId, input.supersedesId);
+    // A correction is the transport type for every revision, but it must not
+    // erase the semantic purpose of an instruction in its approved ancestry.
+    const purpose = await client.query(
+      `WITH RECURSIVE ancestors AS (
+         SELECT record_id, supersedes_id, kind
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND record_id = $2 AND status = 'approved'
+         UNION
+         SELECT parent.record_id, parent.supersedes_id, parent.kind
+           FROM fx1_learning_records parent
+           JOIN ancestors child ON child.supersedes_id = parent.record_id
+          WHERE parent.account_id = $1 AND parent.status = 'approved'
+       )
+       SELECT EXISTS (SELECT 1 FROM ancestors WHERE kind = 'instruction') AS persistent_instruction`,
+      [credential.accountId, input.supersedesId],
+    );
+    if (purpose.rows[0]?.persistent_instruction === true) {
+      kind = 'instruction';
+      sourceType = 'owner_instruction';
+    }
   }
 
   const recordId = crypto.randomUUID();
@@ -257,15 +279,15 @@ async function insertLearningRecord(
      VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12${hasCategory ? ', $13' : ''})
      RETURNING *`,
     [
-      credential.accountId, recordId, input.kind, input.title, input.content,
-      input.sourceType, input.sourceName, sourceSha256, input.confidence,
+      credential.accountId, recordId, kind, input.title, input.content,
+      sourceType, input.sourceName, sourceSha256, input.confidence,
       version, input.supersedesId, credential.deviceId,
       ...(hasCategory ? [input.category] : []),
     ],
   );
   await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.proposed', {
-    kind: input.kind,
-    sourceType: input.sourceType,
+    kind,
+    sourceType,
     confidence: input.confidence,
     version,
   }, recordId);
@@ -338,9 +360,10 @@ export async function revokeDevice(
 export async function createLearningRecord(
   credential: DeviceCredential,
   input: CreateLearningInput,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningRecord> {
   const validated = validateCreateInput(input);
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const record = await insertLearningRecord(client, credential, validated);
     credential.recheck?.();
