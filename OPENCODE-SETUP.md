@@ -93,19 +93,34 @@ CodeRabbit is not connected or configured here, and has not reviewed these branc
 
 ## Recovery
 
-1. Disable Tailscale Serve with `tailscale serve reset` and confirm with `tailscale serve status` before recovering either server. Identify how the server was launched:
-   - **Foreground (`opencode serve`):** Identify the exact server PID from the listener and confirm its command line. Stop that PID with `Stop-Process -Id <PID>` on Windows or `kill -TERM <PID>` on Kali/Linux (replace `<PID>` with the confirmed number). Confirm it exited. Closing a client shell does not stop the server.
-   - **Managed background service:** Check `opencode service status` and run `opencode service set hostname 127.0.0.1`. Changing the setting stops the managed service and stores the loopback binding for its next start. Confirm the old listener is gone. Managed service controls apply only to the background service.
-2. If exposure is suspected, generate a new unique server password in the protected secret store. Rotate every credential inherited by the old process and every credential saved in OpenCode's server credential store, including provider API keys and OAuth tokens saved through `/connect` or `opencode auth login`. Changing the server password alone does not revoke those credentials.
-3. Start with a clean development environment. After suspected exposure, use only replacement credentials.
-   - **Foreground:** Supply `OPENCODE_PASSWORD` to the process through a protected secret mechanism, then run `opencode serve --hostname 127.0.0.1 --port 4096`, substituting the configured port if different. Keep the launch terminal private.
-   - **Managed:** Confirm `opencode service set hostname 127.0.0.1` succeeded before starting. If rotating the password, update the managed password with the documented `opencode service set password` command in a protected local session; keep the value out of shell history and logs. Update the service's saved environment to remove stale credentials. Run `opencode service start` and confirm the address with `opencode service status`.
-4. Inspect the actual TCP listeners on the host (replace `4096` with the configured port):
-   - Windows (PowerShell): `Get-NetTCPConnection -State Listen -LocalPort 4096 | Select-Object LocalAddress, LocalPort, OwningProcess`
-   - Kali/Linux: `sudo ss -ltnp 'sport = :4096'`
+### Routine recovery (no suspected exposure)
 
-   Confirm the expected server PID owns the `127.0.0.1` listener and no stale OpenCode server remains. Check all rows for that port and check the server PID for any other listeners. Keep Serve disabled if there is a wildcard bind (`0.0.0.0`, `::`, or `*`), a LAN, tailnet or public bind, or if the expected listener or its owner cannot be verified. Verify the password works locally.
-5. Only if private access is still needed, restore Tailscale Serve for the verified loopback port and re-pair clients. Never use Funnel.
+Keep the existing private Tailscale Serve configuration. Identify which server type you use and restart only that type using the matching instructions below. If you find evidence of exposure, switch to containment immediately.
+
+### Suspected exposure: contain before rotating credentials
+
+1. Disable Tailscale Serve with `tailscale serve reset` and confirm with `tailscale serve status` that no Serve configuration remains.
+2. Check for both server types, even if you expected only one:
+   - **Foreground:** Identify the exact `opencode serve` PID from the process list and listener ownership. Confirm the executable and serve subcommand, then stop that PID with `Stop-Process -Id <PID>` on Windows or `kill -TERM <PID>` on Kali/Linux. Replace `<PID>` with the confirmed number. Closing a client shell does not stop the server.
+   - **Managed background service:** Check `opencode service status`, then run `opencode service set disabled true` if the service is present. This stops the running background service and disables automatic service use. It does not stop foreground servers or prevent someone from explicitly starting the managed service; leave clients closed and do not start either server during containment.
+3. Confirm that neither server process remains, the managed service is stopped, and no listener remains on either server's configured port. Check the process list as well as the listener commands below, using both ports if they differ. If a process or listener remains or cannot be accounted for, resolve it before continuing.
+4. Only after containment is verified, replace the server password and revoke and replace every credential inherited by the old servers and every credential saved in OpenCode, including provider API keys and OAuth tokens saved through `/connect` or `opencode auth login`. Changing the server password does not revoke provider credentials. Remove stale values from the launch environment, managed service settings and saved OpenCode credentials before restarting.
+
+### Restart and verify
+
+Use a clean development environment. After suspected exposure, start only the server type you need and use only replacement credentials.
+
+- **Foreground:** For routine recovery, stop the exact foreground PID as described above and confirm it exited. Supply `OPENCODE_PASSWORD` through a protected environment or OS secret facility, then run `opencode serve --hostname 127.0.0.1 --port 4096`, substituting your configured port. Keep the launch terminal private.
+- **Managed:** Run `opencode service set hostname 127.0.0.1` before starting. Changing a setting stops the background service. If the password needs replacing, the documented `opencode service set password <value>` passes the secret in process arguments. Keeping it out of shell history does not hide it from process inspection, and the OpenCode docs do not show a stdin or secret-file input. Use this command only on an isolated single-user host or session where untrusted local users cannot inspect process arguments. Otherwise, use the foreground server with protected `OPENCODE_PASSWORD`. Run `opencode service start` and verify the address with `opencode service status`. Explicit start works even with automatic service use disabled.
+
+Inspect all TCP listeners on the configured port (replace `4096` if different):
+
+- Windows (PowerShell): `Get-NetTCPConnection -State Listen -LocalPort 4096 | Select-Object LocalAddress, LocalPort, OwningProcess`
+- Kali/Linux: `sudo ss -ltnp 'sport = :4096'`
+
+Confirm the expected PID owns the `127.0.0.1` listener. Check every row on that port and look for other listeners owned by that PID. Verify the password locally. If you see a wildcard bind (`0.0.0.0`, `::`, or `*`), a LAN, tailnet or public bind, or cannot verify the listener and its owner, stop and correct the configuration before using private access. Treat evidence of exposure as a containment incident.
+
+After containment, restore private Serve only if needed and only after these checks pass. Run `tailscale serve --bg 4096` with the verified port, check `tailscale serve status`, and reconnect clients to the private HTTPS URL. Never use Funnel.
 
 - If a repo is unexpectedly dirty, stop OpenCode and inspect `git status --short --branch`; never clean or reset.
 
@@ -114,6 +129,8 @@ CodeRabbit is not connected or configured here, and has not reviewed these branc
 - [OpenCode CLI and platforms](https://opencode.ai/docs/)
 - [OpenCode providers](https://opencode.ai/docs/providers/)
 - [OpenCode server pairing](https://opencode.ai/docs/cli/web/)
+- [OpenCode CLI and background service controls](https://opencode.ai/docs/cli/)
+- [Tailscale Serve CLI](https://tailscale.com/docs/reference/tailscale-cli/serve)
 - [OpenCode V2 permissions](https://opencode.ai/docs/permissions/)
 - [OpenCode Mobile](https://opencode.ai/mobile)
 - [Tailscale Serve HTTPS and access](https://tailscale.com/docs/features/tailscale-serve)
