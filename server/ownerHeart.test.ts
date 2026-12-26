@@ -108,9 +108,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   };
   mountCommandCentre(app);
   const url = await listen(app, t);
+  // A nested revocation must establish a new connection even if synchronous
+  // state writes keep the event loop busy past another socket's idle timeout.
+  const fixtureHeaders = { 'Content-Type': 'application/json', Connection: 'close' };
   const admin = (route: string, body: object, authorization = bearer) =>
     fetch(url + '/api/settings/service-integrations/white-hacker/' + route, {
-      method: 'POST', headers: { authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { ...fixtureHeaders, authorization }, body: JSON.stringify(body),
     });
   const pair = crypto.generateKeyPairSync('ed25519');
   const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
@@ -155,7 +158,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       headers['x-fx1-owner-assertion'] = Buffer.from(JSON.stringify(claims)).toString('base64url') + '.' +
         crypto.sign(null, Buffer.from(JSON.stringify(canonical)), bad ? proof.privateKey : pair.privateKey).toString('base64url');
     }
-    return () => fetch(origin + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
+    return () => fetch(origin + originalUrl, { method, body: rawBody, headers: { ...fixtureHeaders, ...headers } });
   }
   const brain = (changes = {}) => request('brain/query', body, 'brain:query', changes)();
   assert.equal((await brain()).status, 403);
