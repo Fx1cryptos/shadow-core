@@ -65,7 +65,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const { track } = createApplicationWork();
   registerOwnerApprovals(app, track, transaction);
   const { registerCommandCentre } = await import('./commandCentre.ts');
-  registerCommandCentre(app, track, transaction, async () => ({
+  const mountCommandCentre = (target: typeof app) => registerCommandCentre(target, track, transaction, async () => ({
     memory: 'unavailable', conversation: 'unavailable', providers: { deterministic: 'available',
       ollama: 'unavailable', gemini: 'disabled', anthropic: 'disabled', openai: 'disabled',
       groq: 'disabled', openrouter: 'disabled', cerebras: 'disabled', altare: 'disabled' },
@@ -89,12 +89,25 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       return { id: 'fixture', role: 'brain', content: 'fixture', createdAt: actor.createdAt };
     },
   });
-  const server = app.listen(0, '127.0.0.1');
-  t.after(() => { server.close(); });
-  await new Promise(resolve => server.once('listening', resolve));
-  const addr = server.address();
-  assert.ok(addr && typeof addr === 'object');
-  const url = 'http://127.0.0.1:' + addr.port;
+  async function listen(target: typeof app, context: typeof t) {
+    const server = target.listen(0, '127.0.0.1');
+    context.after(() => { server.close(); });
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', resolve);
+      server.once('error', reject);
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    return 'http://127.0.0.1:' + addr.port;
+  }
+  const freshCommandCentre = (context: typeof t) => {
+    const target = express();
+    target.use(express.json({ verify(req, _, buf) { (req as AuthenticatedServiceRequest).rawBody = buf; } }));
+    mountCommandCentre(target);
+    return listen(target, context);
+  };
+  mountCommandCentre(app);
+  const url = await listen(app, t);
   const admin = (route: string, body: object, authorization = bearer) =>
     fetch(url + '/api/settings/service-integrations/white-hacker/' + route, {
       method: 'POST', headers: { authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -129,7 +142,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId, rememberedDeviceId: null };
   const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
   const version = 'FX1-OWNER-SESSION-V1';
-  function request(route: string, data?: object, scope?: string, changes = {}, bad = false) {
+  function request(route: string, data?: object, scope?: string, changes = {}, bad = false, origin = url) {
     const method = data ? 'POST' : 'GET';
     const originalUrl = base + route;
     const rawBody = data && Buffer.from(JSON.stringify(data));
@@ -142,7 +155,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       headers['x-fx1-owner-assertion'] = Buffer.from(JSON.stringify(claims)).toString('base64url') + '.' +
         crypto.sign(null, Buffer.from(JSON.stringify(canonical)), bad ? proof.privateKey : pair.privateKey).toString('base64url');
     }
-    return () => fetch(url + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
+    return () => fetch(origin + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
   }
   const brain = (changes = {}) => request('brain/query', body, 'brain:query', changes)();
   assert.equal((await brain()).status, 403);
@@ -209,18 +222,20 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const input = { version: 'FX1-COMMAND-CENTRE-V1', accountId, deviceId, deviceToken };
   const cmd = { ...input, commandId: crypto.randomUUID(), command: 'verify-device', targetDeviceId: workstationId };
   const probe = { ...input, requestId: crypto.randomUUID() };
-  const verify = (changes = {}) => request(run, { ...cmd, ...changes }, 'devices:read')();
-  const snapshot = (changes = {}) => request(read, { ...probe, ...changes }, 'devices:read')();
-
   await t.test('Command Centre V1: strict envelopes, service limits, redaction and durable audit', async t => {
+    const origin = await freshCommandCentre(t);
+    const centreRequest = (route: string, data: object, scope?: string, changes = {}, bad = false) =>
+      request(route, data, scope, changes, bad, origin);
+    const verify = (changes = {}) => centreRequest(run, { ...cmd, ...changes }, 'devices:read')();
+    const snapshot = (changes = {}) => centreRequest(read, { ...probe, ...changes }, 'devices:read')();
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
     const advance = () => { now += 61_000; };
     advance();
-    assert.equal((await request(run, cmd)()).status, 403);
-    assert.equal((await request(run, cmd, 'brain:query')()).status, 403);
-    assert.equal((await request(run, cmd, 'devices:read', {}, true)()).status, 403);
-    assert.equal((await request(run, cmd, 'devices:read', { issuedAt: 1, expiresAt: 30 })()).status, 403);
+    assert.equal((await centreRequest(run, cmd)()).status, 403);
+    assert.equal((await centreRequest(run, cmd, 'brain:query')()).status, 403);
+    assert.equal((await centreRequest(run, cmd, 'devices:read', {}, true)()).status, 403);
+    assert.equal((await centreRequest(run, cmd, 'devices:read', { issuedAt: 1, expiresAt: 30 })()).status, 403);
     assert.equal((await verify({ accountId: other })).status, 403);
     assert.equal((await verify()).status, 429);
     advance();
@@ -239,10 +254,10 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.equal(await check(), true);
     devices.get(target.deviceId)!.revoked_at = new Date();
     assert.equal(await check(), false);
-    const race = request(run, cmd, 'devices:read');
+    const race = centreRequest(run, cmd, 'devices:read');
     assert.deepEqual((await Promise.all([race(), race()])).map(r => r.status).sort(), [200, 401]);
     advance();
-    const once = request(run, cmd, 'devices:read');
+    const once = centreRequest(run, cmd, 'devices:read');
     const success = await (await once()).json();
     assert.deepEqual(success, { version: input.version, commandId: cmd.commandId, command: cmd.command,
       outcome: 'verified', verified: true, reason: 'Workstation matches the active owner grant.',
@@ -262,8 +277,15 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.equal(denied.outcome, 'rejected');
     assert.equal(denied.verified, false);
     advance(); // Start a fresh command-rate window before the next success assertion.
-    assert.equal((await verify()).status, 200);
+    for (let n = 0; n < 5; n++) assert.equal((await verify()).status, 200);
     assert.equal((await verify()).status, 429);
+    await t.test('a fresh Command Centre instance has its own command budget', async t => {
+      const isolated = await freshCommandCentre(t);
+      const response = await request(run, cmd, 'devices:read', {}, false, isolated)();
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).verified, true);
+      assert.equal((await verify()).status, 429);
+    });
     const info = await (await snapshot()).json();
     assert.deepEqual(info, { version: input.version, requestId: probe.requestId, status: 'degraded',
       commands: ['verify-device'], checkedAt: new Date(info.checkedAt).toISOString() });
@@ -301,9 +323,9 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const centrePeer = process.env.WHITE_HACKER_COMMAND_CENTRE_CHECKOUT;
   await t.test('PR #19 adapter signs both calls and validates loopback handler echoes', {
     skip: !centrePeer && 'set WHITE_HACKER_COMMAND_CENTRE_CHECKOUT to test PR #19',
-  }, async () => {
+  }, async t => {
     const adapter = await import(pathToFileURL(path.resolve(centrePeer!, 'lib/shadowcore-command-centre.ts')).href);
-    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
+    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_ORIGIN: await freshCommandCentre(t), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
     const ownerSession = { accountId, deviceId, sessionReference: sessionRef };
     const info = await adapter.fetchCommandCentreStatus({ env, ownerSession });
     assert.equal(info.state, 'verified');
@@ -323,9 +345,9 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const current = process.env.WHITE_HACKER_CURRENT_CHECKOUT;
   await t.test('PR #19 c16b59a verifies the calling deployment only', {
     skip: !current && 'set WHITE_HACKER_CURRENT_CHECKOUT to test current adapter',
-  }, async () => {
+  }, async t => {
     const adapter = await import(pathToFileURL(path.resolve(current!, 'lib/shadowcore-command-centre.ts')).href);
-    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
+    const env = { ...peerEnv(deviceId, deviceToken), SHADOWCORE_ORIGIN: await freshCommandCentre(t), SHADOWCORE_COMMAND_CENTRE_ENABLED: 'true' };
     const ownerSession = { accountId, deviceId, sessionReference: sessionRef };
     const info = await adapter.fetchCommandCentreStatus({ env, ownerSession });
     assert.equal(info.state, 'verified');
