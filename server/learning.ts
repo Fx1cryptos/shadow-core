@@ -476,7 +476,7 @@ export async function loadApprovedKnowledge(
     // Follow approved ancestry through deleted tombstones. A deleted middle
     // revision must never make an older approved predecessor reappear.
     const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version, kind,
-              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category`;
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category, updated_at`;
     const lineage = `WITH RECURSIVE approved_lineage AS (
       SELECT record_id, supersedes_id
         FROM fx1_learning_records
@@ -512,7 +512,8 @@ export async function loadApprovedKnowledge(
        )
        SELECT * FROM instructions
        UNION ALL
-       SELECT * FROM reference_items`,
+       SELECT * FROM reference_items
+       ORDER BY retrieval_bucket, updated_at DESC, record_id`,
       [credential.accountId],
     );
     const mapRows = (rows: Array<Record<string, unknown>>, limit: number): ApprovedKnowledge[] => {

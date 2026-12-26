@@ -152,6 +152,7 @@ test('approved knowledge retrieval omits a predecessor only after its successor 
   assert.equal((retrieval.match(/NOT EXISTS \(SELECT 1 FROM superseded WHERE superseded\.record_id = fx1_learning_records\.record_id\)/g) ?? []).length, 2);
   assert.match(retrieval, /deleted_at IS NULL/);
   assert.equal(statements.filter((sql) => sql.includes('reference_items')).length, 1);
+  assert.match(retrieval, /ORDER BY retrieval_bucket, updated_at DESC, record_id/);
 });
 
 test('learning deletion erases content, scopes by account, and records a content-free audit event', async () => {

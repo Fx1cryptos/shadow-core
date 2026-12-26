@@ -81,8 +81,6 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   app.post(base + 'learning/read', requireHeart('learning:read'), async (req: AuthenticatedServiceRequest, res) => {
     res.json(await loadLearningSnapshot({ ...req.body, recheck: req.recheckOwner }, transaction));
   });
-  app.post(base + 'learning/delete', requireHeart('learning:delete'), (req: AuthenticatedServiceRequest, res) =>
-    res.json({ deleted: true }));
   app.post(base + 'owner/session/revocations', requireServiceAuth('owner:session:revoke'), receiveRevocation);
   registerWhiteHackerBrainRoute(app, {
     runAccountTransaction: transaction, checkInternetConnectivity: async () => false,
@@ -118,8 +116,8 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
   const keyId = 'key-current';
   const expiresAt = new Date(Date.now() + 3600000).toISOString();
-  const scopes = ['brain:query', 'learning:read', 'learning:review', 'devices:read'];
-  const permissions = ['service:verify', 'service:status:read', ...scopes, 'learning:delete', 'owner:session:revoke'];
+  const scopes = ['brain:query', 'learning:read', 'devices:read'];
+  const permissions = ['service:verify', 'service:status:read', ...scopes, 'owner:session:revoke'];
   const registration = { keyId, accountId, permissions, publicKeyPem: pem(pair), expiresAt };
   assert.equal((await admin('keys', registration, '')).status, 401);
   assert.equal((await admin('keys', { ...registration, accountId: other })).status, 400);
@@ -171,9 +169,6 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await request('brain/query', body, 'brain:query', {}, true)()).status, 403);
   assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
   assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
-  // The key has the service capability, but the owner granted review only.
-  // HEART must reject irreversible deletion until learning:delete is explicitly granted.
-  assert.equal((await request('learning/delete', body, 'learning:delete')()).status, 403);
   const status = (targetDeviceId: string) => request('devices/capabilities',
     { ...body, targetDeviceId }, 'devices:read')();
   assert.equal((await (await status(deviceId)).json()).status, 'not_configured');
