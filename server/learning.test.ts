@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PoolClient } from 'pg';
-import { LearningRequestError, nextLearningVersion } from './learning.ts';
+import { saveBrainInteraction, createLearningRecord, LearningRequestError, nextLearningVersion } from './learning.ts';
 
 function fakeClient(previousRows: Array<Record<string, unknown>>, childRows: Array<Record<string, unknown>>) {
   const statements: string[] = [];
@@ -36,4 +36,32 @@ test('learning revisions reject missing or unapproved predecessors', async () =>
   const proposed = fakeClient([{ version: 1, status: 'proposed' }], []);
   await assert.rejects(nextLearningVersion(proposed.client, 'fx1_test', 'record-1'),
     (error: unknown) => error instanceof LearningRequestError && error.status === 409);
+});
+
+test('MIND rejects credential-like text and private paths before any transaction', async () => {
+  for (const content of ['password: synthetic', 'file:///private/example', 'Bearer synthetic']) {
+    await assert.rejects(createLearningRecord({ accountId: 'test', deviceId: 'test', deviceToken: 'test' },
+      { kind: 'lesson', title: 'Test', content, confidence: 1, sourceName: 'fixture' }),
+      (error: unknown) => error instanceof LearningRequestError && error.message === 'Sensitive learning material is not accepted.');
+  }
+});
+
+test('revocation during persistence rejects the transaction before commit', async () => {
+  let revoked = false;
+  let committed = false;
+  const credential = {
+    accountId: 'fx1_' + 'a'.repeat(64), deviceId: '11111111-1111-4111-8111-111111111111',
+    deviceToken: 'a'.repeat(43), recheck() { if (revoked) throw new LearningRequestError('Revoked.', 403); },
+  };
+  await assert.rejects(saveBrainInteraction(credential, {
+    prompt: 'fixture', answer: 'fixture', provider: 'deterministic', model: 'fixture',
+  }, async (_, operation) => {
+    const result = await operation({ query: async (sql: string) => {
+      if (sql.includes('INSERT INTO fx1_learning_events')) revoked = true;
+      return { rowCount: 1 };
+    } } as unknown as PoolClient);
+    committed = true;
+    return result;
+  }), /Revoked/);
+  assert.equal(committed, false);
 });

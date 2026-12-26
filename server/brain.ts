@@ -1,3 +1,4 @@
+import { enabled, reserveCloudCall } from './providerPolicy.ts';
 import { createAltare } from './altare.ts';
 import crypto from 'node:crypto';
 import type {
@@ -49,15 +50,25 @@ export function cloudProviderConfiguration() {
   const openaiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
   const anthropicConfigured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
   const cerebrasConfigured = Boolean(process.env.CEREBRAS_API_KEY?.trim());
-  return { geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured };
+  const groqConfigured = Boolean(process.env.GROQ_API_KEY?.trim() && process.env.GROQ_MODEL?.trim());
+  const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY?.trim() && process.env.OPENROUTER_MODEL?.trim());
+  return { groqConfigured, openrouterConfigured, geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured };
 }
 
 export async function getProviderStatuses(internetConnected: boolean): Promise<ProviderStatus[]> {
   const state = loadState();
-  const { geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured } = cloudProviderConfiguration();
-  const ollamaProbe = await probeOllama(state.settings.ollamaBaseUrl);
+  const { groqConfigured, openrouterConfigured, geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured } = cloudProviderConfiguration();
+  const ollamaProbe = enabled('ollama') ? await probeOllama(state.settings.ollamaBaseUrl)
+    : { reachable: false, models: [] };
+  const optional = (id: 'groq' | 'openrouter', configured: boolean): ProviderStatus => ({
+    id, name: id === 'groq' ? 'Groq' : 'OpenRouter', kind: 'cloud', configured,
+    activeModel: process.env[id.toUpperCase() + '_MODEL']?.trim() || '',
+    availability: internetConnected && configured ? 'unverified' : 'unavailable',
+    reachable: false, note: 'Explicit selection required; availability unverified',
+  });
 
-  return [
+  const statuses: ProviderStatus[] = [
+    optional('groq', groqConfigured), optional('openrouter', openrouterConfigured),
     {
       id: 'gemini',
       name: 'Google Gemini',
@@ -119,8 +130,8 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'Ollama (Local LLM)',
       kind: 'local',
       configured: Boolean(state.settings.ollamaBaseUrl),
-      availability: ollamaProbe.reachable ? 'verified' : 'unavailable',
-      reachable: ollamaProbe.reachable,
+      availability: ollamaProbe.reachable && !!ollamaProbe.models[0]?.trim() ? 'verified' : 'unavailable',
+      reachable: ollamaProbe.reachable && !!ollamaProbe.models[0]?.trim(),
       activeModel: ollamaProbe.models[0] || state.settings.ollamaModel,
       note: ollamaProbe.reachable
         ? `Connected locally (${ollamaProbe.models.length} model(s) installed)`
@@ -137,6 +148,9 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       note: 'Always available offline for local correlation and safety checks',
     },
   ];
+  return statuses.map(p => p.id !== 'deterministic' && (!enabled(p.id) ||
+    (p.kind === 'cloud' && state.settings.airGapForced))
+    ? { ...p, configured: false, availability: 'unavailable', reachable: false, note: 'Disabled by policy' } : p);
 }
 
 export function selectBrainProvider(
@@ -349,7 +363,7 @@ export function retrieveApprovedKnowledge(
     .map((entry) => entry.item);
 }
 
-const altare = createAltare(process.env);
+const altare = createAltare({ ...process.env, ALTARE_ENABLED: 'false' });
 
 export async function queryBrain(params: {
   prompt: string;
@@ -432,10 +446,11 @@ export async function queryBrain(params: {
 
   const outcome = await withDeterministicFallback(
     params.signal,
-    () => requestBrainProvider(
-      chosen!, fullUserPrompt, systemInstruction, state.settings.ollamaBaseUrl,
-      { signal: params.signal },
-    ),
+    async () => {
+      if (chosen.kind === 'cloud') reserveCloudCall(chosen.id);
+      return requestBrainProvider(chosen, fullUserPrompt, systemInstruction, state.settings.ollamaBaseUrl,
+        { signal: params.signal });
+    },
     (reason) => runDeterministicBrain(
       params.prompt,
       scopes,

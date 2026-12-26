@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
@@ -37,7 +38,7 @@ import {
   type LearningKind,
   type ApprovedKnowledge,
 } from './server/learning.ts';
-import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
+import { withAccountTransaction, assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -152,7 +153,8 @@ async function respondLearning<T>(
   statusCode = 200,
 ): Promise<void> {
   try {
-    res.status(statusCode).json(await operation());
+    const result = await operation();
+    res.status(statusCode).json(result);
   } catch (error) {
     sendLearningError(res, error);
   }
@@ -224,6 +226,13 @@ async function startServer() {
   const probes = registerProbes(app);
   app.use(applyHttpSecurityHeaders);
   app.use(probes.gate);
+  if (startupMode === 'production') {
+    // Probes are registered above. No independent browser login or provisioning surface.
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/integrations/white-hacker/v1/')) return next();
+      res.status(404).end();
+    });
+  }
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -459,6 +468,7 @@ async function startServer() {
   );
 
   registerEngineCapabilities(app, track);
+  registerCommandCentre(app, track, withAccountTransaction);
   registerWhiteHackerBrainRoute(app, { track });
   registerOwnerApprovals(app, track);
   app.post('/api/integrations/white-hacker/v1/owner/session/revocations',

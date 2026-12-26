@@ -47,7 +47,14 @@ test('provider HTTP adapters validate successful payloads and use mocked fetch',
     else process.env.CEREBRAS_API_KEY = originalCerebrasKey;
   });
 
+  for (const key of ['GROQ_API_KEY', 'OPENROUTER_API_KEY']) {
+    const original = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  }
   const cases: Array<{ id: ProviderStatus['id']; payload: unknown; expected: string; url: string }> = [
+    { id: 'groq', payload: { choices: [{ message: { content: 'sample' } }] }, expected: 'sample', url: 'https://api.groq.com/openai/v1/chat/completions' },
+    { id: 'openrouter', payload: { choices: [{ message: { content: 'sample' } }] }, expected: 'sample', url: 'https://openrouter.ai/api/v1/chat/completions' },
     { id: 'openai', payload: { choices: [{ message: { content: 'OpenAI test answer' } }] }, expected: 'OpenAI test answer', url: 'https://api.openai.com/v1/chat/completions' },
     { id: 'anthropic', payload: { content: [{ type: 'text', text: 'Anthropic test answer' }] }, expected: 'Anthropic test answer', url: 'https://api.anthropic.com/v1/messages' },
     { id: 'cerebras', payload: { choices: [{ message: { content: 'Cerebras test answer' } }] }, expected: 'Cerebras test answer', url: 'https://api.cerebras.ai/v1/chat/completions' },

@@ -98,8 +98,8 @@ export interface BrainInteractionInput {
   requestId?: string;
 }
 
-function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
 function requiredText(value: unknown, label: string, maximum: number): string {
@@ -175,6 +175,13 @@ function mapRecord(row: Record<string, unknown>): LearningRecord {
   };
 }
 
+function rejectSensitive(...fields: string[]) {
+  const sensitive = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:password|api[_-]?key|deviceToken|access_token)\s*["']?\s*[:=]|\bsk-[\w-]{16,}|file:\/\/|(?:\/home\/|\/Users\/|[a-z]:\\Users\\)/i;
+  if (fields.some(text => sensitive.test(text))) {
+    throw new LearningRequestError('Sensitive learning material is not accepted.', 400);
+  }
+}
+
 function validateCreateInput(input: CreateLearningInput): {
   kind: LearningKind;
   title: string;
@@ -192,6 +199,9 @@ function validateCreateInput(input: CreateLearningInput): {
     throw new LearningRequestError('Confidence must be a number from 0 to 1.', 400);
   }
   const content = requiredText(input.content, 'Content', MAX_LEARNING_CONTENT);
+  const title = requiredText(input.title, 'Title', 160);
+  const sourceName = requiredText(input.sourceName, 'Source name', 255);
+  rejectSensitive(content, title, sourceName);
   const supersedesId = input.supersedesId ? requiredText(input.supersedesId, 'Version reference', 36) : null;
   if (supersedesId && !isUuid(supersedesId)) {
     throw new LearningRequestError('Version reference is invalid.', 400);
@@ -204,9 +214,9 @@ function validateCreateInput(input: CreateLearningInput): {
     : input.kind === 'correction' ? 'answer_correction' : 'manual_observation';
   return {
     kind: input.kind,
-    title: requiredText(input.title, 'Title', 160),
+    title,
     content,
-    sourceName: requiredText(input.sourceName, 'Source name', 255),
+    sourceName,
     sourceType,
     confidence: input.confidence,
     supersedesId,
@@ -292,6 +302,7 @@ export async function revokeDevice(
     await appendEvent(client, credential.accountId, credential.deviceId, 'device.revoked', {
       targetDeviceId,
     });
+    credential.recheck?.();
   });
 }
 
@@ -302,7 +313,9 @@ export async function createLearningRecord(
   const validated = validateCreateInput(input);
   return withAccountTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
-    return insertLearningRecord(client, credential, validated);
+    const record = await insertLearningRecord(client, credential, validated);
+    credential.recheck?.();
+    return record;
   });
 }
 
@@ -338,6 +351,7 @@ export async function reviewLearningRecord(
       decision === 'approve' ? 'knowledge.approved' : 'knowledge.rejected', {
       version: record.version,
     }, recordId);
+    credential.recheck?.();
     return record;
   });
 }
@@ -352,6 +366,7 @@ export async function submitFeedback(params: {
     throw new LearningRequestError('Feedback category is invalid.', 400);
   }
   const note = requiredText(params.note, 'Feedback', 4_000);
+  rejectSensitive(note);
   if (params.correction && !['incorrect', 'incomplete'].includes(params.category)) {
     throw new LearningRequestError('A correction requires incorrect or incomplete feedback.', 400);
   }
@@ -375,6 +390,7 @@ export async function submitFeedback(params: {
       category: params.category,
       hasCorrection: Boolean(correction),
     }, correction?.recordId || null);
+    params.credential.recheck?.();
     return { feedbackId, correction };
   });
 }
@@ -434,6 +450,7 @@ export async function loadApprovedKnowledge(
         version: Number(row.version),
       });
     }
+    credential.recheck?.();
     return items;
   });
 }
@@ -462,6 +479,7 @@ export async function saveBrainInteraction(
       model,
       promptSha256: crypto.createHash('sha256').update(prompt, 'utf8').digest('hex'),
     });
+    credential.recheck?.();
     return interactionId;
   });
 }

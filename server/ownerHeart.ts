@@ -60,15 +60,17 @@ function verifyAssertion(req: AuthenticatedServiceRequest, permission: ServicePe
     !grant.scopes.includes(scope) || revoked(active.heart, grant) ||
     !active.heart.devices.some(d => d.accountId === c.accountId && d.deviceId === c.deviceId &&
       d.retiredAt === undefined && d.ownerId === grant.ownerId && d.expiresAt > Date.now() && d.scopes.includes(scope))) return;
-  return c;
+  return { ...c, workstationId: grant.workstationId };
 }
 
-export function requireHeart(permission: ServicePermission, timing?: ServiceAuthTimingObserver) {
+export function requireHeart(permission: ServicePermission, timing?: ServiceAuthTimingObserver,
+  admit?: (req: AuthenticatedServiceRequest, res: Response) => boolean) {
   const authenticate = requireServiceAuth(permission, timing);
   return (req: AuthenticatedServiceRequest, res: Response, next: NextFunction) => authenticate(req, res, () => {
     if (permission === 'service:verify' && req.header('X-FX1-Owner-Assertion') === undefined) return next();
     const action = 'heart:' + permission;
     try {
+      if (admit && !admit(req, res)) return;
       const claims = verifyAssertion(req, permission);
       // Reserve a digest of each owner JTI in the durable nonce ledger until expiry.
       const nonce = claims && crypto.createHash('sha256').update('owner:' + claims.jti).digest('base64url');
@@ -79,8 +81,10 @@ export function requireHeart(permission: ServicePermission, timing?: ServiceAuth
       updateState(draft => draft.serviceReplayRecords.push({ serviceId: 'white-hacker', keyId: claims.keyId,
         nonce, expiresAt: new Date(claims.expiresAt * 1000).toISOString() }));
       audit(req, action, true, 'Owner grant verified: ' + claims.scopes[0]);
+      req.ownerWorkstationId = claims.workstationId;
       req.recheckOwner = () => {
-        if (!verifyAssertion(req, permission)) {
+        const current = verifyAssertion(req, permission);
+        if (!current || current.workstationId !== claims.workstationId) {
           audit(req, action, false, 'Owner grant no longer valid.');
           throw new LearningRequestError('Owner authorization expired or revoked.', 403);
         }

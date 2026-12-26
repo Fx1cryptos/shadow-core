@@ -93,6 +93,7 @@ export interface ServiceReplayRecord {
 }
 
 export interface FX1PersistedState {
+  providerBudget?: { day: string; reservedMicros: number };
   version: number;
   operators: StoredOperator[];
   sessions: StoredSession[];
@@ -231,6 +232,10 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
   if (!isRecord(value)) throw new PersistentStateError();
   if (value.version !== undefined && value.version !== DEFAULT_STATE.version) throw new PersistentStateError();
 
+  const budget = value.providerBudget;
+  if (budget !== undefined && (!isRecord(budget) || typeof budget.day !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(budget.day) || typeof budget.reservedMicros !== 'number' ||
+    !Number.isSafeInteger(budget.reservedMicros) || budget.reservedMicros < 0)) throw new PersistentStateError();
   for (const field of ARRAY_FIELDS) {
     if (value[field] !== undefined && !Array.isArray(value[field])) throw new PersistentStateError();
     if (Array.isArray(value[field]) && value[field].some((entry) => !isRecord(entry) && field !== 'reconciledClientIds')) {
@@ -710,18 +715,77 @@ export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): 
     ...entry,
   };
   fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600, flush: true });
+  if (entry.actorType === 'service') observeService(entry.outcome === 'denied');
   return full;
+}
+
+// Coalesce bursts; no user identifiers, request data or configuration values in findings.
+let pendingScan = false;
+let denials = 0;
+let windowStart = 0;
+let baseline: string | undefined;
+function observeService(denied: boolean) {
+  const now = Date.now();
+  if (now - windowStart >= 60_000) {
+    denials = 0;
+    windowStart = now;
+  }
+  if (denied) denials++;
+  if (pendingScan) return;
+  pendingScan = true;
+  setImmediate(() => {
+    pendingScan = false;
+    try {
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
+        process.env.FX1_HEART_ACCOUNT_OWNERS, process.env.ALTARE_ENABLED,
+        loadState().settings.airGapForced,
+      ])).digest('hex');
+      const drift = baseline !== undefined && baseline !== fingerprint;
+      baseline = fingerprint;
+      const finding = (detail: string) => appendAuditLog({ actor: 'sentinel', role: 'observer',
+        actorType: 'system', action: 'sentinel:finding', outcome: 'error', detail });
+      if (drift) finding('Authorization or provider policy changed.');
+      if (denials >= 5) {
+        denials = 0;
+        finding('Repeated service authorization denials.');
+      }
+    } catch { /* Advisory only. Required authorization audits remain synchronous. */ }
+  }).unref();
+}
+
+function readAuditTail(filePath: string, limit: number): string[] {
+  if (limit <= 0) return [];
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    let position = fs.fstatSync(descriptor).size;
+    let newlineCount = 0;
+    const chunks: Buffer[] = [];
+    const chunkSize = 8192;
+    // Read backwards only until the requested tail plus one boundary line is available.
+    while (position > 0 && newlineCount <= limit) {
+      const length = Math.min(chunkSize, position);
+      position -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      fs.readSync(descriptor, chunk, 0, length, position);
+      chunks.unshift(chunk);
+      for (const byte of chunk) {
+        if (byte === 0x0a) newlineCount++;
+      }
+    }
+    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    if (position > 0) lines.shift();
+    return lines.slice(-limit);
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 export function readAuditLogs(limit = 100): AuditLogEntry[] {
   ensureDataDir();
-  if (!fs.existsSync(AUDIT_FILE)) {
-    return [];
-  }
-  const content = fs.readFileSync(AUDIT_FILE, 'utf8').trim();
-  if (!content) return [];
-  const lines = content.split('\n');
-  const slice = lines.slice(-Math.min(limit, 500));
+  if (!fs.existsSync(AUDIT_FILE)) return [];
+  const boundedLimit = Math.max(0, Math.min(Math.trunc(limit), 500));
+  const slice = readAuditTail(AUDIT_FILE, boundedLimit);
   const entries: AuditLogEntry[] = [];
   for (let i = slice.length - 1; i >= 0; i--) {
     try {

@@ -60,6 +60,22 @@ test('engine declaration authenticates before probes and reports only verified a
   assert.equal(data.health.providers.gemini, 'not_configured');
   assert.equal(data.health.providers.openai, 'unverified');
   assert.equal(data.health.providers.altare, 'disabled');
+  assert.equal(data.health.providers.groq, 'disabled');
+  assert.equal(data.health.providers.openrouter, 'disabled');
+  const { reserveCloudCall } = await import('./providerPolicy.ts');
+  const { loadState, appendAuditLog } = await import('./store.ts');
+  delete process.env.FX1_DAILY_LIMIT_MICROS;
+  assert.throws(() => reserveCloudCall('openai'));
+  process.env.FX1_DAILY_LIMIT_MICROS = '10';
+  process.env.FX1_OPENAI_REQUEST_MICROS = '6';
+  reserveCloudCall('openai');
+  assert.throws(() => reserveCloudCall('openai'));
+  assert.equal(loadState().providerBudget?.reservedMicros, 6);
+  assert.ok(readAuditLogs().some(e => e.action === 'provider:reserve'));
+  for (let i = 0; i < 5; i++) appendAuditLog({ actor: 'test', role: 'service', actorType: 'service',
+    action: 'heart:devices:read', outcome: 'denied', detail: 'Denied.' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(readAuditLogs().some(e => e.action === 'sentinel:finding'));
   assert.doesNotMatch(JSON.stringify(data), /internal-model-name|synthetic-unverified|127\.0\.0\.1|fx1_/);
   assert.equal((await get(headers)).status, 401);
   assert.equal(probes, 1);

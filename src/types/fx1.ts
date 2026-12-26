@@ -34,6 +34,8 @@ export type AIProviderId =
   | 'openai'
   | 'anthropic'
   | 'cerebras'
+  | 'groq'
+  | 'openrouter'
   | 'ollama'
   | 'deterministic';
 
