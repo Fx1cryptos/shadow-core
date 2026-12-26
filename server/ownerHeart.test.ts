@@ -261,6 +261,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     const denied = await (await verify({ targetDeviceId: foreign })).json();
     assert.equal(denied.outcome, 'rejected');
     assert.equal(denied.verified, false);
+    advance(); // Start a fresh command-rate window before the next success assertion.
     assert.equal((await verify()).status, 200);
     assert.equal((await verify()).status, 429);
     const info = await (await snapshot()).json();
