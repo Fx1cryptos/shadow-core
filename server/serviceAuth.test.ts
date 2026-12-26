@@ -107,6 +107,7 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
       'learning:read',
       'learning:write',
       'learning:review',
+      'learning:delete',
       'observations:write',
       'feedback:write',
       'devices:read',

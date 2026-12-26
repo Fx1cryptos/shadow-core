@@ -21,6 +21,7 @@ const SERVICE_PERMISSIONS: ServicePermission[] = [
   'learning:read',
   'learning:write',
   'learning:review',
+  'learning:delete',
   'observations:write',
   'feedback:write',
   'devices:read',

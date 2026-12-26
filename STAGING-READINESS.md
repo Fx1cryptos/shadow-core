@@ -6,9 +6,9 @@
 
 This is a preparation guide only. No Neon resource or runtime configuration was changed, and no migration was applied. Do not put real credentials in this file.
 
-> **After reconciling PR #12 with main:** [MIGRATION-SAFETY.md](MIGRATION-SAFETY.md) supersedes the historical commands and target assumptions below. Apply uses the manifest and checksum ledger, an approved staging target, a fresh read-only preflight receipt, an apply approval, a job-wide advisory lock and per-transaction timeouts. The current command is `bun run neon:migrate:apply --receipt-file <path>`, only after the required approvals; do not use the older command below.
+> **After reconciling PR #12 with main:** MIGRATION-SAFETY.md supersedes the historical commands and target assumptions below. Apply uses the manifest and checksum ledger, an approved staging target, a fresh read-only preflight receipt, an apply approval, a job-wide advisory lock and per-transaction timeouts. Run bun run neon:migrate:inspect --receipt-file .\staging-preflight-receipt.json to create the receipt, then run bun run neon:migrate --receipt-file .\staging-preflight-receipt.json only after separately verifying and approving the non-production staging target.
 >
-> The signed learning snapshot remains privacy-filtered. An enrolled device does not gain account-wide access to private conversations or metadata. Proposed instructions are never trusted until approved; approved instructions are passed to BRAIN as preferences only, not authorization. Deleting an approved revision does not reintroduce its predecessor. Schema 001 remains compatible with existing general-category proposals and reads; instructions, custom categories, and deletion require the unchanged migration 002.
+> The signed learning snapshot remains privacy-filtered. An enrolled device does not gain account-wide access to private conversations or metadata. Irreversible knowledge deletion requires the separate HEART learning:delete grant; review permission alone is insufficient. Proposed instructions are never trusted until approved; approved instructions are passed to BRAIN as preferences only, not authorization. Deleting an approved revision does not reintroduce its predecessor. Schema 001 remains compatible with existing general-category proposals and reads; instructions, custom categories, and deletion require the unchanged migration 002.
 >
 > A signed request for generative inference returns 503 when only deterministic fallback is available. Existing clients that explicitly select `preferredProvider: "deterministic"` still receive a labeled deterministic response; do not use that path as evidence of generative staging acceptance.
 
@@ -31,9 +31,9 @@ Before creation approval, identify the parent and confirm it contains no product
 ## Migration contents and safety
 
 - `server/migrations/001_learning.sql` creates account, device, learning-record, feedback, learning-event, and Brain-interaction tables. Tenant tables use account-scoped composite foreign keys and `ENABLE ROW LEVEL SECURITY` plus `FORCE ROW LEVEL SECURITY`; the policy binds `account_id` to transaction-local `app.fx1_account_id`.
-- `server/migrations/002_memory_governance.sql` expands kind/source constraints, adds `category` with default `general`, adds `deleted_at`, validates a bounded category slug, and adds a partial account/category index. It does not alter the RLS policy.
+- `server/migrations/002_memory_governance.sql` expands kind/source constraints, adds `category` with default `general`, adds `deleted_at`, validates a category beginning with a lowercase ASCII letter or digit, followed by 0 to 39 lowercase ASCII letters, digits, spaces, underscores or hyphens (40 characters maximum), and adds a partial account/category index. It does not alter the RLS policy.
 - The migration runner uses one PostgreSQL transaction per migration, so a failed migration rolls back its DDL and version row. Migration 001 can remain committed if 002 fails; rerun only after checking the history and schema.
-- The runner now serializes migration-table creation and each version check/apply with a transaction-scoped advisory lock and a 10-second lock timeout. If another run holds the lock longer, the waiting run fails without applying that transaction. Keep one operator-run migration job at a time regardless.
+- The runner now serializes migration-table creation and each version check/apply with a transaction-scoped advisory lock and a 5-second lock timeout. If another run holds the lock longer, the waiting run fails without applying that transaction. Keep one operator-run migration job at a time regardless.
 - No down migrations exist. Rollback means restoring a verified pre-migration Neon snapshot/PITR point to a separate recovery branch and validating it there. Never reverse 002 by dropping columns on a branch containing test results; that loses category/deletion metadata. Restoring 001 requires restoring the snapshot, not dropping its data tables.
 - `CREATE TABLE IF NOT EXISTS` does not reconcile an unexpected pre-existing table definition. Inspect schema and history before using the runner. Constraints and indexes may scan/lock existing data; run only on a verified, quiet staging branch.
 
@@ -45,7 +45,7 @@ Before creation approval, identify the parent and confirm it contains no product
 4. Verify the migration history table and current schema. If migration 001 was applied manually but not recorded, stop: reconcile and record it only through an approved, reviewed procedure; do not rerun assumptions against a populated schema.
 5. Verify the application DB role is neither `rolsuper` nor `rolbypassrls`. Use the same role for the account-isolation query below. The current application/migration code uses one database URL, so separate least-privilege migration/app roles are not configured by this repository.
 6. Confirm both migration files and branch diff. Schedule a single runner and capture its output without credentials.
-7. Obtain explicit owner approval before `bun run neon:migrate`. This command applies both unapplied versions. No migration has been run in this preparation task.
+7. Obtain explicit owner approval for the verified non-production staging target. Provide the required apply-approval value through a protected process environment and use the fresh receipt created by the inspect command. No migration has been run in this preparation task.
 
 ## Migration commands and SQL checks
 
@@ -53,12 +53,13 @@ From the SHADOWCORE feature clone:
 
 ```powershell
 bun run neon:migrate:dry-run
+bun run neon:migrate:inspect --receipt-file .\staging-preflight-receipt.json
 ```
 
 Proceed only if it reports `Target verified`. That message verifies the pinned Neon target identity, not staging isolation. After a verified backup and separate approval only:
 
 ```powershell
-bun run neon:migrate
+bun run neon:migrate --receipt-file .\staging-preflight-receipt.json
 ```
 
 Then run these read-only checks with a migration/admin connection in the approved staging console. Never paste credentials into a SQL client history or report.

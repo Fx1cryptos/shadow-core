@@ -422,7 +422,7 @@ export async function queryBrain(params: {
   const allApprovedLearning = params.learningContext || [];
   const persistentInstructions = allApprovedLearning
     .filter((item) => item.kind === 'instruction')
-    .slice(0, 5)
+    .slice(0, 10)
     .map((item) => ({ title: item.title, instruction: item.content }));
   const relevantKnowledge = retrieveApprovedKnowledge(params.prompt, allApprovedLearning);
   const fullUserPrompt = [

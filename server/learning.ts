@@ -288,15 +288,28 @@ export async function nextLearningVersion(
   if (!previous.rowCount || previous.rows[0].status !== 'approved') {
     throw new LearningRequestError('Only existing approved knowledge can be revised.', 409);
   }
+  // Ignore deleted proposals when checking for an existing correction, but
+  // follow approved descendants through tombstones to prevent stale branching.
   const existingRevision = await client.query(
-    `SELECT 1
-       FROM fx1_learning_records
-      WHERE account_id = $1 AND supersedes_id = $2
+    `WITH RECURSIVE descendants AS (
+       SELECT record_id, supersedes_id, status,
+              to_jsonb(fx1_learning_records)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records
+        WHERE account_id = $1 AND supersedes_id = $2
+       UNION
+       SELECT child.record_id, child.supersedes_id, child.status,
+              to_jsonb(child)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records child
+         JOIN descendants parent ON child.supersedes_id = parent.record_id
+        WHERE child.account_id = $1
+     )
+     SELECT 1 FROM descendants
+      WHERE deleted_at IS NULL AND status IN ('proposed', 'approved')
       LIMIT 1`,
     [accountId, supersedesId],
   );
   if (existingRevision.rowCount) {
-    throw new LearningRequestError('This approved version already has a proposed or saved correction.', 409);
+    throw new LearningRequestError('This approved version already has a proposed or active approved correction.', 409);
   }
   return Number(previous.rows[0].version) + 1;
 }
@@ -437,38 +450,73 @@ export async function loadApprovedKnowledge(
     const deletionGuard = schema.rows[0]?.tombstones === false
       ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
       : 'deleted_at IS NULL';
-    const result = await client.query(
-      `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind,
-              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category
+    // Follow approved ancestry through deleted tombstones. A deleted middle
+    // revision must never make an older approved predecessor reappear.
+    const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version, kind,
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category`;
+    const lineage = `WITH RECURSIVE approved_lineage AS (
+      SELECT record_id, supersedes_id
+        FROM fx1_learning_records
+       WHERE account_id = $1 AND status = 'approved'
+      UNION
+      SELECT parent.record_id, parent.supersedes_id
+        FROM fx1_learning_records parent
+        JOIN approved_lineage child ON child.supersedes_id = parent.record_id
+       WHERE parent.account_id = $1 AND parent.status = 'approved'
+    ), superseded AS (
+      SELECT DISTINCT supersedes_id AS record_id
+        FROM approved_lineage
+       WHERE supersedes_id IS NOT NULL
+    ) `;
+    const instructionResult = await client.query(
+      `${lineage}
+       SELECT ${selectColumns}
          FROM fx1_learning_records
         WHERE account_id = $1 AND status = 'approved'
+          AND kind = 'instruction'
           AND ${deletionGuard}
-          AND NOT EXISTS (
-            SELECT 1 FROM fx1_learning_records revision
-             WHERE revision.account_id = $1 AND revision.supersedes_id = fx1_learning_records.record_id
-               AND revision.status = 'approved'
-          )
+          AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+        ORDER BY updated_at DESC LIMIT 10`,
+      [credential.accountId],
+    );
+    const referenceResult = await client.query(
+      `${lineage}
+       SELECT ${selectColumns}
+         FROM fx1_learning_records
+        WHERE account_id = $1 AND status = 'approved'
+          AND kind <> 'instruction'
+          AND ${deletionGuard}
+          AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
         ORDER BY updated_at DESC LIMIT 20`,
       [credential.accountId],
     );
-    let remaining = 16_000;
-    const items: ApprovedKnowledge[] = [];
-    for (const row of result.rows) {
-      if (remaining <= 0) break;
-      const content = String(row.content).slice(0, remaining);
-      remaining -= content.length;
-      items.push({
-        recordId: String(row.record_id),
-        title: String(row.title),
-        content,
-        sourceName: String(row.source_name),
-        sourceSha256: String(row.source_sha256).trim(),
-        confidence: Number(row.confidence),
-        version: Number(row.version),
-        kind: row.kind as LearningKind,
-        category: String(row.category ?? 'general'),
-      });
-    }
+    const mapRows = (rows: Array<Record<string, unknown>>, limit: number): ApprovedKnowledge[] => {
+      let remaining = limit;
+      const items: ApprovedKnowledge[] = [];
+      for (const row of rows) {
+        if (remaining <= 0) break;
+        const content = String(row.content).slice(0, remaining);
+        remaining -= content.length;
+        items.push({
+          recordId: String(row.record_id),
+          title: String(row.title),
+          content,
+          sourceName: String(row.source_name),
+          sourceSha256: String(row.source_sha256).trim(),
+          confidence: Number(row.confidence),
+          version: Number(row.version),
+          kind: row.kind as LearningKind,
+          category: String(row.category ?? 'general'),
+        });
+      }
+      return items;
+    };
+    // Owner instructions have their own bounded retrieval budget and cannot be
+    // displaced by reference notes filling the reference window.
+    const items = [
+      ...mapRows(instructionResult.rows, 8_000),
+      ...mapRows(referenceResult.rows, 16_000),
+    ];
     credential.recheck?.();
     return items;
   });

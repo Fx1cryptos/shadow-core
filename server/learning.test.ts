@@ -22,6 +22,21 @@ test('learning revisions lock the approved predecessor and allocate only one chi
   assert.match(statements[1], /supersedes_id/);
 });
 
+test('learning revisions allow a replacement after a deleted correction and inspect descendant lineage', async () => {
+  const statements: string[] = [];
+  const client = {
+    async query(sql: string) {
+      statements.push(sql);
+      if (sql.includes('FOR UPDATE')) return { rows: [{ version: 4, status: 'approved' }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    },
+  } as unknown as PoolClient;
+  assert.equal(await nextLearningVersion(client, 'fx1_test', 'record-1'), 5);
+  assert.match(statements[1], /WITH RECURSIVE descendants/);
+  assert.match(statements[1], /to_jsonb\(child\)->>'deleted_at'/);
+  assert.ok(statements[1].includes("deleted_at IS NULL AND status IN ('proposed', 'approved')"));
+});
+
 test('learning revisions reject a second proposed or saved child deterministically', async () => {
   const { client } = fakeClient([{ version: 4, status: 'approved' }], [{ '?column?': 1 }]);
   await assert.rejects(
@@ -84,7 +99,13 @@ test('approved knowledge retrieval omits a predecessor only after its successor 
   }, runner);
   const retrieval = statements.find((sql) => sql.includes('SELECT record_id, title, content')) ?? '';
   assert.match(retrieval, /account_id = \$1 AND status = 'approved'/);
-  assert.match(retrieval, /NOT EXISTS[\s\S]*revision\.supersedes_id = fx1_learning_records\.record_id[\s\S]*revision\.status = 'approved'/);
+  assert.match(retrieval, /WITH RECURSIVE approved_lineage/);
+  assert.match(retrieval, /JOIN approved_lineage child ON child\.supersedes_id = parent\.record_id/);
+  assert.match(retrieval, /LIMIT 10/);
+  const reference = statements.find((sql) => sql.includes("kind <> 'instruction'")) ?? '';
+  assert.match(reference, /WITH RECURSIVE approved_lineage/);
+  assert.match(reference, /LIMIT 20/);
+  assert.match(retrieval, /deleted_at IS NULL/);
 });
 
 test('learning deletion erases content, scopes by account, and records a content-free audit event', async () => {

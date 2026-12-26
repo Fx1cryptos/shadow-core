@@ -484,7 +484,7 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/delete',
-    requireHeart('learning:review'),
+    requireHeart('learning:delete'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, async () => {

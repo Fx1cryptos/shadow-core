@@ -76,7 +76,7 @@ opencode serve --hostname 127.0.0.1 --port 4096
 tailscale serve --bg 4096; tailscale serve status
 ```
 
-OpenCode requires its server password. Supply it through the supported `OPENCODE_PASSWORD` mechanism or an OS secret facility; never put it in repo config or a mobile message. On the phone, connect the official OpenCode app to the HTTPS tailnet URL and authenticate. Restrict tailnet access to owner devices. If using a pairing QR, verify its URL is the private HTTPS address before scanning.
+OpenCode requires its server password. Supply it through the server-password environment mechanism documented for the installed version or an OS secret facility; never put it in repo config or a mobile message. The server process has its own environment. Sanitizing the client shell does not sanitize an already-running shared service. Start the server from a dedicated development-only process environment that contains no SHADOWCORE database URLs, signing keys, device tokens, production provider keys or production service configuration. On the phone, connect the official OpenCode app to the HTTPS tailnet URL and authenticate. Restrict tailnet access to owner devices. If using a pairing QR, verify its URL is the private HTTPS address before scanning.
 
 For same-Wi-Fi pairing, OpenCode documents `opencode service set hostname 0.0.0.0` then `opencode pair`; restrict the firewall to the private subnet and place TLS in front. Do not use `opencode pair --remote` or Tailscale Funnel for FX1 repositories without separate review. OpenCode V2 project rules keep shell approval required and pushes denied, including for phone sessions.
 
@@ -94,7 +94,9 @@ CodeRabbit is not connected or configured here, and has not reviewed these branc
 ## Recovery
 
 - Check `opencode --version` and `opencode service status`; use `opencode service restart` or `opencode service start` to recover the local server.
-- Rotate an exposed service password and re-pair clients.
+- If a server password or inherited secret may have been exposed, first stop the exact OpenCode server process and disable its Tailscale Serve exposure. Do not merely close or sanitize the client shell.
+- Generate a new unique server password in the protected secret store, replace the server process environment, and start a fresh server process. Confirm the old PID has exited, the new PID is the one bound to the expected loopback port, and no stale process remains.
+- Re-enable Tailscale Serve only after verifying the new server process and password; then re-pair clients. Rotate any other credentials that were present in the old server environment.
 - Disable private exposure with `tailscale serve reset`, then confirm `tailscale serve status`; never use Funnel.
 - If a repo is unexpectedly dirty, stop OpenCode and inspect `git status --short --branch`; never clean or reset.
 
