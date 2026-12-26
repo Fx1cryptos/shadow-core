@@ -753,15 +753,39 @@ function observeService(denied: boolean) {
   }).unref();
 }
 
+function readAuditTail(filePath: string, limit: number): string[] {
+  if (limit <= 0) return [];
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    let position = fs.fstatSync(descriptor).size;
+    let newlineCount = 0;
+    const chunks: Buffer[] = [];
+    const chunkSize = 8192;
+    // Read backwards only until the requested tail plus one boundary line is available.
+    while (position > 0 && newlineCount <= limit) {
+      const length = Math.min(chunkSize, position);
+      position -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      fs.readSync(descriptor, chunk, 0, length, position);
+      chunks.unshift(chunk);
+      for (const byte of chunk) {
+        if (byte === 0x0a) newlineCount++;
+      }
+    }
+    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    if (position > 0) lines.shift();
+    return lines.slice(-limit);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
 export function readAuditLogs(limit = 100): AuditLogEntry[] {
   ensureDataDir();
-  if (!fs.existsSync(AUDIT_FILE)) {
-    return [];
-  }
-  const content = fs.readFileSync(AUDIT_FILE, 'utf8').trim();
-  if (!content) return [];
-  const lines = content.split('\n');
-  const slice = lines.slice(-Math.min(limit, 500));
+  if (!fs.existsSync(AUDIT_FILE)) return [];
+  const boundedLimit = Math.max(0, Math.min(Math.trunc(limit), 500));
+  const slice = readAuditTail(AUDIT_FILE, boundedLimit);
   const entries: AuditLogEntry[] = [];
   for (let i = slice.length - 1; i >= 0; i--) {
     try {
