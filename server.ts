@@ -148,14 +148,12 @@ function sendLearningError(res: Response, error: unknown): void {
 }
 
 async function respondLearning<T>(
-  req: AuthenticatedServiceRequest,
   res: Response,
   operation: () => Promise<T>,
   statusCode = 200,
 ): Promise<void> {
   try {
     const result = await operation();
-    req.recheckOwner!();
     res.status(statusCode).json(result);
   } catch (error) {
     sendLearningError(res, error);
@@ -383,7 +381,7 @@ async function startServer() {
     requireHeart('learning:read'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(req, res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
+      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
     })
   );
 
@@ -405,7 +403,7 @@ async function startServer() {
     requireHeart('devices:manage'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(req, res, async () => {
+      await respondLearning(res, async () => {
         await revokeDevice(serviceDeviceCredential(body, req), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
@@ -417,7 +415,7 @@ async function startServer() {
     requireHeart('learning:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(req, res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body, req),
         createLearningInput(body, 'lesson'),
       ), 201);
@@ -429,7 +427,7 @@ async function startServer() {
     requireHeart('observations:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(req, res, () => createLearningRecord(
+      await respondLearning(res, () => createLearningRecord(
         serviceDeviceCredential(body, req),
         createLearningInput(body, 'observation'),
       ), 201);
@@ -441,7 +439,7 @@ async function startServer() {
     requireHeart('feedback:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(req, res, () => submitFeedback({
+      await respondLearning(res, () => submitFeedback({
         credential: serviceDeviceCredential(body, req),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
@@ -461,7 +459,7 @@ async function startServer() {
         res.status(400).json({ error: 'Knowledge review decision must be approve or reject.' });
         return;
       }
-      await respondLearning(req, res, () => reviewLearningRecord(
+      await respondLearning(res, () => reviewLearningRecord(
         serviceDeviceCredential(body, req),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
