@@ -201,7 +201,7 @@ test('development operator restart preserves sessions and replay protection afte
 
 async function serviceFixture(dir: string) {
   const pair = generateKeyPairSync('ed25519');
-  const permissions = ['service:verify', 'service:status:read'];
+  const permissions = ['service:verify', 'service:status:read', 'learning:write', 'learning:review'];
   const createdAt = new Date().toISOString();
   await writeFile(path.join(dir, 'state.json'), JSON.stringify({
     version: 1, operators: [], settings: { airGapForced: true },
@@ -210,7 +210,10 @@ async function serviceFixture(dir: string) {
         expiresAt: new Date(Date.now() + 600_000).toISOString(),
         publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' }) }] }],
   }));
-  return (originalUrl: string) => ({ ...viaProxy, ...signedRequest({ privateKey: pair.privateKey, originalUrl }).headers });
+  return (originalUrl: string, rawBody?: Buffer) => ({
+    ...viaProxy,
+    ...signedRequest({ privateKey: pair.privateKey, originalUrl, rawBody, method: rawBody ? 'POST' : 'GET' }).headers,
+  });
 }
 
 test('production rejects operator entry and preserves service replay protection across restart', {
@@ -226,6 +229,15 @@ test('production rejects operator entry and preserves service replay protection 
     for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query']) {
       const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
       assert.equal(response.status, 404);
+    }
+    for (const suffix of ['instruction', '123e4567-e89b-42d3-a456-426614174001/delete']) {
+      const path = '/api/integrations/white-hacker/v1/learning/records/' + suffix;
+      const body = Buffer.from('{}');
+      const response = await fetch(fixture.url + path, {
+        method: 'POST', body, headers: { ...sign(path, body), 'content-type': 'application/json' },
+      });
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).error, 'Owner authorization required.');
     }
     assert.equal((await fetch(fixture.url + route, { headers })).status, expected);
     assert.equal((await fetch(fixture.url + route, { headers: sign(route) })).status, 200);

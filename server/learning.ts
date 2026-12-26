@@ -6,7 +6,7 @@ const DEVICE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_LEARNING_CONTENT = 32_000;
 
-export type LearningKind = 'lesson' | 'correction' | 'observation';
+export type LearningKind = 'lesson' | 'correction' | 'observation' | 'instruction';
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
@@ -50,6 +50,8 @@ export interface LearningRecord {
   reviewedByDeviceId: string | null;
   createdAt: string;
   updatedAt: string;
+  category: string;
+  deletedAt: string | null;
 }
 
 export interface RegisteredDevice {
@@ -68,6 +70,8 @@ export interface ApprovedKnowledge {
   sourceSha256: string;
   confidence: number;
   version: number;
+  kind?: LearningKind;
+  category?: string;
 }
 
 // Device authentication establishes no operator ownership. Only constant
@@ -86,6 +90,7 @@ export interface CreateLearningInput {
   content: string;
   sourceName: string;
   uploaded?: boolean;
+  category?: string;
   confidence: number;
   supersedesId?: string;
 }
@@ -172,6 +177,8 @@ function mapRecord(row: Record<string, unknown>): LearningRecord {
     reviewedByDeviceId: row.reviewed_by_device_id ? String(row.reviewed_by_device_id) : null,
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
+    category: String(row.category ?? 'general'),
+    deletedAt: row.deleted_at ? new Date(String(row.deleted_at)).toISOString() : null,
   };
 }
 
@@ -190,8 +197,9 @@ function validateCreateInput(input: CreateLearningInput): {
   sourceType: string;
   confidence: number;
   supersedesId: string | null;
+  category: string;
 } {
-  if (!['lesson', 'correction', 'observation'].includes(input.kind)) {
+  if (!['lesson', 'correction', 'observation', 'instruction'].includes(input.kind)) {
     throw new LearningRequestError('Unsupported learning record type.', 400);
   }
   if (typeof input.confidence !== 'number' || !Number.isFinite(input.confidence) ||
@@ -211,7 +219,12 @@ function validateCreateInput(input: CreateLearningInput): {
   }
   const sourceType = input.kind === 'lesson'
     ? input.uploaded ? 'uploaded_text' : 'owner_lesson'
-    : input.kind === 'correction' ? 'answer_correction' : 'manual_observation';
+    : input.kind === 'correction' ? 'answer_correction'
+      : input.kind === 'instruction' ? 'owner_instruction' : 'manual_observation';
+  const category = input.category?.trim().toLowerCase() ?? 'general';
+  if (!/^[a-z0-9][a-z0-9 _-]{0,39}$/.test(category)) {
+    throw new LearningRequestError('Category must use 1 to 40 letters, numbers, spaces, underscores, or hyphens.', 400);
+  }
   return {
     kind: input.kind,
     title,
@@ -219,6 +232,7 @@ function validateCreateInput(input: CreateLearningInput): {
     sourceName,
     sourceType,
     confidence: input.confidence,
+    category,
     supersedesId,
   };
 }
@@ -235,16 +249,18 @@ async function insertLearningRecord(
 
   const recordId = crypto.randomUUID();
   const sourceSha256 = crypto.createHash('sha256').update(input.content, 'utf8').digest('hex');
+  const hasCategory = input.category !== 'general';
   const result = await client.query(
     `INSERT INTO fx1_learning_records
        (account_id, record_id, kind, status, title, content, source_type, source_name,
-        source_sha256, confidence, version, supersedes_id, created_by_device_id)
-     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        source_sha256, confidence, version, supersedes_id, created_by_device_id${hasCategory ? ', category' : ''})
+     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12${hasCategory ? ', $13' : ''})
      RETURNING *`,
     [
       credential.accountId, recordId, input.kind, input.title, input.content,
       input.sourceType, input.sourceName, sourceSha256, input.confidence,
       version, input.supersedesId, credential.deviceId,
+      ...(hasCategory ? [input.category] : []),
     ],
   );
   await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.proposed', {
@@ -422,7 +438,8 @@ export async function loadApprovedKnowledge(
       ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
       : 'deleted_at IS NULL';
     const result = await client.query(
-      `SELECT record_id, title, content, source_name, source_sha256, confidence, version
+      `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind,
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category
          FROM fx1_learning_records
         WHERE account_id = $1 AND status = 'approved'
           AND ${deletionGuard}
@@ -448,10 +465,37 @@ export async function loadApprovedKnowledge(
         sourceSha256: String(row.source_sha256).trim(),
         confidence: Number(row.confidence),
         version: Number(row.version),
+        kind: row.kind as LearningKind,
+        category: String(row.category ?? 'general'),
       });
     }
     credential.recheck?.();
     return items;
+  });
+}
+
+export async function deleteLearningRecord(
+  credential: DeviceCredential,
+  recordId: string,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
+): Promise<void> {
+  if (!isUuid(recordId)) throw new LearningRequestError('Knowledge record identifier is invalid.', 400);
+  await runTransaction(credential.accountId, async (client) => {
+    await authenticateDevice(client, credential);
+    const result = await client.query(
+      `UPDATE fx1_learning_records
+          SET title = '[deleted]', content = '[deleted]', source_name = '[deleted]',
+              deleted_at = now(), updated_at = now()
+        WHERE account_id = $1 AND record_id = $2 AND deleted_at IS NULL
+        RETURNING source_sha256`,
+      [credential.accountId, recordId],
+    );
+    if (!result.rowCount) throw new LearningRequestError('Knowledge record was not found or is already deleted.', 404);
+    await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.deleted', {
+      recordId,
+      sourceSha256: String(result.rows[0].source_sha256).trim(),
+    }, recordId);
+    credential.recheck?.();
   });
 }
 

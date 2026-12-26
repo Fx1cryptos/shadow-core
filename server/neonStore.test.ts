@@ -78,6 +78,8 @@ test('approved knowledge retrieval is bounded and term-ranked', () => {
       sourceSha256: 'a'.repeat(64),
       confidence: 0.9,
       version: 1,
+      kind: 'lesson',
+      category: 'operations',
     },
     {
       recordId: '22222222-2222-4222-8222-222222222222',
@@ -87,6 +89,19 @@ test('approved knowledge retrieval is bounded and term-ranked', () => {
       sourceSha256: 'b'.repeat(64),
       confidence: 0.8,
       version: 1,
+      kind: 'lesson',
+      category: 'security',
+    },
+    {
+      recordId: '33333333-3333-4333-8333-333333333333',
+      title: 'Persistent instruction',
+      content: 'Prefer concise answers for incident response checklist questions.',
+      sourceName: 'owner instruction',
+      sourceSha256: 'c'.repeat(64),
+      confidence: 1,
+      version: 1,
+      kind: 'instruction',
+      category: 'preferences',
     },
   ];
   assert.deepEqual(

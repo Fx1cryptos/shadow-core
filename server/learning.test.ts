@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PoolClient } from 'pg';
-import { saveBrainInteraction, createLearningRecord, LearningRequestError, nextLearningVersion } from './learning.ts';
+import type { AccountTransactionRunner } from './learning.ts';
+import { saveBrainInteraction, createLearningRecord, deleteLearningRecord, loadApprovedKnowledge, LearningRequestError, nextLearningVersion } from './learning.ts';
 
 function fakeClient(previousRows: Array<Record<string, unknown>>, childRows: Array<Record<string, unknown>>) {
   const statements: string[] = [];
@@ -63,5 +64,71 @@ test('revocation during persistence rejects the transaction before commit', asyn
     committed = true;
     return result;
   }), /Revoked/);
+  assert.equal(committed, false);
+});
+
+test('approved knowledge retrieval omits a predecessor only after its successor is approved', async () => {
+  const statements: string[] = [];
+  const runner = (async (_accountId, operation) => operation({
+    query: async (sql: string) => {
+      statements.push(sql);
+      return sql.includes('UPDATE fx1_devices')
+        ? { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] }
+        : { rowCount: 0, rows: [] };
+    },
+  } as unknown as PoolClient)) as AccountTransactionRunner;
+  await loadApprovedKnowledge({
+    accountId: 'fx1_test',
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    deviceToken: 'A'.repeat(43),
+  }, runner);
+  const retrieval = statements.find((sql) => sql.includes('SELECT record_id, title, content')) ?? '';
+  assert.match(retrieval, /account_id = \$1 AND status = 'approved'/);
+  assert.match(retrieval, /NOT EXISTS[\s\S]*revision\.supersedes_id = fx1_learning_records\.record_id[\s\S]*revision\.status = 'approved'/);
+});
+
+test('learning deletion erases content, scopes by account, and records a content-free audit event', async () => {
+  const statements: Array<{ sql: string; params: unknown[] }> = [];
+  const runner = (async (_accountId, operation) => operation({
+    query: async (sql: string, params: unknown[] = []) => {
+      statements.push({ sql, params });
+      if (sql.includes('UPDATE fx1_devices')) return { rowCount: 1, rows: [{ device_id: '123e4567-e89b-42d3-a456-426614174000' }] };
+      if (sql.includes('UPDATE fx1_learning_records')) return { rowCount: 1, rows: [{ source_sha256: 'a'.repeat(64) }] };
+      return { rowCount: 1, rows: [] };
+    },
+  } as unknown as PoolClient)) as AccountTransactionRunner;
+  const credential = {
+    accountId: `fx1_${'b'.repeat(64)}`,
+    deviceId: '123e4567-e89b-42d3-a456-426614174000',
+    deviceToken: 'A'.repeat(43),
+  };
+  await deleteLearningRecord(credential, '123e4567-e89b-42d3-a456-426614174001', runner);
+  const deletion = statements.find(({ sql }) => sql.includes('UPDATE fx1_learning_records'))!;
+  assert.match(deletion.sql, /WHERE account_id = \$1 AND record_id = \$2 AND deleted_at IS NULL/);
+  assert.match(deletion.sql, /content = '\[deleted\]'/);
+  const audit = statements.find(({ sql }) => sql.includes('INSERT INTO fx1_learning_events'))!;
+  const detail = JSON.parse(String(audit.params[5])) as Record<string, unknown>;
+  assert.equal(detail.recordId, '123e4567-e89b-42d3-a456-426614174001');
+  assert.equal(detail.sourceSha256, 'a'.repeat(64));
+  assert.equal('content' in detail, false);
+});
+
+test('revocation during the deletion audit prevents the transaction from committing', async () => {
+  let revoked = false;
+  let committed = false;
+  const credential = {
+    accountId: 'fx1_' + 'a'.repeat(64), deviceId: '11111111-1111-4111-8111-111111111111',
+    deviceToken: 'a'.repeat(43),
+    recheck() { if (revoked) throw new LearningRequestError('Revoked.', 403); },
+  };
+  await assert.rejects(deleteLearningRecord(credential, '22222222-2222-4222-8222-222222222222',
+    async (_, operation) => {
+      const result = await operation({ query: async (sql: string) => {
+        if (sql.includes('INSERT INTO fx1_learning_events')) revoked = true;
+        return { rowCount: 1, rows: [{ source_sha256: 'a'.repeat(64) }] };
+      } } as unknown as PoolClient);
+      committed = true;
+      return result;
+    }), /Revoked/);
   assert.equal(committed, false);
 });

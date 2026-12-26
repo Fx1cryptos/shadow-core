@@ -1073,4 +1073,3 @@ export function getMindStatus(ownerOperatorId: string): {
     governanceEnabled: true,
   };
 }
-
