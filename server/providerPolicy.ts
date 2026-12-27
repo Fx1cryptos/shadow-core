@@ -2,8 +2,8 @@ import { appendAuditLog, updateState } from './store.ts';
 
 export function enabled(id: string) {
   const flag = process.env['FX1_' + id.toUpperCase() + '_ENABLED'];
-  if (id === 'altare') return false;
-  return flag === 'true' || (flag === undefined && id !== 'groq' && id !== 'openrouter');
+  if (id === 'ollama') return flag === undefined || flag === 'true';
+  return ['openai', 'gemini', 'anthropic', 'cerebras', 'groq', 'openrouter'].includes(id) && flag === 'true';
 }
 
 // Reserve a conservative operator-defined cost before dispatch. Never refund uncertain calls.

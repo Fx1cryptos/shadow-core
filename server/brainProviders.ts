@@ -2,6 +2,31 @@ import { GoogleGenAI, Type } from '@google/genai';
 import type { ProviderStatus } from '../src/types/fx1.ts';
 
 export const BRAIN_PROVIDER_TIMEOUT_MS = 15_000;
+const MAX_PROVIDER_RESPONSE_BYTES = 256 * 1024;
+const MAX_PROVIDER_ANSWER_CHARS = 32_000;
+
+export async function readProviderJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw protocolFailure();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_PROVIDER_RESPONSE_BYTES) throw protocolFailure();
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+  } catch {
+    // Do not wait for a provider to acknowledge cancellation before falling back.
+    void reader.cancel().catch(() => {});
+    throw protocolFailure();
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 export type BrainProviderFailureKind = 'timeout' | 'cancelled' | 'unavailable' | 'protocol';
 
@@ -38,8 +63,10 @@ function protocolFailure(): BrainProviderError {
 }
 
 function requireText(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) throw protocolFailure();
-  return value.trim();
+  if (typeof value !== 'string') throw protocolFailure();
+  const text = value.trim();
+  if (!text || text.length > MAX_PROVIDER_ANSWER_CHARS) throw protocolFailure();
+  return text;
 }
 
 function parseJson(value: unknown): Record<string, unknown> {
@@ -167,7 +194,9 @@ export async function requestBrainProvider(
           },
         },
       });
-      return parseGeminiResponse(requireText(response.text));
+      const text = response.text;
+      if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_PROVIDER_RESPONSE_BYTES) throw protocolFailure();
+      return parseGeminiResponse(text);
     }
 
     const fetcher = options.fetcher ?? globalThis.fetch;
@@ -219,13 +248,11 @@ export async function requestBrainProvider(
       redirect: 'error',
       signal: controller.signal,
     });
-    if (!response.ok) throw new BrainProviderError('unavailable');
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch {
-      throw protocolFailure();
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new BrainProviderError('unavailable');
     }
+    const payload = await readProviderJson(response);
     return { content: responseContent(provider.id, payload) };
   } catch (error) {
     if (timedOut) throw new BrainProviderError('timeout');

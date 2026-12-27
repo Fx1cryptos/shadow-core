@@ -14,7 +14,7 @@ import { loadState } from './store.ts';
 import type { ApprovedKnowledge } from './learning.ts';
 import { filterEvidenceForBrainCloud } from './evidencePrivacy.ts';
 import { workstationBrainEvidence } from './brainHistory.ts';
-import { requestBrainProvider, validateOllamaBaseUrl, withDeterministicFallback } from './brainProviders.ts';
+import { readProviderJson, requestBrainProvider, validateOllamaBaseUrl, withDeterministicFallback } from './brainProviders.ts';
 export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean; models: string[] }> {
   try {
     const origin = validateOllamaBaseUrl(baseUrl);
@@ -27,15 +27,20 @@ export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean
         cache: 'no-store',
         redirect: 'error',
       });
-      if (!res.ok) return { reachable: false, models: [] };
-      const data = await res.json() as { models?: unknown };
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => {});
+        return { reachable: false, models: [] };
+      }
+      const data = await readProviderJson(res) as { models?: unknown };
       if (!Array.isArray(data.models) || data.models.some((model) =>
         typeof model !== 'object' || model === null || typeof (model as { name?: unknown }).name !== 'string')) {
         return { reachable: false, models: [] };
       }
       return {
         reachable: true,
-        models: (data.models as Array<{ name: string }>).map((model) => model.name),
+        models: (data.models as Array<{ name: string; remote_host?: unknown; remote_model?: unknown }>)
+          .filter(model => !model.remote_host && !model.remote_model && !isHostedOllamaName(model.name))
+          .map(model => model.name),
       };
     } finally {
       clearTimeout(timer);
@@ -43,6 +48,18 @@ export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean
   } catch {
     return { reachable: false, models: [] };
   }
+}
+
+function isHostedOllamaName(name: string): boolean {
+  return /(?:^|[-:])cloud(?:$|[-:])/i.test(name.split('/').at(-1) ?? '');
+}
+
+export function installedOllamaModel(configured: string, models: string[]): string | undefined {
+  const model = configured.trim();
+  if (!model || isHostedOllamaName(model)) return;
+  // An untagged model is Ollama's :latest tag, not an arbitrary installed model.
+  const withDefaultTag = (name: string) => name.split('/').at(-1)?.includes(':') ? name : name + ':latest';
+  return models.find(name => !isHostedOllamaName(name) && withDefaultTag(name) === withDefaultTag(model));
 }
 
 export function cloudProviderConfiguration() {
@@ -60,6 +77,7 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
   const { groqConfigured, openrouterConfigured, geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured } = cloudProviderConfiguration();
   const ollamaProbe = enabled('ollama') ? await probeOllama(state.settings.ollamaBaseUrl)
     : { reachable: false, models: [] };
+  const ollamaModel = ollamaProbe.reachable ? installedOllamaModel(state.settings.ollamaModel, ollamaProbe.models) : undefined;
   const optional = (id: 'groq' | 'openrouter', configured: boolean): ProviderStatus => ({
     id, name: id === 'groq' ? 'Groq' : 'OpenRouter', kind: 'cloud', configured,
     activeModel: process.env[id.toUpperCase() + '_MODEL']?.trim() || '',
@@ -130,11 +148,11 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
       name: 'Ollama (Local LLM)',
       kind: 'local',
       configured: Boolean(state.settings.ollamaBaseUrl),
-      availability: ollamaProbe.reachable && !!ollamaProbe.models[0]?.trim() ? 'verified' : 'unavailable',
-      reachable: ollamaProbe.reachable && !!ollamaProbe.models[0]?.trim(),
-      activeModel: ollamaProbe.models[0] || state.settings.ollamaModel,
-      note: ollamaProbe.reachable
-        ? `Connected locally (${ollamaProbe.models.length} model(s) installed)`
+      availability: ollamaModel ? 'verified' : 'unavailable',
+      reachable: Boolean(ollamaModel),
+      activeModel: ollamaModel ?? state.settings.ollamaModel,
+      note: ollamaModel ? 'Configured local model is installed'
+        : ollamaProbe.reachable ? 'Configured local model is not installed'
         : 'No Ollama daemon was verified on the configured loopback endpoint',
     },
     {

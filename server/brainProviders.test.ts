@@ -200,3 +200,17 @@ test('provider failure uses deterministic fallback and a later recovered respons
   assert.equal(second, 'provider response');
   assert.equal(fallbackCalls, 1);
 });
+
+test('oversized provider streams are cancelled and fall back without exposing their body', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull(controller) { controller.enqueue(new Uint8Array(64 * 1024)); },
+    cancel() { cancelled = true; },
+  }));
+  const result = await withDeterministicFallback(undefined, () =>
+    requestBrainProvider(provider('ollama'), 'fixture', 'fixture', 'http://127.0.0.1:11434',
+      { fetcher: async () => response }),
+  reason => ({ content: 'fallback: ' + reason }));
+  assert.deepEqual(result, { content: 'fallback: protocol' });
+  assert.equal(cancelled, true);
+});

@@ -54,6 +54,7 @@ export type ServicePermission =
   | 'learning:write'
   | 'learning:review'
   | 'learning:delete'
+  | typeof import('./ownerPolicy.ts').mediaScopes[number]
   | 'observations:write'
   | 'feedback:write'
   | 'devices:read'
@@ -69,6 +70,7 @@ const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   'learning:write',
   'learning:review',
   'learning:delete',
+  'ears:inspect', 'eyes:inspect', 'mouth:playback',
   'observations:write',
   'feedback:write',
   'devices:read',
@@ -844,29 +846,30 @@ function observeService(denied: boolean) {
   }).unref();
 }
 
+// A status request must never scan an unbounded audit record on the Node event loop.
+const AUDIT_TAIL_MAX_BYTES = 256 * 1024;
+
 function readAuditTail(filePath: string, limit: number): string[] {
-  if (limit <= 0) return [];
+  if (!limit) return [];
   const descriptor = fs.openSync(filePath, 'r');
   try {
-    let position = fs.fstatSync(descriptor).size;
-    let newlineCount = 0;
-    const chunks: Buffer[] = [];
-    const chunkSize = 8192;
-    // Read backwards only until the requested tail plus one boundary line is available.
-    while (position > 0 && newlineCount <= limit) {
-      const length = Math.min(chunkSize, position);
-      position -= length;
-      const chunk = Buffer.allocUnsafe(length);
-      fs.readSync(descriptor, chunk, 0, length, position);
-      chunks.unshift(chunk);
-      for (const byte of chunk) {
-        if (byte === 0x0a) newlineCount++;
-      }
+    const size = fs.fstatSync(descriptor).size;
+    const length = Math.min(size, AUDIT_TAIL_MAX_BYTES);
+    const start = size - length;
+    const buffer = Buffer.alloc(length);
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const count = fs.readSync(descriptor, buffer, bytesRead, length - bytesRead, start + bytesRead);
+      if (!count) break; // The file was shortened after stat.
+      bytesRead += count;
     }
-    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
-    if (lines.at(-1) === '') lines.pop();
-    if (position > 0) lines.shift();
-    return lines.slice(-limit);
+    const tail = buffer.subarray(0, bytesRead);
+    // Never parse a leading fragment cut by the byte ceiling, or a trailing
+    // record without the newline written by appendAuditLog.
+    const first = start ? tail.indexOf(0x0a) + 1 : 0;
+    const last = tail.lastIndexOf(0x0a);
+    if ((start && !first) || last < first) return [];
+    return tail.subarray(first, last).toString('utf8').split('\n').slice(-limit);
   } finally {
     fs.closeSync(descriptor);
   }

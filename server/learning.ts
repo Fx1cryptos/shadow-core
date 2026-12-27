@@ -475,17 +475,22 @@ export async function loadApprovedKnowledge(
       : 'deleted_at IS NULL';
     // Follow approved ancestry through deleted tombstones. A deleted middle
     // revision must never make an older approved predecessor reappear.
-    const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version, kind,
+    const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version,
               COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category, updated_at`;
     const lineage = `WITH RECURSIVE approved_lineage AS (
-      SELECT record_id, supersedes_id
+      SELECT record_id, supersedes_id, kind
         FROM fx1_learning_records
        WHERE account_id = $1 AND status = 'approved'
       UNION
-      SELECT parent.record_id, parent.supersedes_id
+      SELECT parent.record_id, parent.supersedes_id, parent.kind
         FROM fx1_learning_records parent
         JOIN approved_lineage child ON child.supersedes_id = parent.record_id
        WHERE parent.account_id = $1 AND parent.status = 'approved'
+    ), instruction_ids AS (
+      SELECT record_id FROM approved_lineage WHERE kind = 'instruction'
+      UNION
+      SELECT child.record_id FROM approved_lineage child
+        JOIN instruction_ids parent ON child.supersedes_id = parent.record_id
     ), superseded AS (
       SELECT DISTINCT supersedes_id AS record_id
         FROM approved_lineage
@@ -494,21 +499,21 @@ export async function loadApprovedKnowledge(
     const retrieval = await client.query(
       `${lineage}
        , instructions AS (
-         SELECT ${selectColumns}, 'instruction'::text AS retrieval_bucket
+         SELECT ${selectColumns}, 'instruction'::text AS kind, 'instruction'::text AS retrieval_bucket
            FROM fx1_learning_records
           WHERE account_id = $1 AND status = 'approved'
-            AND kind = 'instruction'
+            AND record_id IN (SELECT record_id FROM instruction_ids)
             AND ${deletionGuard}
             AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
-          ORDER BY updated_at DESC LIMIT 10
+          ORDER BY updated_at DESC, record_id LIMIT 10
        ), reference_items AS (
-         SELECT ${selectColumns}, 'reference'::text AS retrieval_bucket
+         SELECT ${selectColumns}, kind, 'reference'::text AS retrieval_bucket
            FROM fx1_learning_records
           WHERE account_id = $1 AND status = 'approved'
-            AND kind <> 'instruction'
+            AND kind <> 'instruction' AND record_id NOT IN (SELECT record_id FROM instruction_ids)
             AND ${deletionGuard}
             AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
-          ORDER BY updated_at DESC LIMIT 20
+          ORDER BY updated_at DESC, record_id LIMIT 20
        )
        SELECT * FROM instructions
        UNION ALL

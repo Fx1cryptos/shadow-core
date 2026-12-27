@@ -1,4 +1,4 @@
-import { accountOwner } from './ownerPolicy.ts';
+import { accountOwner, mediaScopes } from './ownerPolicy.ts';
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { OperatorUser } from '../src/types/fx1.ts';
@@ -28,7 +28,7 @@ const SERVICE_PERMISSIONS: ServicePermission[] = [
   'devices:manage',
   'brain:query',
 ];
-const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [...SERVICE_PERMISSIONS, 'learning:delete'];
+const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [...SERVICE_PERMISSIONS, ...mediaScopes, 'learning:delete'];
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 
@@ -341,8 +341,11 @@ export function provisionWhiteHackerKey(params: {
       draft.serviceIntegrations.push(service);
     }
     const requested = permissions as ServicePermission[] | undefined;
+    const newMedia = mediaScopes.filter(p => requested?.includes(p) && !service!.permissions.includes(p));
     const explicitlyRequestsDelete = scoped && requested?.includes('learning:delete') === true;
-    if (requested?.some(p => p !== 'owner:session:revoke' && p !== 'learning:delete' && !service!.permissions.includes(p))) return;
+    if (requested?.some(p => p !== 'owner:session:revoke' && p !== 'learning:delete' &&
+      !newMedia.some(scope => scope === p) && !service!.permissions.includes(p))) return;
+    service.permissions.push(...newMedia);
     const grantedLearningDelete = explicitlyRequestsDelete && !service.permissions.includes('learning:delete');
     if (grantedLearningDelete) {
       service.permissions.push('learning:delete');
@@ -357,7 +360,7 @@ export function provisionWhiteHackerKey(params: {
       publicKeyPem: canonicalPublicKey,
       createdAt: now,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      permissions: requested ?? service.permissions.filter(p => p !== 'owner:session:revoke' && p !== 'learning:delete'),
+      permissions: requested ?? service.permissions.filter(p => SERVICE_PERMISSIONS.includes(p)),
     };
     service.keys.push(key);
     result = {
@@ -366,6 +369,9 @@ export function provisionWhiteHackerKey(params: {
       key: { id: key.id, createdAt: key.createdAt, expiresAt: key.expiresAt },
     };
     audit(adminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.'));
+    for (const permission of newMedia) {
+      audit(adminAudit(params.actor, keyId, 'service:permission_grant', 'Explicit media scope: ' + permission));
+    }
     if (grantedLearningDelete) {
       audit(adminAudit(params.actor, keyId, 'service:permission_grant',
         'Granted the service-level learning:delete capability through explicit owner-scoped key provisioning.'));

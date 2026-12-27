@@ -25,7 +25,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
   const [transcript, setTranscript] = useState('');
   const [interimText, setInterimText] = useState('');
   const [micLevel, setMicLevel] = useState(0); // Real RMS meter 0..100
-  const [ttsEnabled, setTtsEnabled] = useState(true);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
   const [recordedAudio, setRecordedAudio] = useState<Blob | null>(null);
   const [transcriptionSource, setTranscriptionSource] = useState<'browser' | 'gemini' | 'typed' | null>(null);
   const [lastSpokenReply, setLastSpokenReply] = useState<string | null>(null);
@@ -252,7 +252,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
       const reply = await onDispatchToBrain(clean, confirmation.consentToken, transcriptSha256);
       setLastSpokenReply(reply);
       if (reply && ttsEnabled) {
-        speakLocalText(reply);
+        if (!speakLocalText(reply)) setError('Local speech unavailable. Read the response below.');
       }
       setTranscript('');
       setTranscriptionSource(null);
@@ -415,7 +415,9 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
               <span>Latest Brain Voice Response</span>
               <button
                 type="button"
-                onClick={() => speakLocalText(lastSpokenReply)}
+                onClick={() => {
+                  if (!speakLocalText(lastSpokenReply)) setError('Local speech unavailable. Read the response below.');
+                }}
                 className="text-emerald-400 hover:underline"
               >
                 Replay Speech

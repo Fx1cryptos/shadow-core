@@ -11,6 +11,14 @@ test('engine declaration authenticates before probes and reports only verified a
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-status-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   process.env.FX1_DATA_DIR = dir;
+  const { enabled } = await import('./providerPolicy.ts');
+  for (const id of ['openai', 'gemini', 'cerebras', 'anthropic', 'groq', 'openrouter']) {
+    delete process.env['FX1_' + id.toUpperCase() + '_ENABLED'];
+    assert.equal(enabled(id), false);
+  }
+  // Synthetic policy inputs only. This fixture injects probes and never performs inference.
+  process.env.FX1_OPENAI_ENABLED = 'true';
+  process.env.FX1_GEMINI_ENABLED = 'true';
   delete process.env.GEMINI_API_KEY;
   process.env.OPENAI_API_KEY = 'synthetic-unverified';
   const { registerEngineCapabilities } = await import('./engineCapabilities.ts');
@@ -33,7 +41,8 @@ test('engine declaration authenticates before probes and reports only verified a
   const app = express();
   let probes = 0;
   let storage: 'available' | 'schema_missing' | 'not_configured' = 'available';
-  let models = ['internal-model-name'];
+  updateState(draft => { draft.settings.ollamaModel = 'internal-model-name'; });
+  let models = ['different-model', 'internal-model-name:latest'];
   registerEngineCapabilities(app, createApplicationWork().track, {
     storage: async () => { probes++; return { state: storage }; },
     local: async () => ({ reachable: true, models }),
@@ -82,7 +91,7 @@ test('engine declaration authenticates before probes and reports only verified a
 
   updateState(draft => { draft.settings.airGapForced = true; });
   storage = 'schema_missing';
-  models = [];
+  models = ['different-model'];
   const degraded = await (await get()).json();
   assert.deepEqual(degraded.capabilities.providers, ['deterministic']);
   assert.equal(degraded.health.providers.ollama, 'unavailable');
