@@ -25,7 +25,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const { receiveRevocation, requireHeart } = await import('./ownerHeart.ts');
   const { requireServiceAuth, revokeWhiteHackerKey } = await import('./serviceAuth.ts');
   const { signSessionToken } = await import('./security.ts');
-  const { loadState, readAuditLogs, updateState } = await import('./store.ts');
+  const { appendAuditLog, loadState, readAuditLogs, updateState } = await import('./store.ts');
   const { loadLearningSnapshot } = await import('./learning.ts');
   const { registerWhiteHackerBrainRoute } = await import('./whiteHackerBrainRoute.ts');
   const actor = { id: 'env-admin', username: 'admin', role: 'admin' as const, createdAt: new Date().toISOString() };
@@ -66,6 +66,23 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const { track } = createApplicationWork();
   const { registerMedia } = await import('./media.ts');
   registerMedia(app, track, transaction);
+  const { registerEyesProcessing } = await import('./eyesProcessing.ts');
+  const { eyesPython, processEyesImage } = await import('./eyesWorker.ts');
+  let duringEyes: (() => Promise<void>) | undefined;
+  let eyesJobs = 0;
+  let failAudit: string | undefined;
+  registerEyesProcessing(app, track, transaction, async (bytes, mime, recheck, signal) => {
+    eyesJobs++;
+    await duringEyes?.();
+    recheck();
+    if (eyesPython()) return processEyesImage(bytes, mime, recheck, signal);
+    return { width: 1, height: 1, quality: {
+      meanBrightness: 0, darkFraction: 1, brightFraction: 0, laplacianVariance: 0,
+    } };
+  }, entry => {
+    if (entry.detail === failAudit) throw new Error('Private audit failure detail.');
+    return appendAuditLog(entry);
+  });
   registerOwnerApprovals(app, track, transaction);
   const { registerCommandCentre } = await import('./commandCentre.ts');
   const mountCommandCentre = (target: typeof app) => registerCommandCentre(target, track, transaction, async () => ({
@@ -122,7 +139,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
         res.on('data', chunk => chunks.push(chunk));
         res.once('error', reject);
         res.once('end', () => resolve(new Response(chunks.length ? Buffer.concat(chunks) : null,
-          { status: res.statusCode })));
+          { status: res.statusCode, headers: res.headers as Record<string, string> })));
       });
       req.once('error', reject);
       req.end(body);
@@ -614,6 +631,79 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.equal((await check(allowed, 'learning:review')).status, 403);
     assert.ok(revokeWhiteHackerKey(signing.keyId, actor));
     assert.equal((await check(allowed)).status, 401);
+  });
+
+  await t.test('image quality requires an explicit live grant and both audit writes', async () => {
+    revoked = false;
+    const signing = { keyId: 'eyes-only', pair: crypto.generateKeyPairSync('ed25519') };
+    const options = { keyId: signing.keyId, scopes: ['eyes:process'], declared: [] };
+    const provisioned = await admin('keys', { ...registration, keyId: signing.keyId,
+      publicKeyPem: pem(signing.pair), permissions: ['service:verify', ...options.scopes] });
+    assert.equal(provisioned.status, 201);
+    const enrolled = await enroll('windows', undefined, options);
+    const identity = { deviceId: enrolled.deviceId, sessionRef: crypto.randomBytes(12).toString('hex') };
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVQIHWNgAAAAAgABz8g15QAAAABJRU5ErkJggg==', 'base64');
+    const requestId = crypto.randomUUID();
+    const digest = crypto.createHash('sha256').update(image).digest('hex');
+    const send = (changes = {}) => request('media/eyes/process', {
+      accountId, ...enrolled, requestId, mimeType: 'image/png', consent: true,
+      contentSha256: digest, base64: image.toString('base64'), ...changes,
+    }, 'eyes:process', identity, false, url, signing)();
+    assert.equal((await send()).status, 403);
+    assert.equal(eyesJobs, 0);
+    assert.equal((await admin('grant', { ...grant, ...identity, workstationId: crypto.randomUUID(),
+      keyId: signing.keyId, scopes: options.scopes })).status, 201);
+    assert.equal((await send({ consent: false })).status, 400);
+    assert.equal((await send({ contentSha256: '0'.repeat(64) })).status, 400);
+    assert.equal((await send({ base64: 'A'.repeat(1_398_108) })).status, 413);
+    assert.equal(eyesJobs, 0);
+
+    const evidenceBefore = loadState().evidence.length;
+    failAudit = 'Local image processing admitted.';
+    try {
+      assert.equal((await send()).status, 503);
+      assert.equal(eyesJobs, 0);
+    } finally { failAudit = undefined; }
+
+    const ok = await send();
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'no-store');
+    const result = await ok.json();
+    assert.equal(result.requestId, requestId);
+    assert.equal(result.contentSha256, digest);
+    assert.equal(result.width, 1);
+    assert.equal(loadState().evidence.length, evidenceBefore);
+    assert.ok(!JSON.stringify(result).includes(enrolled.deviceToken));
+
+    failAudit = 'Local image quality measured.';
+    try {
+      const failure = await send();
+      assert.equal(failure.status, 503);
+      assert.deepEqual(await failure.json(), { error: 'Image processing unavailable.' });
+    } finally { failAudit = undefined; }
+
+    duringEyes = async () => { devices.get(enrolled.deviceId)!.revoked_at = new Date(); };
+    try { assert.equal((await send()).status, 401); }
+    finally {
+      duringEyes = undefined;
+      devices.get(enrolled.deviceId)!.revoked_at = null;
+    }
+
+    let resume!: () => void;
+    const wait = new Promise<void>(resolve => { resume = resolve; });
+    let started!: () => void;
+    const entering = new Promise<void>(resolve => { started = resolve; });
+    duringEyes = async () => { started(); await wait; };
+    const pending = send();
+    try {
+      await Promise.race([entering, pending.then(() => { throw new Error("Worker did not start."); })]);
+      assert.equal((await send()).status, 429);
+      updateState(state => {
+        const heart = state.serviceIntegrations[0].heart!;
+        heart.grants = heart.grants.filter(g => g.sessionRef !== identity.sessionRef);
+      });
+    } finally { resume(); duringEyes = undefined; }
+    assert.equal((await pending).status, 403);
   });
 
   await t.test('signed local media requires a separate grant, consent and live credential', async () => {

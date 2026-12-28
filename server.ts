@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import { registerMedia } from './server/media.ts';
+import { EYES_MAX_JSON_BYTES, registerEyesProcessing } from './server/eyesProcessing.ts';
+import { EYES_PROCESS_PATH } from './server/eyesWorker.ts';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
@@ -237,6 +239,17 @@ async function startServer() {
       res.status(404).end();
     });
   }
+  // Bound buffering on the new endpoint without changing any legacy media contract.
+  app.use(EYES_PROCESS_PATH, (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  }, express.json({
+    limit: EYES_MAX_JSON_BYTES,
+    inflate: false,
+    verify: (req, _res, buffer) => {
+      (req as AuthenticatedServiceRequest).rawBody = buffer;
+    },
+  }));
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -497,6 +510,7 @@ async function startServer() {
 
   registerEngineCapabilities(app, track);
   registerMedia(app, track, withAccountTransaction);
+  registerEyesProcessing(app, track, withAccountTransaction);
   registerCommandCentre(app, track, withAccountTransaction);
   registerWhiteHackerBrainRoute(app, { track });
   registerOwnerApprovals(app, track);

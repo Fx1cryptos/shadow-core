@@ -5,6 +5,7 @@ import { checkNeonConnection } from './neonStore.ts';
 import { requireServiceAuth } from './serviceAuth.ts';
 import { enabled } from './providerPolicy.ts';
 import { loadState } from './store.ts';
+import { EYES_MAX_BYTES, EYES_MAX_PIXELS, EYES_PROCESS_PATH, eyesPython } from './eyesWorker.ts';
 
 type Health = 'available' | 'unavailable' | 'not_configured' | 'disabled' | 'unverified';
 type Probes = { storage: typeof checkNeonConnection; local: typeof probeOllama };
@@ -49,6 +50,11 @@ function declaration({ memory, ollama, airGapForced }: Awaited<ReturnType<typeof
       reasoning: available ? ['provider-routing', 'deterministic-fallback', 'structured-response'] : [],
       providers: ready,
       memory: available ? ['account-scoped-approved-knowledge'] : [],
+      imageQuality: {
+        endpoint: EYES_PROCESS_PATH, permission: 'eyes:process', mode: 'local-cpu',
+        state: eyesPython() ? 'unverified' : 'not_configured',
+        formats: ['image/png', 'image/jpeg'], maxBytes: EYES_MAX_BYTES, maxPixels: EYES_MAX_PIXELS,
+      },
     },
     unavailable: ['vision-api', 'audio-api', ...(!available ? ['brain-query', 'approved-knowledge'] : [])],
     health: { providers, memory, conversation: available ? 'available' : 'unavailable' },
