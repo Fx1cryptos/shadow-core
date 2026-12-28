@@ -54,7 +54,7 @@ export type ServicePermission =
   | 'learning:write'
   | 'learning:review'
   | 'learning:delete'
-  | typeof import('./ownerPolicy.ts').mediaScopes[number]
+  | typeof import('./ownerPolicy.ts').optionalMediaScopes[number]
   | 'observations:write'
   | 'feedback:write'
   | 'devices:read'
@@ -70,7 +70,7 @@ const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   'learning:write',
   'learning:review',
   'learning:delete',
-  'ears:inspect', 'eyes:inspect', 'mouth:playback',
+  'ears:inspect', 'eyes:inspect', 'mouth:playback', 'eyes:process',
   'observations:write',
   'feedback:write',
   'devices:read',
