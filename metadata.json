@@ -1,6 +1,6 @@
 {
-  "name": "FX1 White Hacker",
-  "description": "Living, local-first cybersecurity command centre with Brain, Eyes, Ears, Heart, and Breathing.",
+  "name": "SHADOWCORE",
+  "description": "SHADOWCORE is the AI Mind and governed intelligence engine.",
   "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

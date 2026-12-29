@@ -56,7 +56,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-slate-100">
-              FX1 White Hacker
+              SHADOWCORE
             </h1>
             <p className="text-xs text-slate-400">
               {needsSetup
@@ -71,7 +71,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             ? 'Initial setup requires the one-time bootstrap code configured by the server operator. An email address alone does not verify administrator identity.'
             : hasEnvPasscode
               ? 'Sign in with your configured operator credentials or server passcode.'
-              : 'Sign in with your local FX1 operator credentials.'}
+              : 'Sign in with your local SHADOWCORE operator credentials.'}
         </p>
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-4">
