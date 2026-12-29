@@ -1,7 +1,7 @@
 import type { ServicePermission } from './store.ts';
 
 export const VERSION = 'FX1-OWNER-SESSION-V1';
-export const scopes = ['brain:query', 'learning:read', 'learning:write', 'learning:review',
+export const scopes = ['brain:query', 'learning:read', 'learning:write', 'learning:review', 'learning:delete',
   'feedback:write', 'observations:write', 'devices:read', 'devices:manage'] as const;
 export const session = (x: unknown): x is string => typeof x === 'string' && /^[a-f0-9]{24}$/.test(x);
 export const workstation = (x: unknown): x is string =>

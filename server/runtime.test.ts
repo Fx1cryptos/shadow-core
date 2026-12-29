@@ -237,7 +237,9 @@ test('production rejects operator entry and preserves service replay protection 
         method: 'POST', body, headers: { ...sign(path, body), 'content-type': 'application/json' },
       });
       assert.equal(response.status, 403);
-      assert.equal((await response.json()).error, 'Owner authorization required.');
+      // A review-only service key must fail before owner verification on deletion.
+      assert.equal((await response.json()).error,
+        suffix.endsWith('/delete') ? 'Service permission denied.' : 'Owner authorization required.');
     }
     assert.equal((await fetch(fixture.url + route, { headers })).status, expected);
     assert.equal((await fetch(fixture.url + route, { headers: sign(route) })).status, 200);

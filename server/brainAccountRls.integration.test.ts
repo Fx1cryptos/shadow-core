@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Client, type PoolClient } from 'pg';
-import { LearningRequestError, loadApprovedKnowledge, nextLearningVersion, reviewLearningRecord, loadLearningSnapshot, saveBrainInteraction, type AccountTransactionRunner } from './learning.ts';
+import { LearningRequestError, createLearningRecord, deleteLearningRecord, loadApprovedKnowledge, nextLearningVersion, reviewLearningRecord, loadLearningSnapshot, saveBrainInteraction, type AccountTransactionRunner } from './learning.ts';
 
 const databaseUrl = process.env.FX1_DISPOSABLE_POSTGRES_URL;
 const disposable = process.env.FX1_MIGRATION_INTEGRATION_CONFIRM === 'DISPOSABLE_DATABASE_ONLY';
@@ -82,7 +82,9 @@ test('learning policies isolate two disposable accounts under a separate runtime
       return id;
     };
     await insert('approved', 'visible');
-    await insert('proposed', 'pending');
+    const pending = await insert('proposed', 'pending');
+    const detached = await insert('approved', 'detached', pending);
+    await insert('approved', 'detached descendant', detached);
     await insert('rejected', 'rejected');
     const read = async () => (await loadApprovedKnowledge(credentials[0], run)).map(row => row.content);
     assert.deepEqual(await read(), ['visible']); // historical 001
@@ -105,6 +107,55 @@ test('learning policies isolate two disposable accounts under a separate runtime
     const active = await insert('proposed', 'active');
     await reviewLearningRecord(credentials[1], active, 'approve', run);
     assert.deepEqual((await read()).sort(), ['active', 'visible']);
+    const approve = async (content: string, supersedesId?: string) => {
+      const proposal = await createLearningRecord(credentials[0], {
+        kind: supersedesId ? 'correction' : 'instruction', title: 'Preference',
+        sourceName: 'fixture', content, confidence: 1, supersedesId,
+      }, run);
+      assert.equal(proposal.kind, 'instruction');
+      return (await reviewLearningRecord(credentials[1], proposal.recordId, 'approve', run)).recordId;
+    };
+    const root = await approve('first preference');
+    const middle = await approve('second preference', root);
+    const latest = await approve('current preference', middle);
+    // Older deployments persisted revisions as corrections. Recover their purpose
+    // across a tombstone, without modifying the original audit history.
+    await client.query("UPDATE fx1_learning_records SET kind='correction' WHERE record_id IN ($1,$2)", [middle, latest]);
+    await deleteLearningRecord(credentials[1], middle, run);
+    const knowledge = () => loadApprovedKnowledge(credentials[0], run);
+    const instructions = async () => (await knowledge()).filter(row => row.kind === 'instruction');
+    assert.deepEqual((await instructions()).map(row => row.recordId), [latest]);
+    await assert.rejects(nextLearningVersion(client, a, root), /active approved correction/);
+    await deleteLearningRecord(credentials[1], latest, run);
+    assert.deepEqual(await instructions(), []);
+    assert.deepEqual((await read()).sort(), ['active', 'visible']);
+    // A later rollback cannot resurrect a previously tombstoned instruction.
+    await client.query('SAVEPOINT after_deletion');
+    await deleteLearningRecord(credentials[1], active, run);
+    assert.deepEqual(await read(), ['visible']);
+    await client.query('ROLLBACK TO SAVEPOINT after_deletion');
+    assert.deepEqual((await read()).sort(), ['active', 'visible']);
+    const lineage = await client.query(
+      'SELECT supersedes_id, deleted_at FROM fx1_learning_records WHERE account_id=$1 AND record_id=$2', [a, latest]);
+    assert.equal(lineage.rows[0].supersedes_id, middle);
+    assert.ok(lineage.rows[0].deleted_at);
+    const events = await client.query('SELECT action FROM fx1_learning_events WHERE record_id=$1 ORDER BY action', [latest]);
+    assert.deepEqual(events.rows.map(row => row.action), ['knowledge.approved', 'knowledge.deleted', 'knowledge.proposed']);
+    await setAccount(b);
+    assert.equal((await client.query('SELECT * FROM fx1_learning_events')).rowCount, 0);
+    await setAccount(a);
+
+    // A corrupt cycle must terminate and neither member can become current.
+    const left = await approve('left');
+    const right = await approve('right', left);
+    await client.query('UPDATE fx1_learning_records SET supersedes_id=$1 WHERE record_id=$2', [right, left]);
+    assert.deepEqual(await instructions(), []);
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) ids.push(await approve('tie ' + i));
+    // now() is identical for all inserts inside this transaction.
+    assert.deepEqual((await instructions()).map(row => row.recordId), ids.sort().slice(0, 10));
+    assert.deepEqual((await knowledge()).filter(row => row.kind !== 'instruction').map(row => row.content).sort(),
+      ['active', 'visible']);
     for (const credential of credentials) {
       const snapshot = await loadLearningSnapshot(credential, run);
       assert.deepEqual(snapshot, { records: [], feedback: [], events: [], devices: [], interactions: [] });

@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import {
-  createMindMemory,
-  correctMindMemory,
-  getApprovedMindMemories,
-  getMindMemoryById,
-  getMindStatus,
-  listMindMemories,
-  reviewMindMemory,
-  revokeMindMemory,
-  type CreateMindMemoryInput,
-  type ReviewMindMemoryInput,
-  type MindMemory,
-} from './store.ts';
-import { loadState, updateState } from './store.ts';
+import { after, test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { CreateMindMemoryInput, ReviewMindMemoryInput, MindMemory } from './store.ts';
+
+// Never clear the workstation's real state, including when CI inherits FX1_DATA_DIR.
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mind-fixture-'));
+process.env.FX1_DATA_DIR = dir;
+process.env.FX1_WORKSTATION_ACCOUNT_ID = 'fx1_account_1';
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const {
+  createMindMemory, correctMindMemory, getApprovedMindMemories, getMindMemoryById,
+  getMindStatus, listMindMemories, reviewMindMemory, revokeMindMemory, loadState, updateState,
+} = await import('./store.ts');
 
 let seedCounter = 0;
 
@@ -250,4 +250,52 @@ test('getMindStatus reports available when storage is healthy', () => {
 test('clearMindMemories helper isolates tests', () => {
   clearMindMemories();
   assert.strictEqual(listMindMemories('operator-1').length, 0);
+});
+
+test('one operator cannot read or change a different account or legacy unscoped memory', () => {
+  clearMindMemories();
+  for (const ownerAccountId of ['fx1_account_2', undefined]) {
+    const foreign = seedMemory({ ownerAccountId });
+    assert.equal(reviewMindMemory(foreign.id, 'operator-1', { decision: 'approve' }), null);
+    assert.equal(revokeMindMemory(foreign.id, 'operator-1'), null);
+    seedMemory({ ownerAccountId, status: 'approved' });
+  }
+  assert.deepEqual(listMindMemories('operator-1'), []);
+  assert.deepEqual(getApprovedMindMemories('operator-1'), []);
+  assert.equal(getMindStatus('operator-1').approvedCount, 0);
+});
+
+test('approved lineage and journaled revocation survive interruption and restart', async t => {
+  clearMindMemories();
+  const operator = 'operator-1';
+  const root = seedMemory({ status: 'approved' });
+  const middle = seedMemory({ supersedesId: root.id, version: 2 });
+  const ids = () => getApprovedMindMemories(operator).map(m => m.id);
+  assert.deepEqual(ids(), [root.id]);
+  assert.ok(reviewMindMemory(middle.id, operator, { decision: 'approve' }));
+  assert.deepEqual(ids(), [middle.id]);
+  const tip = seedMemory({ supersedesId: middle.id, version: 3, status: 'approved' });
+  assert.ok(revokeMindMemory(middle.id, operator));
+  assert.deepEqual(ids(), [tip.id]);
+  const fault = t.mock.method(fs, 'appendFileSync', () => { throw new Error('audit unavailable'); });
+  assert.throws(() => revokeMindMemory(tip.id, operator));
+  assert.throws(ids);
+  fault.mock.restore();
+  const restarted = await import(`./store.ts?mind-restart=${Date.now()}`);
+  assert.deepEqual(restarted.getApprovedMindMemories(operator), []);
+  assert.equal(restarted.loadState().mindMemories.find((m: MindMemory) => m.id === tip.id)?.supersedesId, middle.id);
+  assert.equal(restarted.readAuditLogs(100).filter((e: { target?: string; action: string }) =>
+    e.target === tip.id && e.action === 'mind:memory:revoke').length, 1);
+});
+
+test('a correction requires an uninterrupted approved lineage in the same account', () => {
+  clearMindMemories();
+  const pending = seedMemory();
+  const foreign = seedMemory({ ownerAccountId: 'fx1_account_2', status: 'approved' });
+  for (const parent of [pending.id, foreign.id, 'missing']) {
+    const child = seedMemory({ status: 'approved', version: 2, supersedesId: parent });
+    seedMemory({ status: 'approved', version: 3, supersedesId: child.id });
+  }
+  assert.deepEqual(getApprovedMindMemories('operator-1'), []);
+  assert.equal(getMindStatus('operator-1').retrievalAvailable, false);
 });

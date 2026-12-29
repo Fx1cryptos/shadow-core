@@ -1,4 +1,5 @@
 import type { Express } from 'express';
+import type { PoolClient } from 'pg';
 import type { createApplicationWork } from './applicationWork.ts';
 import { engineHealth } from './engineCapabilities.ts';
 import { authenticateDevice, isUuid, LearningRequestError, type AccountTransactionRunner } from './learning.ts';
@@ -25,6 +26,15 @@ function resolveTarget(keyId: string, accountId: string, workstationId: string) 
     d.ownerId === key.ownerId && d.retiredAt === undefined && d.expiresAt > now &&
     d.scopes.includes('devices:read'));
   return matches.length === 1 ? matches[0].deviceId : undefined;
+}
+
+// Use an account-scoped row lock to order the verification decision against
+// credential revocation. The caller must hold a transaction until it decides.
+export async function lockActiveCommandTarget(client: Pick<PoolClient, 'query'>, accountId: string, target: string) {
+  const result = await client.query(
+    'SELECT revoked_at FROM fx1_devices WHERE account_id = $1 AND device_id = $2 FOR SHARE',
+    [accountId, target]);
+  return result.rows[0]?.revoked_at === null;
 }
 
 export function registerCommandCentre(app: Express, track: ReturnType<typeof createApplicationWork>['track'],
@@ -88,19 +98,21 @@ export function registerCommandCentre(app: Express, track: ReturnType<typeof cre
             return;
           }
           const target = resolveTarget(keyId, accountId, targetDeviceId);
-          const active = target && await transaction(accountId, async client => {
+          const decision = target ? await transaction(accountId, async client => {
             await authenticateDevice(client, { accountId, deviceId, deviceToken, recheck: authorize });
-            const result = await client.query(
-              'SELECT revoked_at FROM fx1_devices WHERE account_id = $1 AND device_id = $2 FOR SHARE',
-              [accountId, target]);
-            return result.rows[0]?.revoked_at === null;
-          });
+            const active = await lockActiveCommandTarget(client, accountId, target);
+            authorize();
+            // Decide while the target lock is held. A later revocation does not
+            // retroactively change this snapshot or create a reusable grant.
+            return { verified: active && target === resolveTarget(keyId, accountId, targetDeviceId),
+              checkedAt: new Date().toISOString() };
+          }) : { verified: false, checkedAt: new Date().toISOString() };
           authorize();
-          const verified = !!active && target === resolveTarget(keyId, accountId, targetDeviceId);
+          const verified = decision.verified && target === resolveTarget(keyId, accountId, targetDeviceId);
           const reason = verified ? 'Workstation matches the active owner grant.' : 'Target not authorized.';
           audit(keyId, verified ? 'success' : 'denied', reason);
           res.json({ version, commandId, command: 'verify-device', verified,
-            outcome: verified ? 'verified' : 'rejected', reason, checkedAt: new Date().toISOString() });
+            outcome: verified ? 'verified' : 'rejected', reason, checkedAt: decision.checkedAt });
           return;
         }
         const health = await inspect();
