@@ -13,7 +13,7 @@ process.env.FX1_WORKSTATION_ACCOUNT_ID = 'fx1_account_1';
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 const {
   createMindMemory, correctMindMemory, getApprovedMindMemories, getMindMemoryById,
-  getMindStatus, listMindMemories, reviewMindMemory, reviewMindMemoryAsAdmin, revokeMindMemory, loadState, updateState,
+  getMindStatus, listMindMemories, reviewMindMemory, reviewMindMemoryAsAdmin, revokeMindMemory, revokeMindMemoryAsAdmin, loadState, updateState,
 } = await import('./store.ts');
 
 let seedCounter = 0;
@@ -145,6 +145,17 @@ test('administrator can review another operator proposal without changing its ow
   assert.equal(reviewed.status, 'approved');
   assert.equal(getApprovedMindMemories('analyst-1').some(m => m.id === proposal.id), true);
   assert.equal(getApprovedMindMemories('admin-1').some(m => m.id === proposal.id), false);
+});
+
+test('administrator can revoke another operator memory while preserving ownership', () => {
+  clearMindMemories();
+  const memory = seedMemory({ ownerOperatorId: 'analyst-2', status: 'approved' });
+  const revoked = revokeMindMemoryAsAdmin(memory.id, 'admin-2');
+  assert.ok(revoked);
+  assert.equal(revoked.ownerOperatorId, 'analyst-2');
+  assert.equal(revoked.status, 'revoked');
+  assert.ok(revoked.deletedAt);
+  assert.equal(getApprovedMindMemories('analyst-2').some(m => m.id === memory.id), false);
 });
 
 test('unbound workstation disables MIND isolation and writes', () => {
