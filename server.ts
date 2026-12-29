@@ -1107,7 +1107,7 @@ async function startServer() {
         role: req.operator!.role,
         action: 'mind:memory:cloud-egress-consent',
         outcome: 'approved',
-        detail: 'Request-scoped consent to include ' + learningContext.length + ' approved MIND memory item(s) in cloud BRAIN inference.',
+        detail: 'Request-scoped consent for cloud egress of ' + learningContext.length + ' approved MIND memory item(s); content is sent only if this request selects a cloud provider.',
       });
     }
 
