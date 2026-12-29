@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerMedia } from './server/media.ts';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
@@ -484,7 +485,7 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/delete',
-    requireHeart('learning:review'),
+    requireHeart('learning:delete'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, async () => {
@@ -495,6 +496,7 @@ async function startServer() {
   );
 
   registerEngineCapabilities(app, track);
+  registerMedia(app, track, withAccountTransaction);
   registerCommandCentre(app, track, withAccountTransaction);
   registerWhiteHackerBrainRoute(app, { track });
   registerOwnerApprovals(app, track);

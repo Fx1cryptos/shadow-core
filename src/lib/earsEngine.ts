@@ -48,12 +48,19 @@ export function speakLocalText(text: string): boolean {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return false;
   }
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.rate = 1.02;
-  utterance.pitch = 1.0;
-  window.speechSynthesis.speak(utterance);
-  return true;
+  try {
+    const local = window.speechSynthesis.getVoices().find(voice => voice.localService && /^en(-|$)/i.test(voice.lang));
+    if (!local || !text.trim()) return false;
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.voice = local;
+    utterance.lang = local.lang;
+    utterance.rate = 1.02;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function stopSpeaking(): void {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,6 +64,8 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   };
   const { registerEngineCapabilities } = await import('./engineCapabilities.ts');
   const { track } = createApplicationWork();
+  const { registerMedia } = await import('./media.ts');
+  registerMedia(app, track, transaction);
   registerOwnerApprovals(app, track, transaction);
   const { registerCommandCentre } = await import('./commandCentre.ts');
   const mountCommandCentre = (target: typeof app) => registerCommandCentre(target, track, transaction, async () => ({
@@ -108,10 +111,26 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   };
   mountCommandCentre(app);
   const url = await listen(app, t);
-  const admin = (route: string, body: object, authorization = bearer) =>
-    fetch(url + '/api/settings/service-integrations/white-hacker/' + route, {
-      method: 'POST', headers: { authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  // Each fixture call owns its socket, including a revocation nested in verification.
+  function send(endpoint: string, method: string, headers: Record<string, string>, body?: Buffer) {
+    return new Promise<Response>((resolve, reject) => {
+      const req = httpRequest(endpoint, {
+        method, agent: false, headers: { 'Content-Type': 'application/json', ...headers },
+        signal: AbortSignal.timeout(15_000),
+      }, res => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.once('error', reject);
+        res.once('end', () => resolve(new Response(chunks.length ? Buffer.concat(chunks) : null,
+          { status: res.statusCode })));
+      });
+      req.once('error', reject);
+      req.end(body);
     });
+  }
+  const admin = (route: string, body: object, authorization = bearer) =>
+    send(url + '/api/settings/service-integrations/white-hacker/' + route, 'POST',
+      { authorization }, Buffer.from(JSON.stringify(body)));
   const pair = crypto.generateKeyPairSync('ed25519');
   const pem = (p: typeof pair) => p.publicKey.export({ format: 'pem', type: 'spki' }).toString();
   const keyId = 'key-current';
@@ -142,11 +161,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const grant = { accountId, keyId, scopes, deviceId, expiresAt, sessionRef, workstationId, rememberedDeviceId: null };
   const body = { accountId, deviceId, deviceToken, requestId: crypto.randomUUID(), prompt: 'local fixture' };
   const version = 'FX1-OWNER-SESSION-V1';
-  function request(route: string, data?: object, scope?: string, changes = {}, bad = false, origin = url) {
+  function request(route: string, data?: object, scope?: string, changes = {}, bad = false, origin = url, signing = { keyId, pair }) {
+    const { keyId, pair } = signing;
     const method = data ? 'POST' : 'GET';
     const originalUrl = base + route;
     const rawBody = data && Buffer.from(JSON.stringify(data));
-    const { headers } = signedRequest({ method, originalUrl, rawBody, privateKey: pair.privateKey });
+    const { headers } = signedRequest({ method, originalUrl, rawBody, keyId, privateKey: pair.privateKey });
     if (scope) {
       const issuedAt = Math.floor(Date.now()/1000);
       const claims = { version, serviceId: 'white-hacker', keyId, sessionRef, accountId, deviceId, scopes: [scope],
@@ -155,7 +175,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       headers['x-fx1-owner-assertion'] = Buffer.from(JSON.stringify(claims)).toString('base64url') + '.' +
         crypto.sign(null, Buffer.from(JSON.stringify(canonical)), bad ? proof.privateKey : pair.privateKey).toString('base64url');
     }
-    return () => fetch(origin + originalUrl, { method, body: rawBody, headers: { ...headers, 'Content-Type': 'application/json' } });
+    return () => send(origin + originalUrl, method, headers, rawBody);
   }
   const brain = (changes = {}) => request('brain/query', body, 'brain:query', changes)();
   assert.equal((await brain()).status, 403);
@@ -222,6 +242,46 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const input = { version: 'FX1-COMMAND-CENTRE-V1', accountId, deviceId, deviceToken };
   const cmd = { ...input, commandId: crypto.randomUUID(), command: 'verify-device', targetDeviceId: workstationId };
   const probe = { ...input, requestId: crypto.randomUUID() };
+  await t.test('Command Centre denies a device revoked during credential verification', async t => {
+    const origin = await freshCommandCentre(t);
+    const sessionRef = crypto.randomBytes(12).toString('hex');
+    const targetDeviceId = crypto.randomUUID();
+    assert.equal((await admin('grant', { ...grant, sessionRef, workstationId: targetDeviceId })).status, 201);
+    const verify = () => request(run, { ...cmd, targetDeviceId }, 'devices:read', { sessionRef }, false, origin)();
+    const before = await verify();
+    assert.equal(before.status, 200);
+    assert.equal((await before.json()).verified, true);
+
+    // A failed nested transport is an infrastructure error, never proof of revocation.
+    duringCredential = async () => { throw new Error('fixture transport interrupted'); };
+    try {
+      assert.equal((await verify()).status, 503);
+    } finally {
+      duringCredential = undefined;
+    }
+    let receipt: Response | undefined;
+    const revokeDuringCredential = async () => {
+      receipt = await request('owner/session/revocations', {
+        version, accountId, sessionRef: null, subjectType: 'device', deviceId: targetDeviceId,
+        idempotencyKey: 'device:' + targetDeviceId, reason: 'owner_session_revoked', revokedAt: new Date().toISOString(),
+      })();
+    };
+    duringCredential = revokeDuringCredential;
+    let status: number;
+    try {
+      status = (await verify()).status;
+    } finally {
+      duringCredential = undefined;
+    }
+    assert.ok(receipt, 'Expected the revocation request to complete during credential verification');
+    assert.equal(receipt.status, 200, 'Expected HEART to persist the revocation');
+    assert.equal((await receipt.json()).outcome, 'accepted');
+    assert.equal(status, 403);
+    assert.equal((await verify()).status, 403);
+  });
+
+  const realNow = Date.now;
+  const realAppend = fs.appendFileSync;
   await t.test('Command Centre V1: strict envelopes, service limits, redaction and durable audit', async t => {
     const origin = await freshCommandCentre(t);
     const centreRequest = (route: string, data: object, scope?: string, changes = {}, bad = false) =>
@@ -320,6 +380,9 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
       assert.ok(!JSON.stringify(events).includes(value));
   });
 
+  assert.equal(Date.now, realNow, 'Command Centre must restore Date.now');
+  assert.equal(fs.appendFileSync, realAppend, 'Command Centre must restore fs.appendFileSync');
+
   const centrePeer = process.env.WHITE_HACKER_COMMAND_CENTRE_CHECKOUT;
   await t.test('PR #19 adapter signs both calls and validates loopback handler echoes', {
     skip: !centrePeer && 'set WHITE_HACKER_COMMAND_CENTRE_CHECKOUT to test PR #19',
@@ -358,10 +421,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.equal(result.verified, true);
   });
 
-  async function enroll(platform: string, replaces?: string) {
+  async function enroll(platform: string, replaces?: string, options = {
+    keyId, scopes: ['devices:read'], declared: ['camera', 'tv-control'],
+  }) {
+    const { keyId, scopes, declared } = options;
     const devicePair = crypto.generateKeyPairSync('ed25519');
-    const profile = { platform, declared: ['camera', 'tv-control'] };
-    const scopes = ['devices:read'];
+    const profile = { platform, declared };
     const response = await admin('challenge', { accountId, keyId, profile, replaces, scopes,
       expiresAt, publicKeyPem: pem(devicePair) });
     assert.equal(response.status, 201);
@@ -421,12 +486,12 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const failWrite = t.mock.method(fs, 'fsyncSync', () => { throw new Error('fixture disk unavailable'); });
   assert.equal((await deliver()).status, 503);
   failWrite.mock.restore();
-  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 0);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.filter(r => r.record.subjectType === 'owner_session').length, 0);
   const accepted = await (await deliver()).json();
   assert.equal(accepted.outcome, 'accepted');
   assert.deepEqual(await (await deliver()).json(), { outcome: 'duplicate', acceptedAt: accepted.acceptedAt });
   assert.equal((await deliver({ reason: 'changed' })).status, 409);
-  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.length, 1);
+  assert.equal(loadState().serviceIntegrations[0].heart!.revocations.filter(r => r.record.subjectType === 'owner_session').length, 1);
   assert.equal((await brain()).status, 403);
   assert.equal((await admin('grant', grant)).status, 403);
   const second = 'c'.repeat(24);
@@ -435,9 +500,13 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const pc = { subjectType: 'device', sessionRef: null, deviceId: workstationId, idempotencyKey: 'device:' + workstationId };
   revoked = false;
   const retry = () => request(run, cmd, 'devices:read', { sessionRef: second })();
-  duringCredential = async () => { assert.equal((await deliver(pc)).status, 200); };
-  assert.equal((await retry()).status, 403);
-  duringCredential = undefined;
+  let deviceRevocation: Response | undefined;
+  duringCredential = async () => { deviceRevocation = await deliver(pc); };
+  const raced = await retry().finally(() => { duringCredential = undefined; });
+  assert.ok(deviceRevocation, 'Expected the revocation request to complete during credential verification');
+  assert.equal(deviceRevocation.status, 200, 'Expected HEART to persist the revocation');
+  assert.equal((await deviceRevocation.json()).outcome, 'accepted');
+  assert.equal(raced.status, 403);
   assert.equal((await retry()).status, 403);
   assert.ok(readAuditLogs().some(e => e.action === 'owner:session:revoke' && e.detail === 'device: accepted'));
   assert.equal((await request('auth/verify', undefined, 'brain:query', { sessionRef: second })()).status, 403);
@@ -520,6 +589,69 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
     assert.ok(audit.some(e => e.action === 'heart:brain:query' && e.detail === 'Owner grant no longer valid.'));
     assert.ok(audit.some(e => e.action === 'owner:session:revoke' && e.detail === 'owner_session: duplicate'));
     assert.ok(!JSON.stringify(audit).includes(token));
+  });
+
+  await t.test('deletion requires explicit service, enrollment, owner grant and matching assertion', async () => {
+    revoked = false;
+    const signing = { keyId: 'delete-only', pair: crypto.generateKeyPairSync('ed25519') };
+    const deletion = { keyId: signing.keyId, scopes: ['learning:delete', 'learning:review'], declared: [] };
+    assert.equal((await admin('keys', { ...registration, keyId: signing.keyId,
+      publicKeyPem: pem(signing.pair), permissions: ['service:verify', ...deletion.scopes] })).status, 201);
+    const enrolled = await enroll('windows', undefined, deletion);
+    const approve = async (scopes: string[]) => {
+      const identity = { deviceId: enrolled.deviceId, sessionRef: crypto.randomBytes(12).toString('hex') };
+      assert.equal((await admin('grant', { ...grant, ...identity, workstationId: crypto.randomUUID(),
+        keyId: signing.keyId, scopes })).status, 201);
+      return identity;
+    };
+    const check = (identity: object, scope = 'learning:delete') =>
+      request('auth/verify', undefined, scope, identity, false, url, signing)();
+    const review = await approve(['learning:review']);
+    assert.equal((await check(review, 'learning:review')).status, 200);
+    assert.equal((await check(review)).status, 403);
+    const allowed = await approve(['learning:delete']);
+    assert.equal((await check(allowed)).status, 200);
+    assert.equal((await check(allowed, 'learning:review')).status, 403);
+    assert.ok(revokeWhiteHackerKey(signing.keyId, actor));
+    assert.equal((await check(allowed)).status, 401);
+  });
+
+  await t.test('signed local media requires a separate grant, consent and live credential', async () => {
+    revoked = false;
+    const signing = { keyId: 'media-only', pair: crypto.generateKeyPairSync('ed25519') };
+    const media = { keyId: signing.keyId, scopes: ['ears:inspect', 'eyes:inspect', 'mouth:playback'],
+      declared: ['microphone', 'camera', 'speaker'] };
+    assert.equal((await admin('keys', { ...registration, keyId: signing.keyId,
+      publicKeyPem: pem(signing.pair), permissions: ['service:verify', ...media.scopes] })).status, 201);
+    const enrolled = await enroll('iphone', undefined, media);
+    const identity = { deviceId: enrolled.deviceId, sessionRef: crypto.randomBytes(12).toString('hex') };
+    const sendMedia = (scope: string, bytes: Buffer, changes = {}) => {
+      const contentSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      const data = { accountId, ...enrolled, requestId: crypto.randomUUID(), consent: true, contentSha256,
+        ...(scope === 'mouth:playback' ? {} : { base64: bytes.toString('base64') }), ...changes };
+      return request('media/' + scope.replace(':', '/'), data, scope, identity, false, url, signing);
+    };
+    const reply = Buffer.from('local playback');
+    const playback = () => sendMedia('mouth:playback', reply)();
+    assert.equal((await playback()).status, 403);
+    assert.equal((await admin('grant', { ...grant, ...identity, workstationId: crypto.randomUUID(),
+      keyId: signing.keyId, scopes: media.scopes })).status, 201);
+    const wav = Buffer.from('524946462600000057415645666d74201000000001000100803e0000007d00000200100064617461020000000080', 'hex');
+    const audio = sendMedia('ears:inspect', wav);
+    assert.equal((await (await audio()).json()).peak, 32768);
+    assert.equal((await audio()).status, 401);
+    assert.equal((await sendMedia('ears:inspect', wav, { consent: false })()).status, 400);
+    assert.equal((await sendMedia('ears:inspect', wav, { contentSha256: '0'.repeat(64) })()).status, 400);
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+    const requestId = crypto.randomUUID();
+    const image = await (await sendMedia('eyes:inspect', png, { requestId })()).json();
+    assert.equal(image.requestId, requestId);
+    assert.equal(image.width, 1);
+    assert.equal((await (await playback()).json()).localPlaybackAuthorized, true);
+    devices.get(enrolled.deviceId)!.revoked_at = new Date();
+    assert.equal((await playback()).status, 401);
+    assert.ok(readAuditLogs().some(e => e.action === 'mouth:playback' && e.outcome === 'denied'));
+    assert.ok(!JSON.stringify(readAuditLogs()).includes(enrolled.deviceToken));
   });
 
   const rotated = crypto.generateKeyPairSync('ed25519');
