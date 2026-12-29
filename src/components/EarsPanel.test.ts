@@ -35,3 +35,26 @@ test('audio route and Brain security events do not log raw audio or transcript c
   assert.doesNotMatch(brainRoutes, /detail:\s*`[^`]*\$\{prompt\}/);
   assert.match(brainRoutes, /Provider=\$\{brainMsg\.providerUsed\}/);
 });
+
+test('MOUTH refuses remote speech and selects a local voice explicitly', async () => {
+  const { speakLocalText } = await import('../lib/earsEngine.ts');
+  const voices = [{ localService: false, lang: 'en-US' }];
+  const spoken: unknown[] = [];
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { speechSynthesis: {
+      getVoices: () => voices, cancel() {}, speak: (utterance: SpeechSynthesisUtterance) => spoken.push(utterance.voice),
+    } } });
+    Object.defineProperty(globalThis, 'SpeechSynthesisUtterance', { configurable: true, value: class {} });
+    assert.equal(speakLocalText('private response'), false);
+    assert.equal(spoken.length, 0);
+    voices.push({ localService: true, lang: 'en-GB' });
+    assert.equal(speakLocalText('private response'), true);
+    assert.deepEqual(spoken, [voices[1]]);
+  } finally {
+    for (const name of ['window', 'SpeechSynthesisUtterance']) {
+      if (globals[name]) Object.defineProperty(globalThis, name, globals[name]);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});

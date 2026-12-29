@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-test('supervisor drain blocks claims, cancels active assessment work, and recovers interrupted tasks', { timeout: 10_000 }, async (t) => {
+// Extra headroom covers Windows filesystem durability overhead, not slower application semantics.
+test('supervisor drain blocks claims, cancels active assessment work, and recovers interrupted tasks', { timeout: 60_000 }, async (t) => {
   const dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'fx1-supervisor-'));
   const original = process.env.FX1_DATA_DIR;
   process.env.FX1_DATA_DIR = dataDirectory;

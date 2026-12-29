@@ -1,16 +1,17 @@
 import type { Express } from 'express';
 import type { createApplicationWork } from './applicationWork.ts';
-import { cloudProviderConfiguration, probeOllama } from './brain.ts';
+import { cloudProviderConfiguration, installedOllamaModel, probeOllama } from './brain.ts';
 import { checkNeonConnection } from './neonStore.ts';
 import { requireServiceAuth } from './serviceAuth.ts';
 import { enabled } from './providerPolicy.ts';
 import { loadState } from './store.ts';
+import { EYES_MAX_BYTES, EYES_MAX_PIXELS, EYES_PROCESS_PATH, eyesPython } from './eyesWorker.ts';
 
 type Health = 'available' | 'unavailable' | 'not_configured' | 'disabled' | 'unverified';
 type Probes = { storage: typeof checkNeonConnection; local: typeof probeOllama };
 
 async function inspectEngine(probes: Probes) {
-  const { airGapForced, ollamaBaseUrl } = loadState().settings;
+  const { airGapForced, ollamaBaseUrl, ollamaModel } = loadState().settings;
   const [storage, local] = await Promise.all([
     probes.storage().catch(() => ({ state: 'unavailable' as const })),
     enabled('ollama') ? probes.local(ollamaBaseUrl).catch(() => ({ reachable: false, models: [] })) : null,
@@ -18,7 +19,7 @@ async function inspectEngine(probes: Probes) {
   const memory: Health = storage.state === 'available' || storage.state === 'not_configured'
     ? storage.state : 'unavailable';
   const ollama: Health = !local ? 'disabled' : !ollamaBaseUrl ? 'not_configured'
-    : local.reachable && local.models[0]?.trim() ? 'available' : 'unavailable';
+    : local.reachable && installedOllamaModel(ollamaModel, local.models) ? 'available' : 'unavailable';
   return { memory, ollama, airGapForced };
 }
 
@@ -49,6 +50,11 @@ function declaration({ memory, ollama, airGapForced }: Awaited<ReturnType<typeof
       reasoning: available ? ['provider-routing', 'deterministic-fallback', 'structured-response'] : [],
       providers: ready,
       memory: available ? ['account-scoped-approved-knowledge'] : [],
+      imageQuality: {
+        endpoint: EYES_PROCESS_PATH, permission: 'eyes:process', mode: 'local-cpu',
+        state: eyesPython() ? 'unverified' : 'not_configured',
+        formats: ['image/png', 'image/jpeg'], maxBytes: EYES_MAX_BYTES, maxPixels: EYES_MAX_PIXELS,
+      },
     },
     unavailable: ['vision-api', 'audio-api', ...(!available ? ['brain-query', 'approved-knowledge'] : [])],
     health: { providers, memory, conversation: available ? 'available' : 'unavailable' },

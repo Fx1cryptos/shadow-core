@@ -230,14 +230,17 @@ test('production rejects operator entry and preserves service replay protection 
       const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
       assert.equal(response.status, 404);
     }
-    for (const suffix of ['instruction', '123e4567-e89b-42d3-a456-426614174001/delete']) {
+    for (const [suffix, error] of [
+      ['instruction', 'Owner authorization required.'],
+      ['123e4567-e89b-42d3-a456-426614174001/delete', 'Service permission denied.'],
+    ]) {
       const path = '/api/integrations/white-hacker/v1/learning/records/' + suffix;
       const body = Buffer.from('{}');
       const response = await fetch(fixture.url + path, {
         method: 'POST', body, headers: { ...sign(path, body), 'content-type': 'application/json' },
       });
       assert.equal(response.status, 403);
-      assert.equal((await response.json()).error, 'Owner authorization required.');
+      assert.equal((await response.json()).error, error);
     }
     assert.equal((await fetch(fixture.url + route, { headers })).status, expected);
     assert.equal((await fetch(fixture.url + route, { headers: sign(route) })).status, 200);

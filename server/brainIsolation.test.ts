@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,27 +34,65 @@ test('signed account context stays isolated in provider prompts, proposals, and 
       description: 'synthetic', remediation: 'synthetic', validationStatus: 'verified' }],
   });
   const scopes = [scope('account-alpha', accountA), scope('account-beta', accountB), scope('legacy-local')];
+  let body = '';
+  let available = true;
+  let calls = 0;
+  const models = [
+    { name: 'wrong-local:latest' },
+    { name: 'fixture:latest', remote_host: 'https://example.invalid' },
+    { name: 'remote:cloud' },
+    { name: 'configured:latest' },
+  ];
+  const server = createServer(async (req, res) => {
+    if (req.url === '/api/tags') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ models }));
+      return;
+    }
+    if (req.url !== '/api/chat' || req.method !== 'POST') {
+      res.writeHead(404).end();
+      return;
+    }
+    calls++;
+    body = Buffer.concat(await Array.fromAsync(req)).toString('utf8');
+    if (!available) {
+      res.writeHead(503).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ message: { content: 'provider response' } }));
+  }).listen(0, '127.0.0.1');
+  t.after(() => { server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
   updateState((state) => {
     state.scopes = scopes;
     state.assessments = scopes.map(assessment);
-    state.settings.ollamaBaseUrl = 'http://127.0.0.1:11434';
+    state.settings.ollamaBaseUrl = 'http://127.0.0.1:' + address.port;
+    state.settings.ollamaModel = 'configured';
   });
 
-  let body = '';
-  let available = true;
-  t.mock.method(globalThis, 'fetch', async (input: URL, init?: RequestInit) => {
-    assert.equal(input.origin, 'http://127.0.0.1:11434');
-    if (input.pathname === '/api/tags') return Response.json({ models: [{ name: 'fixture' }] });
-    assert.equal(input.pathname, '/api/chat');
-    body = String(init?.body);
-    return available ? Response.json({ message: { content: 'provider response' } })
-      : new Response(null, { status: 503 });
-  });
+  const { probeOllama } = await import('./brain.ts');
+  assert.deepEqual(await probeOllama('http://127.0.0.1:' + address.port),
+    { reachable: true, models: ['wrong-local:latest', 'configured:latest'] });
+  for (const model of ['fixture', 'remote:cloud', 'missing']) {
+    updateState(state => { state.settings.ollamaModel = model; });
+    const offline = await queryBrain({ operatorId: accountA, accountId: accountA, prompt: 'test fallback',
+      preferredProvider: 'ollama', internetConnected: false });
+    assert.equal(offline.providerUsed, 'deterministic');
+  }
+  assert.equal(calls, 0, 'missing or hosted models must not receive the prompt');
+  updateState(state => { state.settings.ollamaModel = 'configured'; });
 
   for (const [i, accountId] of [accountA, accountB].entries()) {
     const own = scopes[i];
     const other = scopes[1 - i];
-    const input = { accountId, operatorId: accountId, prompt: 'review web findings', internetConnected: true };
+    const knowledge = { recordId: 'approved-' + own.id, title: 'Approved findings procedure',
+      content: 'Follow the governed-continuity checklist for ' + own.target,
+      sourceName: 'Owner-approved fixture', sourceSha256: '1'.repeat(64), confidence: 1, version: 2 };
+    const input = { accountId, operatorId: accountId, prompt: 'review web findings', internetConnected: false,
+      learningContext: [knowledge] };
     const assertIsolated = (value: string) => {
       assert.ok(value.includes(own.target), 'own context must be present');
       assert.ok(!value.includes(other.name), 'other account context must be absent');
@@ -66,7 +106,10 @@ test('signed account context stays isolated in provider prompts, proposals, and 
     available = true;
     const remote = await queryBrain({ ...input, preferredProvider: 'ollama' });
     assert.equal(remote.providerUsed, 'ollama');
+    assert.equal(remote.modelUsed, 'configured:latest');
+    assert.equal(JSON.parse(body).model, 'configured:latest');
     assertIsolated(body);
+    assert.ok(body.includes(knowledge.content));
     assert.deepEqual(remote.proposals, []);
 
     available = false;
@@ -74,5 +117,6 @@ test('signed account context stays isolated in provider prompts, proposals, and 
     assertIsolated(body);
     assert.equal(fallback.providerUsed, 'deterministic');
     assertIsolated(JSON.stringify(fallback));
+    assert.match(fallback.content, /governed-continuity/);
   }
 });

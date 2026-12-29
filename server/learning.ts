@@ -243,8 +243,30 @@ async function insertLearningRecord(
   input: ReturnType<typeof validateCreateInput>,
 ): Promise<LearningRecord> {
   let version = 1;
+  let kind = input.kind;
+  let sourceType = input.sourceType;
   if (input.supersedesId) {
     version = await nextLearningVersion(client, credential.accountId, input.supersedesId);
+    // A correction is the transport type for every revision, but it must not
+    // erase the semantic purpose of an instruction in its approved ancestry.
+    const purpose = await client.query(
+      `WITH RECURSIVE ancestors AS (
+         SELECT record_id, supersedes_id, kind
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND record_id = $2 AND status = 'approved'
+         UNION
+         SELECT parent.record_id, parent.supersedes_id, parent.kind
+           FROM fx1_learning_records parent
+           JOIN ancestors child ON child.supersedes_id = parent.record_id
+          WHERE parent.account_id = $1 AND parent.status = 'approved'
+       )
+       SELECT EXISTS (SELECT 1 FROM ancestors WHERE kind = 'instruction') AS persistent_instruction`,
+      [credential.accountId, input.supersedesId],
+    );
+    if (purpose.rows[0]?.persistent_instruction === true) {
+      kind = 'instruction';
+      sourceType = 'owner_instruction';
+    }
   }
 
   const recordId = crypto.randomUUID();
@@ -257,15 +279,15 @@ async function insertLearningRecord(
      VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12${hasCategory ? ', $13' : ''})
      RETURNING *`,
     [
-      credential.accountId, recordId, input.kind, input.title, input.content,
-      input.sourceType, input.sourceName, sourceSha256, input.confidence,
+      credential.accountId, recordId, kind, input.title, input.content,
+      sourceType, input.sourceName, sourceSha256, input.confidence,
       version, input.supersedesId, credential.deviceId,
       ...(hasCategory ? [input.category] : []),
     ],
   );
   await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.proposed', {
-    kind: input.kind,
-    sourceType: input.sourceType,
+    kind,
+    sourceType,
     confidence: input.confidence,
     version,
   }, recordId);
@@ -288,15 +310,28 @@ export async function nextLearningVersion(
   if (!previous.rowCount || previous.rows[0].status !== 'approved') {
     throw new LearningRequestError('Only existing approved knowledge can be revised.', 409);
   }
+  // Ignore deleted proposals when checking for an existing correction, but
+  // follow approved descendants through tombstones to prevent stale branching.
   const existingRevision = await client.query(
-    `SELECT 1
-       FROM fx1_learning_records
-      WHERE account_id = $1 AND supersedes_id = $2
+    `WITH RECURSIVE descendants AS (
+       SELECT record_id, supersedes_id, status,
+              to_jsonb(fx1_learning_records)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records
+        WHERE account_id = $1 AND supersedes_id = $2
+       UNION
+       SELECT child.record_id, child.supersedes_id, child.status,
+              to_jsonb(child)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records child
+         JOIN descendants parent ON child.supersedes_id = parent.record_id
+        WHERE child.account_id = $1
+     )
+     SELECT 1 FROM descendants
+      WHERE deleted_at IS NULL AND status IN ('proposed', 'approved')
       LIMIT 1`,
     [accountId, supersedesId],
   );
   if (existingRevision.rowCount) {
-    throw new LearningRequestError('This approved version already has a proposed or saved correction.', 409);
+    throw new LearningRequestError('This approved version already has a proposed or active approved correction.', 409);
   }
   return Number(previous.rows[0].version) + 1;
 }
@@ -325,9 +360,10 @@ export async function revokeDevice(
 export async function createLearningRecord(
   credential: DeviceCredential,
   input: CreateLearningInput,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningRecord> {
   const validated = validateCreateInput(input);
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
     const record = await insertLearningRecord(client, credential, validated);
     credential.recheck?.();
@@ -437,38 +473,81 @@ export async function loadApprovedKnowledge(
     const deletionGuard = schema.rows[0]?.tombstones === false
       ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
       : 'deleted_at IS NULL';
-    const result = await client.query(
-      `SELECT record_id, title, content, source_name, source_sha256, confidence, version, kind,
-              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category
-         FROM fx1_learning_records
-        WHERE account_id = $1 AND status = 'approved'
-          AND ${deletionGuard}
-          AND NOT EXISTS (
-            SELECT 1 FROM fx1_learning_records revision
-             WHERE revision.account_id = $1 AND revision.supersedes_id = fx1_learning_records.record_id
-               AND revision.status = 'approved'
-          )
-        ORDER BY updated_at DESC LIMIT 20`,
+    // Follow approved ancestry through deleted tombstones. A deleted middle
+    // revision must never make an older approved predecessor reappear.
+    const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version,
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category, updated_at`;
+    const lineage = `WITH RECURSIVE approved_lineage AS (
+      SELECT record_id, supersedes_id, kind
+        FROM fx1_learning_records
+       WHERE account_id = $1 AND status = 'approved'
+      UNION
+      SELECT parent.record_id, parent.supersedes_id, parent.kind
+        FROM fx1_learning_records parent
+        JOIN approved_lineage child ON child.supersedes_id = parent.record_id
+       WHERE parent.account_id = $1 AND parent.status = 'approved'
+    ), instruction_ids AS (
+      SELECT record_id FROM approved_lineage WHERE kind = 'instruction'
+      UNION
+      SELECT child.record_id FROM approved_lineage child
+        JOIN instruction_ids parent ON child.supersedes_id = parent.record_id
+    ), superseded AS (
+      SELECT DISTINCT supersedes_id AS record_id
+        FROM approved_lineage
+       WHERE supersedes_id IS NOT NULL
+    ) `;
+    const retrieval = await client.query(
+      `${lineage}
+       , instructions AS (
+         SELECT ${selectColumns}, 'instruction'::text AS kind, 'instruction'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND record_id IN (SELECT record_id FROM instruction_ids)
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC, record_id LIMIT 10
+       ), reference_items AS (
+         SELECT ${selectColumns}, kind, 'reference'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND kind <> 'instruction' AND record_id NOT IN (SELECT record_id FROM instruction_ids)
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC, record_id LIMIT 20
+       )
+       SELECT * FROM instructions
+       UNION ALL
+       SELECT * FROM reference_items
+       ORDER BY retrieval_bucket, updated_at DESC, record_id`,
       [credential.accountId],
     );
-    let remaining = 16_000;
-    const items: ApprovedKnowledge[] = [];
-    for (const row of result.rows) {
-      if (remaining <= 0) break;
-      const content = String(row.content).slice(0, remaining);
-      remaining -= content.length;
-      items.push({
-        recordId: String(row.record_id),
-        title: String(row.title),
-        content,
-        sourceName: String(row.source_name),
-        sourceSha256: String(row.source_sha256).trim(),
-        confidence: Number(row.confidence),
-        version: Number(row.version),
-        kind: row.kind as LearningKind,
-        category: String(row.category ?? 'general'),
-      });
-    }
+    const mapRows = (rows: Array<Record<string, unknown>>, limit: number): ApprovedKnowledge[] => {
+      let remaining = limit;
+      const items: ApprovedKnowledge[] = [];
+      for (const row of rows) {
+        if (remaining <= 0) break;
+        const content = String(row.content).slice(0, remaining);
+        remaining -= content.length;
+        items.push({
+          recordId: String(row.record_id),
+          title: String(row.title),
+          content,
+          sourceName: String(row.source_name),
+          sourceSha256: String(row.source_sha256).trim(),
+          confidence: Number(row.confidence),
+          version: Number(row.version),
+          kind: row.kind as LearningKind,
+          category: String(row.category ?? 'general'),
+        });
+      }
+      return items;
+    };
+    // Owner instructions have their own bounded retrieval budget and cannot be
+    // displaced by reference notes filling the reference window.
+    const items = [
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'instruction'), 8_000),
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'reference'), 16_000),
+    ];
     credential.recheck?.();
     return items;
   });
