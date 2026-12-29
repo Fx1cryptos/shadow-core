@@ -23,6 +23,7 @@ import type {
   PrivateCameraRegistration,
 } from './src/types/fx1.ts';
 import { queryBrain } from './server/brain.ts';
+import { mindMemoryToApprovedKnowledge } from './server/mindBrainContext.ts';
 import { workstationBrainEvidence, visibleBrainHistory } from './server/brainHistory.ts';
 import { publicQueuedTask } from './server/queuedAuthorization.ts';
 import { QueueCapacityError } from './server/queueClaims.ts';
@@ -100,7 +101,7 @@ import {
   PersistentStateError,
   purgeExpiredRecords,
   readAuditLogs,
-  reviewMindMemory,
+  reviewMindMemoryAsAdmin,
   revokeMindMemory,
   updateState,
 } from './server/store.ts';
@@ -982,7 +983,7 @@ async function startServer() {
         res.status(400).json({ error: 'Decision must be approve or reject.' });
         return;
       }
-      const memory = reviewMindMemory(req.params.id, req.operator!.id, { decision });
+      const memory = reviewMindMemoryAsAdmin(req.params.id, req.operator!.id, { decision });
       if (!memory) {
         res.status(404).json({ error: 'Memory not found or not in proposed state.' });
         return;
@@ -1094,18 +1095,20 @@ async function startServer() {
     // Retrieve approved MIND memories as untrusted context for inference.
     let learningContext: ApprovedKnowledge[] = [];
     try {
-      learningContext = getApprovedMindMemories(req.operator!.id, 10).map((m) => ({
-        recordId: m.id,
-        title: m.title,
-        content: m.content,
-        sourceName: m.sourceName,
-        sourceSha256: m.sourceSha256,
-        confidence: m.confidence,
-        version: m.version,
-      }));
+      learningContext = getApprovedMindMemories(req.operator!.id, 10).map(mindMemoryToApprovedKnowledge);
     } catch {
       // Retrieval failure must not crash inference; proceed without learning context.
       learningContext = [];
+    }
+
+    if (req.body?.shareMindMemoryWithCloud === true && learningContext.length > 0) {
+      appendAuditLog({
+        actor: req.operator!.username,
+        role: req.operator!.role,
+        action: 'mind:memory:cloud-egress-consent',
+        outcome: 'approved',
+        detail: 'Request-scoped consent to include ' + learningContext.length + ' approved MIND memory item(s) in cloud BRAIN inference.',
+      });
     }
 
     const userMsg: BrainMessage = {
@@ -1132,6 +1135,7 @@ async function startServer() {
         workstationAccountId: scopeAccountId,
         assertWorkstationAccess,
         learningContext,
+        allowCloudMemoryContext: req.body?.shareMindMemoryWithCloud === true,
       });
     } catch (error) {
       if (req.body?.preferredProvider !== 'altare') throw error;
