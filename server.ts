@@ -1106,7 +1106,7 @@ async function startServer() {
         actor: req.operator!.username,
         role: req.operator!.role,
         action: 'mind:memory:cloud-egress-consent',
-        outcome: 'approved',
+        outcome: 'success',
         detail: 'Request-scoped consent for cloud egress of ' + learningContext.length + ' approved MIND memory item(s); content is sent only if this request selects a cloud provider.',
       });
     }
