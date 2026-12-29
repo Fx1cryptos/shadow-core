@@ -1112,6 +1112,26 @@ export function revokeMindMemory(id: string, ownerOperatorId: string): MindMemor
   return revoked;
 }
 
+export function revokeMindMemoryAsAdmin(id: string, reviewerOperatorId: string): MindMemory | null {
+  let revoked: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    if (!workstationAccount) return;
+    const memory = draft.mindMemories.find((m) =>
+      m.id === id && m.ownerAccountId === workstationAccount && !m.deletedAt);
+    if (!memory || memory.status === 'revoked') return;
+    memory.revokedFrom = memory.status;
+    memory.status = 'revoked';
+    memory.deletedAt = new Date().toISOString();
+    memory.updatedAt = memory.deletedAt;
+    audit({
+      actor: reviewerOperatorId, role: 'admin', action: 'mind:memory:revoke',
+      target: id, outcome: 'success',
+      detail: 'Administrator revoked memory version ' + memory.version + ' owned by ' + memory.ownerOperatorId + '.',
+    });
+    revoked = memory;
+  });
+  return revoked;
+}
 export function correctMindMemory(
   originalId: string,
   ownerOperatorId: string,
