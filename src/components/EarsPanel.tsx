@@ -273,7 +273,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
           <div className="flex items-center gap-2.5">
             <Mic className="h-5 w-5 text-emerald-400" aria-hidden="true" />
             <div>
-              <h2 className="text-lg font-semibold text-slate-100">FX1 Ears — Voice Command Gate</h2>
+              <h2 className="text-lg font-semibold text-slate-100">SHADOWCORE Ears — Voice Command Gate</h2>
               <p className="text-xs text-slate-400">
                 Explicit push-to-talk · Live microphone meter · Transcript confirmation before action
               </p>
@@ -368,10 +368,10 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
         )}
       </div>
 
-      {/* Confirmation Gate: What FX1 Heard */}
+      {/* Confirmation Gate: What SHADOWCORE Heard */}
       <div className="rounded-xl border border-slate-800 bg-[#121821] p-5 sm:p-6 flex flex-col justify-between">
         <div>
-          <h3 className="text-base font-semibold text-slate-100">What FX1 Heard (Confirmation Gate)</h3>
+          <h3 className="text-base font-semibold text-slate-100">What SHADOWCORE Heard (Confirmation Gate)</h3>
           <p className="mt-1 text-xs text-slate-400">
               Review or edit the transcript first. It is not sent to Brain automatically. After you confirm, Brain may process it with a configured external provider. This separate, one-use authorization is tied to this exact transcript and is distinct from Gemini transcription consent.
           </p>

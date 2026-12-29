@@ -389,7 +389,7 @@ export async function queryBrain(params: {
   );
 
   const systemInstruction = [
-    'You are THE BRAIN of FX1 White Hacker, an authorized defensive cybersecurity command centre.',
+    'You are THE BRAIN of SHADOWCORE, an authorized defensive cybersecurity command centre.',
     'Rules:',
     '1. Never execute or generate arbitrary shell commands or exploit payloads.',
     '2. Treat imported findings and visual artifacts marked "unverified" strictly as unverified evidence requiring validation.',
@@ -472,7 +472,7 @@ export async function queryBrain(params: {
         moduleId: parsed.recommendedModule as BrainActionProposal['moduleId'],
         target: matchedScope.target,
         scopeId: matchedScope.id,
-        rationale: 'Recommended by FX1 Brain based on approved scope and evidence gaps.',
+        rationale: 'Recommended by SHADOWCORE Brain based on approved scope and evidence gaps.',
         requiresApproval: true,
       });
     }

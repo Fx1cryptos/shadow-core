@@ -183,7 +183,7 @@ export const ScannersWorkspace: React.FC<ScannersWorkspaceProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${report.target.replace(/[^a-z0-9.-]/gi, '_')}-fx1-report.md`;
+    a.download = `${report.target.replace(/[^a-z0-9.-]/gi, '_')}-shadowcore-report.md`;
     a.click();
     URL.revokeObjectURL(url);
   };

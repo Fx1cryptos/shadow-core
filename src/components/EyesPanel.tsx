@@ -331,7 +331,7 @@ export const EyesPanel: React.FC<EyesPanelProps> = ({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Eye className="h-5 w-5 text-emerald-400" aria-hidden="true" />
-              <h2 className="text-lg font-semibold text-slate-100">FX1 Eyes — Visual Intake</h2>
+              <h2 className="text-lg font-semibold text-slate-100">SHADOWCORE Eyes — Visual Intake</h2>
             </div>
             <span className="text-xs font-mono capitalize text-slate-300">
               {eyesState.replace('_', ' ')}

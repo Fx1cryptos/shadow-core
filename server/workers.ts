@@ -105,7 +105,7 @@ export function requireWorkerAuth(req: WorkerAuthenticatedRequest, res: Response
 export function generateKaliWorkerScript(controlPlaneOrigin: string): string {
   return `#!/usr/bin/env python3
 """
-FX1 White Hacker — Local Kali Linux WSL Worker Agent
+SHADOWCORE — Local Kali Linux WSL Worker Agent
 Outbound HTTPS only (zero exposed inbound ports on Kali).
 Reads FX1_WORKER_TOKEN from environment variables (never hardcoded).
 Queues results locally in ~/.fx1_worker_spool.json during internet outages.

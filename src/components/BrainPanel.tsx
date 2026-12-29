@@ -61,7 +61,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to reach FX1 Brain server. Check local engine status.'
+          : 'Unable to reach SHADOWCORE Brain. Check local engine status.'
       );
     } finally {
       setLoading(false);
@@ -78,7 +78,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
           <div className="flex items-center gap-2.5">
             <Brain className="h-5 w-5 text-emerald-400" aria-hidden="true" />
             <div>
-              <h2 className="text-lg font-semibold text-slate-100">FX1 Brain — Intelligence Core</h2>
+              <h2 className="text-lg font-semibold text-slate-100">SHADOWCORE Brain — Intelligence Core</h2>
               <p className="text-xs text-slate-400">
                 Multi-provider reasoning · Evidence-grounded · Policy-gated proposals
               </p>
@@ -107,7 +107,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
         {!internetConnected && (
           <div className="border-b border-amber-500/30 bg-amber-500/10 px-5 py-2.5 text-xs text-amber-200">
             Offline mode active: Cloud AI providers are disabled. Routing to{' '}
-            {hasLocalLlm ? 'local Ollama LLM' : 'FX1 Deterministic Local Reasoning Engine'}.
+            {hasLocalLlm ? 'local Ollama LLM' : 'SHADOWCORE Deterministic Local Reasoning Engine'}.
           </div>
         )}
 
@@ -118,7 +118,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
                 No Brain reasoning sessions recorded yet.
               </p>
               <p className="mt-1 text-xs text-slate-400">
-                Ask FX1 Brain to correlate assessments, inspect unverified evidence, or propose safe next steps within approved scopes.
+                Ask SHADOWCORE Brain to correlate assessments, inspect unverified evidence, or propose safe next steps within approved scopes.
               </p>
             </div>
           ) : (
@@ -133,7 +133,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span className="font-semibold text-slate-200">
-                    {msg.role === 'user' ? 'Operator' : 'FX1 Brain'}
+                    {msg.role === 'user' ? 'Operator' : 'SHADOWCORE Brain'}
                   </span>
                   <div className="flex items-center gap-2 font-mono tabular-nums">
                     {msg.providerUsed && <span>{msg.providerUsed}</span>}
