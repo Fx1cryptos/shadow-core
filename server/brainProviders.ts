@@ -5,13 +5,16 @@ export const BRAIN_PROVIDER_TIMEOUT_MS = 15_000;
 
 export type BrainProviderFailureKind = 'timeout' | 'cancelled' | 'unavailable' | 'protocol';
 
+export type BrainProviderDiagnosticCategory = 'network' | 'authentication' | 'rate_limit' | 'upstream' | 'request' | 'protocol' | 'timeout' | 'cancelled' | 'unknown';
+export interface BrainProviderDiagnostic { category: BrainProviderDiagnosticCategory; errorName: string; httpStatus?: number; causeCode?: string; }
 export class BrainProviderError extends Error {
   readonly kind: BrainProviderFailureKind;
-
-  constructor(kind: BrainProviderFailureKind) {
-    super(`Brain provider ${kind}.`);
+  readonly diagnostic?: BrainProviderDiagnostic;
+  constructor(kind: BrainProviderFailureKind, diagnostic?: BrainProviderDiagnostic) {
+    super('Brain provider ' + kind + '.');
     this.name = 'BrainProviderError';
     this.kind = kind;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -34,7 +37,25 @@ export interface BrainProviderRequestOptions {
 }
 
 function protocolFailure(): BrainProviderError {
-  return new BrainProviderError('protocol');
+  return new BrainProviderError('protocol', { category: 'protocol', errorName: 'ProtocolError' });
+}
+function safeDiagnostic(error: unknown): BrainProviderDiagnostic {
+  const value = typeof error === 'object' && error !== null ? error as Record<string, unknown> : {};
+  const response = typeof value.response === 'object' && value.response !== null ? value.response as Record<string, unknown> : {};
+  const statusValue = value.status ?? value.statusCode ?? response.status;
+  const status = typeof statusValue === 'number' && Number.isInteger(statusValue) ? statusValue : undefined;
+  const rawName = typeof value.name === 'string' ? value.name : 'Error';
+  const errorName = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(rawName) ? rawName : 'Error';
+  const cause = typeof value.cause === 'object' && value.cause !== null ? value.cause as Record<string, unknown> : {};
+  const rawCode = typeof cause.code === 'string' ? cause.code : undefined;
+  const causeCode = rawCode && /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : undefined;
+  let category: BrainProviderDiagnosticCategory = 'unknown';
+  if (status === 401 || status === 403) category = 'authentication';
+  else if (status === 429) category = 'rate_limit';
+  else if (status !== undefined && status >= 500) category = 'upstream';
+  else if (status !== undefined && status >= 400) category = 'request';
+  else if (causeCode || errorName === 'TypeError' || errorName === 'FetchError') category = 'network';
+  return { category, errorName, ...(status !== undefined ? { httpStatus: status } : {}), ...(causeCode ? { causeCode } : {}) };
 }
 
 function requireText(value: unknown): string {
@@ -81,7 +102,6 @@ function geminiClient(): GoogleGenAI | null {
   if (!key || key === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey: key,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
@@ -228,7 +248,7 @@ export async function requestBrainProvider(
     if (timedOut) throw new BrainProviderError('timeout');
     if (options.signal?.aborted) throw new BrainProviderError('cancelled');
     if (error instanceof BrainProviderError) throw error;
-    throw new BrainProviderError('unavailable');
+    throw new BrainProviderError('unavailable', safeDiagnostic(error));
   } finally {
     clearTimeout(timeout);
     options.signal?.removeEventListener('abort', abortFromCaller);
