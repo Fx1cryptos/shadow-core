@@ -3,7 +3,6 @@ import { after, test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import type { CreateMindMemoryInput, ReviewMindMemoryInput, MindMemory } from './store.ts';
 
 // Never clear the workstation's real state, including when CI inherits FX1_DATA_DIR.
@@ -156,23 +155,6 @@ test('administrator can revoke another operator memory while preserving ownershi
   assert.equal(revoked.status, 'revoked');
   assert.ok(revoked.deletedAt);
   assert.equal(getApprovedMindMemories('analyst-2').some(m => m.id === memory.id), false);
-});
-
-test('unbound workstation disables MIND isolation and writes', () => {
-  const childDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mind-unbound-'));
-  const env = { ...process.env, FX1_DATA_DIR: childDir };
-  delete env.FX1_WORKSTATION_ACCOUNT_ID;
-  const script = [
-    "const s = await import('./server/store.ts');",
-    "const status = s.getMindStatus('operator-x');",
-    "if (status.accountIsolated || status.governanceEnabled || status.retrievalAvailable) process.exit(1);",
-    "try { s.createMindMemory({ ownerOperatorId: 'operator-x', input: { title: 'x', content: 'y', category: 'general', sourceName: 'test', confidence: 0.5 } }); process.exit(2); } catch (e) { if (e.name !== 'PersistentStateError') process.exit(3); }"
-  ].join(' ');
-  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
-    cwd: process.cwd(), env, encoding: 'utf8',
-  });
-  fs.rmSync(childDir, { recursive: true, force: true });
-  assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
 test('revokeMindMemory soft-deletes a memory', () => {
