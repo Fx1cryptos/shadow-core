@@ -77,6 +77,7 @@ test('deterministic offline fallback is reported as unavailable and is not saved
   const handlers: Array<(...args: any[]) => unknown> = [];
   let insertedInteraction = false;
   registerWhiteHackerBrainRoute({
+    get: () => undefined as never,
     post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
       handlers.push(...routeHandlers);
       return undefined as never;
@@ -144,7 +145,7 @@ test('capabilities route exposes only the implemented signed API surface', () =>
     capabilities: {
       conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
       reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
-      providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
+      providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'groq', 'openrouter', 'ollama', 'deterministic'],
       memory: ['account-scoped-approved-knowledge'],
       cancellation: 'client-disconnect',
       execution: 'recommendations-only; no remote tool execution',

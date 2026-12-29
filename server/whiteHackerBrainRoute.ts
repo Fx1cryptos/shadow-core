@@ -12,7 +12,7 @@ import {
   type DeviceCredential,
 } from './learning.ts';
 import { checkInternetConnectivity } from './heart.ts';
-import type { AuthenticatedServiceRequest, ServiceAuthTimingObserver } from './serviceAuth.ts';
+import { requireServiceAuth, type AuthenticatedServiceRequest, type ServiceAuthTimingObserver } from './serviceAuth.ts';
 import { withAccountTransaction } from './neonStore.ts';
 import { appendAuditLog } from './store.ts';
 import { requireHeart } from './ownerHeart.ts';
@@ -76,7 +76,7 @@ export function registerWhiteHackerBrainRoute(
         capabilities: {
           conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
           reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
-          providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
+          providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'groq', 'openrouter', 'ollama', 'deterministic'],
           memory: ['account-scoped-approved-knowledge'],
           cancellation: 'client-disconnect',
           execution: 'recommendations-only; no remote tool execution',
