@@ -29,6 +29,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
   const [prompt, setPrompt] = useState('');
   const [preferredProvider, setPreferredProvider] = useState<AIProviderId>('gemini');
   const [selectedEvidenceIds, setSelectedEvidenceIds] = useState<string[]>([]);
+  const [shareMindMemoryWithCloud, setShareMindMemoryWithCloud] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,6 +53,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
             prompt: prompt.trim(),
             preferredProvider,
             contextEvidenceIds: selectedEvidenceIds,
+            shareMindMemoryWithCloud,
           }),
         }
       );
@@ -64,6 +66,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
           : 'Unable to reach FX1 Brain server. Check local engine status.'
       );
     } finally {
+      setShareMindMemoryWithCloud(false);
       setLoading(false);
     }
   };
@@ -204,6 +207,20 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
               {error}
             </div>
           )}
+          <label className="mb-3 flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={shareMindMemoryWithCloud}
+              onChange={(e) => setShareMindMemoryWithCloud(e.target.checked)}
+              disabled={!internetConnected || loading}
+              className="mt-0.5 h-4 w-4 accent-amber-500"
+            />
+            <span>
+              <span className="block text-xs font-medium text-slate-200">Allow approved MIND memories to be sent to a cloud provider for this request</span>
+              <span className="mt-1 block text-xs text-slate-400">Off by default. Only applies when a cloud provider is selected. This consent resets after the request.</span>
+            </span>
+          </label>
+
           <div className="flex flex-col gap-2 sm:flex-row">
             <input
               type="text"
