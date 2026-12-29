@@ -484,7 +484,7 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/delete',
-    requireHeart('learning:review'),
+    requireHeart('learning:delete'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, async () => {
@@ -966,7 +966,7 @@ async function startServer() {
       }
       const memory = createMindMemory({
         ownerOperatorId: req.operator!.id,
-        ownerAccountId: req.operator!.id === 'env-admin' ? undefined : scopeAccountId,
+        ownerAccountId: scopeAccountId,
         input: { title, content, category, sourceName, confidence },
       });
       res.status(201).json({ memory });
@@ -1084,7 +1084,9 @@ async function startServer() {
     const owner = { ownerOperatorId: req.operator!.id, ownerAccountId: scopeAccountId };
     const assertWorkstationAccess = () => {
       const current = new Set(workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId).map((item) => item.id));
-      if (req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
+      const currentMemories = new Set(getApprovedMindMemories(req.operator!.id, 10).map(m => m.id));
+      if (learningContext.some(m => !currentMemories.has(m.recordId)) ||
+          req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
         throw Object.assign(new Error('Brain access or evidence is no longer authorized.'), { status: 403 });
       }
     };

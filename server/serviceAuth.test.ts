@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import express from 'express';
 import fs from 'node:fs';
@@ -60,6 +61,7 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
   const originalCwd = process.cwd();
   const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fx1-service-auth-'));
   const originalNodeEnv = process.env.NODE_ENV;
+  const originalHeartOwners = process.env.FX1_HEART_ACCOUNT_OWNERS;
   process.chdir(testDir);
   process.env.NODE_ENV = 'test';
 
@@ -254,6 +256,109 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     assert.deepEqual(store.loadState().serviceIntegrations[0].permissions, ['service:verify']);
     assert.equal(invoke(secondary(), 'brain:query').statusCode, 403);
     assert.equal(invoke(secondary()).nextCalled, true);
+
+    const accountId = 'fx1_' + 'a'.repeat(64);
+    process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [accountId]: actor.id });
+    const existingSecondaryPermissions = [...store.loadState().serviceIntegrations[0].keys
+      .find((key) => key.id === 'key-secondary')!.permissions];
+    const deletionPair = crypto.generateKeyPairSync('ed25519');
+    const deleteKey = {
+      accountId,
+      permissions: ['service:verify', 'learning:delete'],
+      keyId: 'key-delete',
+      publicKeyPem: deletionPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    };
+    const deleteRequest = () => signedRequest({ privateKey: deletionPair.privateKey, keyId: deleteKey.keyId }).request;
+    const auditPath = path.join(testDir, '.fx1-data', 'audit.jsonl');
+    const eventsForDeleteKey = () => fs.readFileSync(auditPath, 'utf8').split('\n')
+      .flatMap(line => {
+        try { return [JSON.parse(line)]; } catch { return []; }
+      })
+      .filter(event => event.serviceKeyId === deleteKey.keyId);
+    const append = fs.appendFileSync;
+
+    const statePath = path.join(testDir, '.fx1-data', 'state.json');
+    const readDisk = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const baselineState = store.loadState();
+    const baselineAudit = fs.readFileSync(auditPath);
+    const assertRecovery = () => {
+      const storeUrl = new URL('./store.ts', import.meta.url).href;
+      const recovered = spawnSync(process.execPath, [
+        '--import', import.meta.resolve('tsx'), '--input-type=module', '-e',
+        `import { loadState } from ${JSON.stringify(storeUrl)};
+         const service = loadState().serviceIntegrations[0];
+         if (!service.permissions.includes('learning:delete') ||
+             !service.keys.some(key => key.id === 'key-delete')) process.exit(1);`,
+      ], { encoding: 'utf8' });
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.equal(readDisk().pendingAudit, undefined);
+      assert.deepEqual(serviceAuth.provisionWhiteHackerKey(deleteKey), { ok: false, reason: 'duplicate' });
+      assert.equal(readDisk().serviceIntegrations[0].keys.filter(
+        (key: { id: string }) => key.id === deleteKey.keyId).length, 1);
+      assert.deepEqual(eventsForDeleteKey().map(event => event.action),
+        ['service:key_provision', 'service:permission_grant']);
+      assert.ok(eventsForDeleteKey().every(event => event.initiatedByOperatorId === actor.id));
+      assert.equal(invoke(deleteRequest(), 'learning:delete').nextCalled, true);
+    };
+
+    for (const torn of [false, true]) {
+      await testContext.test(torn ? 'recovers a torn grant audit' : 'recovers an initial audit append failure', t => {
+        // Each fault starts from a fixture with no delete grant or pending audit.
+        store.saveState(baselineState);
+        fs.writeFileSync(auditPath, baselineAudit);
+        let interrupted = false;
+        t.mock.method(fs, 'appendFileSync', (...args: Parameters<typeof append>) => {
+          const [file, data, options] = args;
+          if (typeof file === 'number' && (interrupted || !torn || String(data).includes('service:permission_grant'))) {
+            if (torn && !interrupted) append(file, Buffer.from(data).subarray(0, 20), options);
+            interrupted = true;
+            throw new Error('Provision audit unavailable');
+          }
+          return append(file, data, options);
+        });
+        assert.throws(() => serviceAuth.provisionWhiteHackerKey(deleteKey), store.PersistentStateError);
+        assert.equal(interrupted, true);
+        const persisted = readDisk();
+        assert.ok(persisted.serviceIntegrations[0].keys.some(
+          (key: { id: string }) => key.id === deleteKey.keyId));
+        assert.deepEqual(persisted.pendingAudit.entries.map((entry: { action: string }) => entry.action),
+          ['service:key_provision', 'service:permission_grant']);
+        const auditTail = fs.readFileSync(auditPath).subarray(baselineAudit.length);
+        const [provision, grant] = persisted.pendingAudit.entries;
+        assert.deepEqual(auditTail, torn
+          ? Buffer.concat([Buffer.from(JSON.stringify(provision) + '\n'), Buffer.from(JSON.stringify(grant)).subarray(0, 20)])
+          : Buffer.alloc(0));
+        assert.equal(invoke(deleteRequest(), 'learning:delete').statusCode, 503);
+        t.mock.restoreAll();
+        // A divergent suffix must block access, never be truncated or overwritten.
+        append(auditPath, '!');
+        assert.equal(invoke(deleteRequest(), 'learning:delete').statusCode, 503);
+        assert.ok(readDisk().pendingAudit);
+        assert.equal(fs.readFileSync(auditPath, 'utf8').at(-1), '!');
+        fs.writeFileSync(auditPath, Buffer.concat([baselineAudit, auditTail]));
+        assertRecovery();
+      });
+    }
+
+    const afterDeletionGrant = store.loadState().serviceIntegrations[0];
+    assert.ok(afterDeletionGrant.permissions.includes('learning:delete'));
+    assert.deepEqual(afterDeletionGrant.keys.find((key) => key.id === 'key-delete')!.permissions,
+      ['service:verify', 'learning:delete']);
+    assert.deepEqual(afterDeletionGrant.keys.find((key) => key.id === 'key-secondary')!.permissions,
+      existingSecondaryPermissions);
+
+    const defaultPair = crypto.generateKeyPairSync('ed25519');
+    const defaultProvision = serviceAuth.provisionWhiteHackerKey({
+      keyId: 'key-default-after-delete',
+      publicKeyPem: defaultPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      actor,
+    });
+    assert.equal(defaultProvision.ok, true);
+    assert.equal(store.loadState().serviceIntegrations[0].keys
+      .find((key) => key.id === 'key-default-after-delete')!.permissions.includes('learning:delete'), false);
     store.updateState((draft) => {
       draft.serviceIntegrations[0].keys.find((key) => key.id === 'key-secondary')!.expiresAt = new Date(0).toISOString();
     });
@@ -332,6 +437,8 @@ test('service authentication verifies Ed25519 requests and fails closed', async 
     process.chdir(originalCwd);
     if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = originalNodeEnv;
+    if (originalHeartOwners === undefined) delete process.env.FX1_HEART_ACCOUNT_OWNERS;
+    else process.env.FX1_HEART_ACCOUNT_OWNERS = originalHeartOwners;
     await removeTemporaryDirectory(testDir);
   }
 });

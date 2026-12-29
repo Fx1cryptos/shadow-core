@@ -3,15 +3,16 @@ import { provisionWhiteHackerKey } from './serviceAuth.ts';
 import crypto from 'node:crypto';
 import type { Express, Response } from 'express';
 import { requireAuth, type AuthenticatedRequest } from './security.ts';
-import { appendAuditLog, updateState, type ServicePermission } from './store.ts';
+import { appendAuditLog, updateState, updateStateWithAudit, type ServicePermission } from './store.ts';
 import { accountOwner, device, revoked, session, validProfile, validScopes, workstation, type Challenge, type Grant } from './ownerPolicy.ts';
 import { activeKey } from './ownerHeart.ts';
 import { withAccountTransaction } from './neonStore.ts';
 import { registerDeviceCapabilities } from './deviceCapabilities.ts';
 import type { AccountTransactionRunner } from './learning.ts';
 
-function audit(req: AuthenticatedRequest, allowed: boolean) {
-  appendAuditLog({ actor: req.operator!.username, role: 'admin', actorType: 'human',
+function audit(req: AuthenticatedRequest, allowed: boolean,
+  write: (entry: Parameters<typeof appendAuditLog>[0]) => void = appendAuditLog) {
+  write({ actor: req.operator!.username, role: 'admin', actorType: 'human',
     initiatedByOperatorId: req.operator!.id, action: 'heart:' + req.path.split('/').pop(),
     outcome: allowed ? 'allowed' : 'denied', detail: 'Owner approval decision.' });
 }
@@ -91,7 +92,7 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
             await client.query(`INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
               VALUES ($1, $2, 'WHITE HACKER', $3)`, [accountId, c.deviceId, tokenHash]);
           });
-          updateState(draft => {
+          updateStateWithAudit((draft, write) => {
             const devices = draft.serviceIntegrations[0].heart!.devices;
             if (c.replaces) {
               const old = devices.find(d => d.accountId === accountId && d.deviceId === c.replaces);
@@ -100,8 +101,8 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
             }
             devices.push({ accountId, ownerId, deviceId: c.deviceId, scopes: c.scopes,
               expiresAt: c.expiresAt, profile: c.profile });
+            audit(req, true, write);
           });
-          audit(req, true);
           res.status(201).json({ deviceId: c.deviceId, expiresAt: c.expiresAt });
           return;
         }
@@ -119,12 +120,12 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
               d.deviceId === replaces && d.retiredAt === undefined))) return deny();
           const c: Challenge = { profile, replaces, keyId, accountId, ownerId, scopes, expiresAt, publicKeyPem,
             challenge: crypto.randomUUID(), deadline: now + 300000, deviceId: crypto.randomUUID() };
-          updateState(draft => {
+          updateStateWithAudit((draft, write) => {
             const h = draft.serviceIntegrations[0].heart!;
             h.challenges = h.challenges.filter(x => x.deadline > now);
             h.challenges.push(c);
+            audit(req, true, write);
           });
-          audit(req, true);
           res.status(201).json(c);
           return;
         }
@@ -138,8 +139,10 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
           g.sessionRef === sessionRef && (g.keyId === keyId || g.ownerId !== ownerId ||
             g.deviceId !== deviceId || g.workstationId !== workstationId ||
             g.rememberedDeviceId !== rememberedDeviceId || g.expiresAt <= now))) return deny();
-        audit(req, true);
-        updateState(draft => draft.serviceIntegrations[0].heart!.grants.push(grant));
+        updateStateWithAudit((draft, write) => {
+          draft.serviceIntegrations[0].heart!.grants.push(grant);
+          audit(req, true, write);
+        });
         res.status(201).json({ approved: true, expiresAt });
       } catch {
         res.status(503).json({ error: 'Approval unavailable.' });

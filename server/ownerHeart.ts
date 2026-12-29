@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Response } from 'express';
-import { appendAuditLog, loadState, updateState, type ServicePermission } from './store.ts';
+import { appendAuditLog, loadState, updateState, updateStateWithAudit, type ServicePermission } from './store.ts';
 import { accountOwner, device, revoked, session, validRevocation, validScopes, VERSION } from './ownerPolicy.ts';
 import { requireServiceAuth, type AuthenticatedServiceRequest, type ServiceAuthTimingObserver } from './serviceAuth.ts';
 import { LearningRequestError } from './learning.ts';
@@ -15,8 +15,9 @@ export function activeKey(keyId: string, accountId: unknown, permission: Service
   return { key, heart: service.heart };
 }
 
-function audit(req: AuthenticatedServiceRequest, action: string, allowed: boolean, detail: string) {
-  appendAuditLog({ actor: 'white-hacker', role: 'service', actorType: 'service',
+function audit(req: AuthenticatedServiceRequest, action: string, allowed: boolean, detail: string,
+  write: (entry: Parameters<typeof appendAuditLog>[0]) => void = appendAuditLog) {
+  write({ actor: 'white-hacker', role: 'service', actorType: 'service',
     serviceId: 'white-hacker', serviceKeyId: req.service!.keyId, action,
     outcome: allowed ? 'allowed' : 'denied', detail });
 }
@@ -119,9 +120,11 @@ export function receiveRevocation(req: AuthenticatedServiceRequest, res: Respons
       return res.status(409).json({ outcome: 'conflict' });
     }
     const receipt = previous ?? { record, acceptedAt: Date.now(), keyId, ownerId: active.key.ownerId! };
-    if (!previous) updateState(draft => draft.serviceIntegrations[0].heart!.revocations.push(receipt));
     const outcome = previous ? 'duplicate' : 'accepted';
-    audit(req, action, true, record.subjectType + ': ' + outcome);
+    updateStateWithAudit((draft, write) => {
+      if (!previous) draft.serviceIntegrations[0].heart!.revocations.push(receipt);
+      audit(req, action, true, record.subjectType + ': ' + outcome, write);
+    });
     return res.json({ outcome, acceptedAt: new Date(receipt.acceptedAt).toISOString() });
   } catch {
     return res.status(503).json({ outcome: 'unavailable' });
