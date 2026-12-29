@@ -102,7 +102,7 @@ import {
   purgeExpiredRecords,
   readAuditLogs,
   reviewMindMemoryAsAdmin,
-  revokeMindMemory,
+  revokeMindMemoryAsAdmin,
   updateState,
 } from './server/store.ts';
 import {
@@ -996,7 +996,7 @@ async function startServer() {
 
   app.delete('/api/mind/memory/:id', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
     try {
-      const memory = revokeMindMemory(req.params.id, req.operator!.id);
+      const memory = revokeMindMemoryAsAdmin(req.params.id, req.operator!.id);
       if (!memory) {
         res.status(404).json({ error: 'Memory not found.' });
         return;
