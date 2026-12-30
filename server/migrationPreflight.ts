@@ -112,6 +112,17 @@ export const TENANT_TABLES: readonly string[] = [
   'fx1_brain_interactions',
 ];
 
+export const VERSIONED_TENANT_TABLES: readonly { version: string; table: string }[] = [
+  { version: '003_conversations', table: 'fx1_conversations' },
+  { version: '003_conversations', table: 'fx1_conversation_requests' },
+  { version: '003_conversations', table: 'fx1_conversation_messages' },
+];
+
+export const ALL_TENANT_TABLES: readonly string[] = [
+  ...TENANT_TABLES,
+  ...VERSIONED_TENANT_TABLES.map((entry) => entry.table),
+];
+
 interface RequiredObject {
   version: string;
   kind: 'table' | 'column' | 'constraint' | 'index';
@@ -121,6 +132,7 @@ interface RequiredObject {
 
 export const REQUIRED_OBJECTS: readonly RequiredObject[] = [
   ...TENANT_TABLES.map((table) => ({ version: '001_learning', kind: 'table' as const, table, name: table })),
+  ...VERSIONED_TENANT_TABLES.map(({ version, table }) => ({ version, kind: 'table' as const, table, name: table })),
   { version: '001_learning', kind: 'column', table: 'fx1_learning_records', name: 'status' },
   { version: '001_learning', kind: 'index', table: 'fx1_learning_records', name: 'fx1_learning_owner_status_idx' },
   { version: '002_memory_governance', kind: 'column', table: 'fx1_learning_records', name: 'category' },
@@ -279,13 +291,13 @@ export async function runReadOnlyPreflight(
 
     const identity = await client.query(IDENTITY_SQL);
     const rolesResult = await client.query(ROLES_SQL, [...options.roles]);
-    const relationsResult = await client.query(RELATIONS_SQL, [...TENANT_TABLES]);
-    const policiesResult = await client.query(POLICIES_SQL, [...TENANT_TABLES]);
-    const columnsResult = await client.query(COLUMNS_SQL, [...TENANT_TABLES]);
-    const constraintsResult = await client.query(CONSTRAINTS_SQL, [...TENANT_TABLES]);
-    const indexesResult = await client.query(INDEXES_SQL, [...TENANT_TABLES]);
-    const grantsResult = await client.query(GRANTS_SQL, [...TENANT_TABLES]);
-    const accessResult = await client.query(EFFECTIVE_ACCESS_SQL, [...options.roles, ...TENANT_TABLES]);
+    const relationsResult = await client.query(RELATIONS_SQL, [...ALL_TENANT_TABLES]);
+    const policiesResult = await client.query(POLICIES_SQL, [...ALL_TENANT_TABLES]);
+    const columnsResult = await client.query(COLUMNS_SQL, [...ALL_TENANT_TABLES]);
+    const constraintsResult = await client.query(CONSTRAINTS_SQL, [...ALL_TENANT_TABLES]);
+    const indexesResult = await client.query(INDEXES_SQL, [...ALL_TENANT_TABLES]);
+    const grantsResult = await client.query(GRANTS_SQL, [...ALL_TENANT_TABLES]);
+    const accessResult = await client.query(EFFECTIVE_ACCESS_SQL, [...options.roles, ...ALL_TENANT_TABLES]);
     const ledgerTable = await client.query(LEDGER_TABLE_SQL);
     const ledgerExists = Boolean(ledgerTable.rows[0]?.ledger_table);
     const ledgerColumns = ledgerExists
@@ -426,37 +438,6 @@ export function analyzePreflightSnapshot(
     }
   }
 
-  const privilegedOwners = new Set(snapshot.roles.filter((role) => role.hasSuperuser || role.hasBypassRls).map((role) => role.name));
-  for (const table of TENANT_TABLES) {
-    const relation = snapshot.relations.find((row) => row.tableName === table);
-    if (!relation) {
-      findings.push(finding('TENANT_TABLE_MISSING', `Required account-scoped table ${table} is missing.`));
-      continue;
-    }
-    if (!relation.rlsEnabled) findings.push(finding('RLS_NOT_ENABLED', `Row-level security is not enabled on ${table}.`));
-    if (!relation.rlsForced) findings.push(finding('FORCE_RLS_MISSING', `FORCE ROW LEVEL SECURITY is not active on ${table}.`));
-    if (privilegedOwners.has(relation.ownerName)) {
-      findings.push(finding('TABLE_OWNER_OVERPRIVILEGED', `Table ${table} is owned by a role that bypasses RLS.`));
-    }
-
-    const policy = snapshot.policies.find((row) => row.tableName === table && row.policyName === 'fx1_account_isolation');
-    if (!policy) {
-      findings.push(finding('RLS_POLICY_MISSING', `Account-isolation policy is missing on ${table}.`));
-    } else if (
-      !policy.permissive ||
-      !(policy.command === 'ALL' || policy.command === '*') ||
-      !policyExpressionValid(policy.usingExpression) ||
-      !policyExpressionValid(policy.checkExpression)
-    ) {
-      findings.push(finding('RLS_POLICY_INCORRECT', `Account-isolation policy on ${table} is not correctly scoped.`));
-    }
-
-    const access = snapshot.effectiveAccess.find((row) => row.roleName === options.runtimeRole && row.tableName === table);
-    if (!access || !access.canSelect || !access.canInsert || !access.canUpdate || !access.canDelete) {
-      findings.push(finding('RUNTIME_TABLE_PRIVILEGE_MISSING', `Runtime role lacks required access to ${table}.`));
-    }
-  }
-
   let appliedVersions: string[] = [];
   let nextVersion: string | null = null;
   if (!snapshot.ledger.exists) {
@@ -486,6 +467,41 @@ export function analyzePreflightSnapshot(
     }
     if (!applied && present && snapshot.ledger.exists) {
       findings.push(finding('SCHEMA_HISTORY_MISMATCH', `Schema object ${object.name} exists without its migration being recorded.`));
+    }
+  }
+
+  const requiredTenantTables = [
+    ...TENANT_TABLES,
+    ...VERSIONED_TENANT_TABLES.filter((entry) => appliedVersions.includes(entry.version)).map((entry) => entry.table),
+  ];
+  const privilegedOwners = new Set(snapshot.roles.filter((role) => role.hasSuperuser || role.hasBypassRls).map((role) => role.name));
+  for (const table of requiredTenantTables) {
+    const relation = snapshot.relations.find((row) => row.tableName === table);
+    if (!relation) {
+      findings.push(finding('TENANT_TABLE_MISSING', `Required account-scoped table ${table} is missing.`));
+      continue;
+    }
+    if (!relation.rlsEnabled) findings.push(finding('RLS_NOT_ENABLED', `Row-level security is not enabled on ${table}.`));
+    if (!relation.rlsForced) findings.push(finding('FORCE_RLS_MISSING', `FORCE ROW LEVEL SECURITY is not active on ${table}.`));
+    if (privilegedOwners.has(relation.ownerName)) {
+      findings.push(finding('TABLE_OWNER_OVERPRIVILEGED', `Table ${table} is owned by a role that bypasses RLS.`));
+    }
+
+    const policy = snapshot.policies.find((row) => row.tableName === table && row.policyName === 'fx1_account_isolation');
+    if (!policy) {
+      findings.push(finding('RLS_POLICY_MISSING', `Account-isolation policy is missing on ${table}.`));
+    } else if (
+      !policy.permissive ||
+      !(policy.command === 'ALL' || policy.command === '*') ||
+      !policyExpressionValid(policy.usingExpression) ||
+      !policyExpressionValid(policy.checkExpression)
+    ) {
+      findings.push(finding('RLS_POLICY_INCORRECT', `Account-isolation policy on ${table} is not correctly scoped.`));
+    }
+
+    const access = snapshot.effectiveAccess.find((row) => row.roleName === options.runtimeRole && row.tableName === table);
+    if (!access || !access.canSelect || !access.canInsert || !access.canUpdate || !access.canDelete) {
+      findings.push(finding('RUNTIME_TABLE_PRIVILEGE_MISSING', `Runtime role lacks required access to ${table}.`));
     }
   }
 

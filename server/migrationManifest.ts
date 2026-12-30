@@ -53,6 +53,11 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
     checksum: 'ae2ed531f70f65a36fc59f5e0b72daeefa4f3fb52aaf46e41a307d6ad0a7d380',
     description: 'Adds instruction kinds/sources, category labels, soft deletion, and an active-category index.',
   },
+  {
+    version: '003_conversations',
+    checksum: 'd34643fbcc219a5281f790ecac8cd9bf988eb3ef1824f56c94bdab0a8f960563',
+    description: 'Adds account-isolated conversations, ordered messages, and durable Brain request idempotency.',
+  },
 ] as const;
 
 export const MIGRATION_VERSIONS: readonly string[] = MIGRATIONS.map((entry) => entry.version);

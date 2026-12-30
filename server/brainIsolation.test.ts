@@ -52,7 +52,16 @@ test('signed account context stays isolated in provider prompts, proposals, and 
   for (const [i, accountId] of [accountA, accountB].entries()) {
     const own = scopes[i];
     const other = scopes[1 - i];
-    const input = { accountId, operatorId: accountId, prompt: 'review web findings', internetConnected: true };
+    const input = {
+      accountId,
+      operatorId: accountId,
+      prompt: 'review web findings',
+      internetConnected: true,
+      conversationHistory: [
+        { role: 'user' as const, content: `${accountId}-prior-user-turn` },
+        { role: 'assistant' as const, content: `${accountId}-prior-answer` },
+      ],
+    };
     const assertIsolated = (value: string) => {
       assert.ok(value.includes(own.target), 'own context must be present');
       assert.ok(!value.includes(other.name), 'other account context must be absent');
@@ -62,11 +71,15 @@ test('signed account context stays isolated in provider prompts, proposals, and 
     const deterministic = await queryBrain({ ...input, preferredProvider: 'deterministic' });
     assertIsolated(JSON.stringify(deterministic));
     assert.match(deterministic.content, new RegExp(own.name + '-finding'));
+    assert.ok(deterministic.content.includes(`${accountId}-prior-answer`));
+    assert.ok(!deterministic.content.includes(`${[accountA, accountB][1 - i]}-prior-answer`));
 
     available = true;
     const remote = await queryBrain({ ...input, preferredProvider: 'ollama' });
     assert.equal(remote.providerUsed, 'ollama');
     assertIsolated(body);
+    assert.ok(body.includes(`${accountId}-prior-user-turn`));
+    assert.ok(!body.includes(`${[accountA, accountB][1 - i]}-prior-user-turn`));
     assert.deepEqual(remote.proposals, []);
 
     available = false;

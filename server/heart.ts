@@ -107,11 +107,14 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       name: 'FX1 Visual Perception',
       category: 'organ',
       version: '1.0.0',
-      capabilities: ['screenshot-analysis', 'document-extraction', 'visual-diff', 'camera-opt-in'],
-      state: internetConnected ? 'ready' : 'offline',
-      health: 'healthy',
+      capabilities: ['screenshot-analysis', 'document-extraction', 'visual-diff', 'camera-opt-in', 'browser-runtime'],
+      // Browser permission and an actual camera/image operation cannot be
+      // established by this server-side snapshot. Internet reachability alone
+      // is not evidence that EYES is available or healthy.
+      state: 'degraded',
+      health: 'unknown',
       lastCheckedAt: nowIso,
-      metrics: { evidenceStored: state.evidence.length },
+      metrics: { evidenceStored: state.evidence.length, serverVerified: false, cameraRequiresUserPermission: true },
     },
     {
       id: 'fx1.ears',
@@ -119,11 +122,17 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       name: 'FX1 Audio & Voice System',
       category: 'organ',
       version: '1.0.0',
-      capabilities: ['speech-to-text', 'text-to-speech', 'push-to-talk', 'command-gate'],
-      state: 'ready',
-      health: 'healthy',
+      capabilities: ['speech-to-text', 'text-to-speech', 'push-to-talk', 'command-gate', 'browser-runtime'],
+      // EAR speech APIs run in the browser and require a user gesture and
+      // runtime permission. Server configuration is not a live microphone test.
+      state: 'degraded',
+      health: 'unknown',
       lastCheckedAt: nowIso,
-      metrics: { cloudTranscribeAvailable: internetConnected && Boolean(process.env.GEMINI_API_KEY) },
+      metrics: {
+        cloudTranscribeAvailable: internetConnected && Boolean(process.env.GEMINI_API_KEY),
+        serverVerified: false,
+        microphoneRequiresUserPermission: true,
+      },
     },
     {
       id: 'fx1.scanner.dns',

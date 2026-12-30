@@ -44,9 +44,12 @@ export interface ServicePublicKey {
   revokedAt?: string;
 }
 
+export type ServiceIntegrationId = 'white-hacker' | 'openclaw';
+
 export type ServicePermission =
   | 'service:verify'
   | 'service:status:read'
+  | 'devices:status:read'
   | 'learning:read'
   | 'learning:write'
   | 'learning:review'
@@ -54,11 +57,29 @@ export type ServicePermission =
   | 'feedback:write'
   | 'devices:read'
   | 'devices:manage'
-  | 'brain:query';
+  | 'brain:query'
+  | 'openclaw:health:write'
+  | 'openclaw:tasks:claim'
+  | 'openclaw:tasks:complete';
 
 const LEGACY_SERVICE_PERMISSIONS: ServicePermission[] = ['service:verify', 'service:status:read'];
+export const OPENCLAW_SUBORDINATE_PERMISSIONS: readonly ServicePermission[] = [
+  'service:verify',
+  'service:status:read',
+  'devices:status:read',
+] as const;
+
+// Accept historical records while ensuring the bridge never exercises these
+// former permissions. They remain in the persisted union for compatibility
+// with existing White Hacker integration records.
+const LEGACY_OPENCLAW_PERMISSIONS: readonly ServicePermission[] = [
+  'openclaw:health:write', 'openclaw:tasks:claim', 'openclaw:tasks:complete',
+  'learning:write', 'observations:write',
+];
+
 const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   ...LEGACY_SERVICE_PERMISSIONS,
+  'devices:status:read',
   'learning:read',
   'learning:write',
   'learning:review',
@@ -67,16 +88,61 @@ const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   'devices:read',
   'devices:manage',
   'brain:query',
+  'openclaw:health:write',
+  'openclaw:tasks:claim',
+  'openclaw:tasks:complete',
 ];
 
 export interface ServiceIntegration {
-  id: 'white-hacker';
+  id: ServiceIntegrationId;
   status: 'active' | 'revoked';
   permissions: ServicePermission[];
   createdAt: string;
   createdBy: string;
   revokedAt?: string;
   keys: ServicePublicKey[];
+}
+
+export interface OpenClawHealthRecord {
+  serviceId: 'openclaw';
+  keyId: string;
+  gatewayVersion: string;
+  host: string;
+  status: 'healthy' | 'degraded';
+  activeModel?: string;
+  observedAt: string;
+  recordedAt: string;
+}
+
+export interface OpenClawDeviceTelemetryRecord {
+  deviceId: string;
+  platform: string;
+  connected: boolean;
+  statusSummary: string;
+  reportedByService: 'openclaw';
+  reportedByKeyId: string;
+  heartAuthorized: false;
+  observedAt: string;
+  recordedAt: string;
+}
+
+export type OpenClawTaskStatus = 'assigned' | 'claimed' | 'completed' | 'failed' | 'timed_out';
+
+export interface OpenClawTaskRecord {
+  id: string;
+  assignee: string;
+  assignedByOperatorId: string;
+  title: string;
+  instructions: string;
+  status: OpenClawTaskStatus;
+  createdAt: string;
+  timeoutMs: number;
+  claimedAt?: string;
+  deadlineAt?: string;
+  claimedByKeyId?: string;
+  completedAt?: string;
+  resultSummary?: string;
+  evidenceRefs?: string[];
 }
 
 export interface ServiceReplayRecord {
@@ -92,6 +158,9 @@ export interface FX1PersistedState {
   sessions: StoredSession[];
   serviceIntegrations: ServiceIntegration[];
   serviceReplayRecords: ServiceReplayRecord[];
+  openclawHealthReports?: OpenClawHealthRecord[];
+  openclawDeviceTelemetry?: OpenClawDeviceTelemetryRecord[];
+  openclawTasks?: OpenClawTaskRecord[];
   scopes: TargetScope[];
   assessments: AssessmentRecord[];
   evidence: EvidenceItem[];
@@ -252,15 +321,22 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
   const serviceIntegrations = Array.isArray(value.serviceIntegrations) ? value.serviceIntegrations : [];
   const validServicePermissions = ALL_SERVICE_PERMISSIONS;
   const legacyServicePermissions = LEGACY_SERVICE_PERMISSIONS;
-  if (serviceIntegrations.length > 1 || serviceIntegrations.some((entry) => {
+  if (
+    serviceIntegrations.length > 2 ||
+    new Set(serviceIntegrations.map((entry) => String((entry as Record<string, unknown>)?.id))).size !== serviceIntegrations.length ||
+    serviceIntegrations.some((entry) => {
     const service = entry as Record<string, unknown>;
+    const isOpenClaw = service.id === 'openclaw';
+    const allowedForService = isOpenClaw
+      ? [...OPENCLAW_SUBORDINATE_PERMISSIONS, ...LEGACY_OPENCLAW_PERMISSIONS]
+      : validServicePermissions;
     if (
       !isStringRecord(service, ['id', 'status', 'createdAt', 'createdBy']) ||
       !Number.isFinite(Date.parse(String(service.createdAt))) ||
-      service.id !== 'white-hacker' ||
+      !['white-hacker', 'openclaw'].includes(String(service.id)) ||
       !['active', 'revoked'].includes(String(service.status)) ||
       !Array.isArray(service.permissions) ||
-      service.permissions.some((permission) => !validServicePermissions.includes(String(permission) as ServicePermission)) ||
+      service.permissions.some((permission) => !allowedForService.includes(String(permission) as ServicePermission)) ||
       new Set(service.permissions).size !== service.permissions.length ||
       !Array.isArray(service.keys)
     ) return true;
@@ -278,7 +354,7 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
         !Number.isFinite(Date.parse(String(entry.createdAt))) ||
         !Number.isFinite(Date.parse(String(entry.expiresAt))) ||
         !Array.isArray(permissions) ||
-        permissions.some((permission) => !validServicePermissions.includes(String(permission) as ServicePermission)) ||
+        permissions.some((permission) => !allowedForService.includes(String(permission) as ServicePermission)) ||
         new Set(permissions).size !== permissions.length ||
         (entry.revokedAt !== undefined && (
           typeof entry.revokedAt !== 'string' || !Number.isFinite(Date.parse(entry.revokedAt))
@@ -289,7 +365,7 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
   const serviceReplayRecords = Array.isArray(value.serviceReplayRecords) ? value.serviceReplayRecords : [];
   if (serviceReplayRecords.some((entry) =>
     !isStringRecord(entry, ['serviceId', 'keyId', 'nonce', 'expiresAt']) ||
-    (entry as Record<string, unknown>).serviceId !== 'white-hacker' ||
+    !['white-hacker', 'openclaw'].includes(String((entry as Record<string, unknown>).serviceId)) ||
     !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(String((entry as Record<string, unknown>).keyId)) ||
     !/^[A-Za-z0-9_-]{22,128}$/.test(String((entry as Record<string, unknown>).nonce)) ||
     !Number.isFinite(Date.parse(String((entry as Record<string, unknown>).expiresAt)))

@@ -112,6 +112,7 @@ import {
   type AuthenticatedServiceRequest,
 } from './server/serviceAuth.ts';
 import { registerWhiteHackerBrainRoute } from './server/whiteHackerBrainRoute.ts';
+import { registerOpenClawBridge } from './server/openclawBridge.ts';
 import { validateOllamaBaseUrl } from './server/brainProviders.ts';
 import { registerProbes } from './server/probes.ts';
 import { createApplicationWork } from './server/applicationWork.ts';
@@ -456,6 +457,7 @@ async function startServer() {
   );
 
   registerWhiteHackerBrainRoute(app, { track });
+  registerOpenClawBridge(app);
 
   app.post(
     '/api/settings/service-integrations/white-hacker/keys',

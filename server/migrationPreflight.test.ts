@@ -3,6 +3,7 @@ import test from 'node:test';
 import { MIGRATIONS } from './migrationManifest.ts';
 import {
   analyzePreflightSnapshot,
+  ALL_TENANT_TABLES,
   readOnlyPreflightStatements,
   runReadOnlyPreflight,
   TENANT_TABLES,
@@ -20,10 +21,10 @@ function validSnapshot(): PreflightSnapshot {
       { name: 'fx1_migrator', hasSuperuser: false, hasBypassRls: false, canLogin: true },
       { name: 'fx1_runtime', hasSuperuser: false, hasBypassRls: false, canLogin: true },
     ],
-    relations: TENANT_TABLES.map((tableName) => ({
+    relations: ALL_TENANT_TABLES.map((tableName) => ({
       schemaName: 'public', tableName, rlsEnabled: true, rlsForced: true, ownerName: 'fx1_owner',
     })),
-    policies: TENANT_TABLES.map((tableName) => ({
+    policies: ALL_TENANT_TABLES.map((tableName) => ({
       schemaName: 'public',
       tableName,
       policyName: 'fx1_account_isolation',
@@ -47,7 +48,7 @@ function validSnapshot(): PreflightSnapshot {
       { tableName: 'fx1_learning_records', indexName: 'fx1_learning_active_owner_category_idx', definition: 'CREATE INDEX ...', isUnique: false },
     ],
     grants: [],
-    effectiveAccess: TENANT_TABLES.map((tableName) => ({
+    effectiveAccess: ALL_TENANT_TABLES.map((tableName) => ({
       roleName: 'fx1_runtime', tableName, canSelect: true, canInsert: true, canUpdate: true, canDelete: true,
     })),
     ledger: {
@@ -227,6 +228,18 @@ test('schema/history mismatches are detected for recorded and unrecorded objects
   assert.ok(codes(analyzePreflightSnapshot(unrecorded, OPTIONS)).includes('SCHEMA_HISTORY_MISMATCH'));
 });
 
+test('conversation tables are optional until migration 003 is recorded', () => {
+  const snapshot = validSnapshot();
+  snapshot.ledger.rows = snapshot.ledger.rows.filter((row) => row.version !== '003_conversations');
+  const conversationTables = new Set(['fx1_conversations', 'fx1_conversation_requests', 'fx1_conversation_messages']);
+  snapshot.relations = snapshot.relations.filter((row) => !conversationTables.has(row.tableName));
+  snapshot.policies = snapshot.policies.filter((row) => !conversationTables.has(row.tableName));
+  snapshot.effectiveAccess = snapshot.effectiveAccess.filter((row) => !conversationTables.has(row.tableName));
+  const result = analyzePreflightSnapshot(snapshot, OPTIONS);
+  assert.equal(result.nextVersion, '003_conversations');
+  assert.equal(codes(result).some((code) => code === 'TENANT_TABLE_MISSING' || code === 'SCHEMA_HISTORY_MISMATCH'), false);
+});
+
 test('preflight statements use a read-only transaction and issue no writes', () => {
   const statements = readOnlyPreflightStatements().join('\n');
   assert.match(statements, /BEGIN TRANSACTION READ ONLY/);
@@ -240,7 +253,7 @@ test('runReadOnlyPreflight builds a snapshot from catalog queries and commits a 
   const result = await runReadOnlyPreflight(client, { roles: ['fx1_migrator', 'fx1_runtime'] });
   assert.equal(result.databaseName, snapshot.databaseName);
   assert.equal(result.roles.length, 2);
-  assert.equal(result.relations.length, TENANT_TABLES.length);
+  assert.equal(result.relations.length, ALL_TENANT_TABLES.length);
   assert.equal(result.ledger.rows.length, MIGRATIONS.length);
   assert.equal(client.calls[0], 'BEGIN TRANSACTION READ ONLY');
   assert.equal(client.calls[client.calls.length - 1], 'COMMIT');

@@ -10,11 +10,11 @@ export type LearningKind = 'lesson' | 'correction' | 'observation';
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
-  readonly status: 400 | 401 | 404 | 409 | 413;
+  readonly status: 400 | 401 | 404 | 409 | 410 | 413;
 
   constructor(
     message: string,
-    status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 404 | 409 | 410 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';

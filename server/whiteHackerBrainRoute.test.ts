@@ -12,10 +12,14 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   const providerStart = new Promise<void>((resolve) => { resolveProviderStart = resolve; });
   let receivedSignal: AbortSignal | undefined;
   let transactionCalls = 0;
+  let brainRoutePath = '';
   registerWhiteHackerBrainRoute({
     get: () => undefined as never,
-    post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
-      handlers.push(...routeHandlers);
+    post: (path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
+      if (path === '/api/integrations/white-hacker/v1/brain/query') {
+        brainRoutePath = path;
+        handlers.push(...routeHandlers);
+      }
       return undefined as never;
     },
   } as never, {
@@ -40,6 +44,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   });
 
   assert.equal(handlers.length, 2);
+  assert.equal(brainRoutePath, '/api/integrations/white-hacker/v1/brain/query');
 
   const request = Object.assign(new EventEmitter(), {
     aborted: false,
@@ -65,7 +70,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   response.emit('close');
   await routePromise;
   assert.equal(receivedSignal?.aborted, true);
-  assert.equal(transactionCalls, 1);
+  assert.equal(transactionCalls, 3);
   assert.equal(response.jsonCalls, 0);
 });
 
@@ -91,7 +96,16 @@ test('capabilities route exposes only the implemented signed API surface', () =>
     apiVersion: 'v1',
     engine: 'SHADOWCORE',
     capabilities: {
-      conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
+      conversation: {
+        endpoint: '/api/integrations/white-hacker/v1/brain/query',
+        createEndpoint: '/api/integrations/white-hacker/v1/conversations/create',
+        listEndpoint: '/api/integrations/white-hacker/v1/conversations/list',
+        historyEndpoint: '/api/integrations/white-hacker/v1/conversations/history',
+        archiveEndpoint: '/api/integrations/white-hacker/v1/conversations/archive',
+        streaming: false,
+        crossDevice: true,
+        accountScoped: true,
+      },
       reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
       providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
       memory: ['account-scoped-approved-knowledge'],
@@ -100,6 +114,25 @@ test('capabilities route exposes only the implemented signed API surface', () =>
     },
     unavailable: ['vision-api', 'audio-api', 'security-summary-api', 'investigation-summary-api', 'task-status-api', 'usage-api', 'audit-api'],
   });
+});
+
+test('conversation create, list, history, and archive routes are registered behind service authentication', () => {
+  const routes: Array<{ path: string; middleware: Array<(...args: any[]) => unknown> }> = [];
+  registerWhiteHackerBrainRoute({
+    get: () => undefined as never,
+    post: (path: string, ...middleware: Array<(...args: any[]) => unknown>) => {
+      routes.push({ path, middleware });
+      return undefined as never;
+    },
+  } as never);
+  const conversationRoutes = routes.filter((route) => route.path.includes('/conversations/'));
+  assert.deepEqual(conversationRoutes.map((route) => route.path).sort(), [
+    '/api/integrations/white-hacker/v1/conversations/archive',
+    '/api/integrations/white-hacker/v1/conversations/create',
+    '/api/integrations/white-hacker/v1/conversations/history',
+    '/api/integrations/white-hacker/v1/conversations/list',
+  ]);
+  assert.ok(conversationRoutes.every((route) => route.middleware.length === 2 && route.middleware.every((handler) => typeof handler === 'function')));
 });
 
 test('Brain route rejects unknown fields before account or provider work', async () => {

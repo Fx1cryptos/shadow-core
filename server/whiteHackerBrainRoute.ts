@@ -3,10 +3,18 @@ import type { AIProviderId } from '../src/types/fx1.ts';
 import type { createApplicationWork } from './applicationWork.ts';
 import { queryBrain } from './brain.ts';
 import {
+  archiveConversation,
+  beginConversationRequest,
+  completeConversationRequest,
+  createConversation,
+  failConversationRequest,
+  listConversations,
+  loadConversationHistory,
+} from './conversations.ts';
+import {
   isNeonUnavailable,
   LearningRequestError,
   loadApprovedKnowledge,
-  saveBrainInteraction,
   type AccountTransactionRunner,
   type DeviceCredential,
 } from './learning.ts';
@@ -18,6 +26,7 @@ import {
 } from './serviceAuth.ts';
 
 const BRAIN_PATH = '/api/integrations/white-hacker/v1/brain/query';
+const CONVERSATION_PATH = '/api/integrations/white-hacker/v1/conversations';
 const AI_PROVIDER_IDS: AIProviderId[] = ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'];
 
 export interface WhiteHackerBrainRouteDependencies {
@@ -74,7 +83,16 @@ export function registerWhiteHackerBrainRoute(
         apiVersion: 'v1',
         engine: 'SHADOWCORE',
         capabilities: {
-          conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
+          conversation: {
+            endpoint: BRAIN_PATH,
+            createEndpoint: `${CONVERSATION_PATH}/create`,
+            listEndpoint: `${CONVERSATION_PATH}/list`,
+            historyEndpoint: `${CONVERSATION_PATH}/history`,
+            archiveEndpoint: `${CONVERSATION_PATH}/archive`,
+            streaming: false,
+            crossDevice: true,
+            accountScoped: true,
+          },
           reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
           providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'ollama', 'deterministic'],
           memory: ['account-scoped-approved-knowledge'],
@@ -86,10 +104,92 @@ export function registerWhiteHackerBrainRoute(
     },
   );
 
+  const registerConversationPost = (
+    suffix: string,
+    action: (body: Record<string, unknown>) => Promise<unknown>,
+  ) => app.post(
+    `${CONVERSATION_PATH}/${suffix}`,
+    requireServiceAuth('brain:query', dependencies.serviceAuthTimingObserver),
+    async (req: Request, res: Response) => {
+      const body = servicePayload(req as AuthenticatedServiceRequest);
+      try {
+        const result = await action(body);
+        res.set('Cache-Control', 'no-store').json(result);
+      } catch (error) {
+        sendBrainLearningError(res, error);
+      }
+    },
+  );
+
+  registerConversationPost('create', async (body) => {
+    if (Object.keys(body).some((field) => !['accountId', 'deviceId', 'deviceToken', 'title'].includes(field))) {
+      throw new LearningRequestError('Request contains unsupported fields.', 400);
+    }
+    if (body.title !== undefined && typeof body.title !== 'string') {
+      throw new LearningRequestError('Title is invalid.', 400);
+    }
+    return { conversation: await createConversation(
+      serviceDeviceCredential(body), body.title as string | undefined, dependencies.runAccountTransaction,
+    ) };
+  });
+
+  registerConversationPost('list', async (body) => {
+    if (Object.keys(body).some((field) => !['accountId', 'deviceId', 'deviceToken', 'limit', 'before'].includes(field))) {
+      throw new LearningRequestError('Request contains unsupported fields.', 400);
+    }
+    let before: { updatedAt: string; conversationId: string } | undefined;
+    if (body.before !== undefined) {
+      if (typeof body.before !== 'object' || body.before === null || Array.isArray(body.before)) {
+        throw new LearningRequestError('Pagination cursor is invalid.', 400);
+      }
+      const cursor = body.before as Record<string, unknown>;
+      if (Object.keys(cursor).some((field) => !['updatedAt', 'conversationId'].includes(field)) ||
+          typeof cursor.updatedAt !== 'string' || typeof cursor.conversationId !== 'string') {
+        throw new LearningRequestError('Pagination cursor is invalid.', 400);
+      }
+      before = { updatedAt: cursor.updatedAt, conversationId: cursor.conversationId };
+    }
+    return listConversations(
+      serviceDeviceCredential(body),
+      { limit: typeof body.limit === 'number' ? body.limit : undefined, before },
+      dependencies.runAccountTransaction,
+    );
+  });
+
+  registerConversationPost('history', async (body) => {
+    if (Object.keys(body).some((field) => ![
+      'accountId', 'deviceId', 'deviceToken', 'conversationId', 'limit', 'beforeSequence',
+    ].includes(field))) {
+      throw new LearningRequestError('Request contains unsupported fields.', 400);
+    }
+    if (typeof body.conversationId !== 'string') throw new LearningRequestError('Conversation identifier is invalid.', 400);
+    return loadConversationHistory(
+      serviceDeviceCredential(body),
+      body.conversationId,
+      {
+        limit: typeof body.limit === 'number' ? body.limit : undefined,
+        beforeSequence: typeof body.beforeSequence === 'number' ? body.beforeSequence : undefined,
+      },
+      dependencies.runAccountTransaction,
+    );
+  });
+
+  registerConversationPost('archive', async (body) => {
+    if (Object.keys(body).some((field) => !['accountId', 'deviceId', 'deviceToken', 'conversationId'].includes(field))) {
+      throw new LearningRequestError('Request contains unsupported fields.', 400);
+    }
+    if (typeof body.conversationId !== 'string') throw new LearningRequestError('Conversation identifier is invalid.', 400);
+    return { conversation: await archiveConversation(
+      serviceDeviceCredential(body), body.conversationId, dependencies.runAccountTransaction,
+    ) };
+  });
+
   const handleBrain = async (req: Request, res: Response): Promise<void> => {
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
-    const allowedFields = new Set(['accountId', 'deviceId', 'deviceToken', 'prompt', 'preferredProvider', 'requestId']);
+    const allowedFields = new Set([
+      'accountId', 'deviceId', 'deviceToken', 'prompt', 'preferredProvider', 'requestId', 'conversationId',
+    ]);
     if (Object.keys(body).some((field) => !allowedFields.has(field))) {
       res.status(400).json({ error: 'Request contains unsupported fields.' });
       return;
@@ -121,6 +221,10 @@ export function registerWhiteHackerBrainRoute(
       res.status(400).json({ error: 'A valid requestId is required.' });
       return;
     }
+    if (body.conversationId !== undefined && typeof body.conversationId !== 'string') {
+      res.status(400).json({ error: 'Conversation identifier is invalid.' });
+      return;
+    }
 
     const providerController = new AbortController();
     const abortOnRequestClose = () => {
@@ -130,11 +234,35 @@ export function registerWhiteHackerBrainRoute(
     req.once('aborted', abortOnRequestAborted);
     res.once('close', abortOnRequestClose);
     if (req.aborted || res.destroyed) providerController.abort();
+    let requestStarted = false;
     try {
+      const reservation = await beginConversationRequest(credential, {
+        requestId,
+        ...(typeof body.conversationId === 'string' ? { conversationId: body.conversationId } : {}),
+        prompt,
+        preferredProvider,
+      }, dependencies.runAccountTransaction);
+      if (reservation.state === 'completed') {
+        res.set('Cache-Control', 'no-store').json(reservation.response);
+        return;
+      }
+      if (reservation.state === 'failed') {
+        throw new LearningRequestError('Request already failed. Use a new requestId to continue.', 409);
+      }
+      requestStarted = true;
+      const conversationId = reservation.conversationId;
+      if (providerController.signal.aborted) {
+        await failConversationRequest(credential, requestId, dependencies.runAccountTransaction);
+        return;
+      }
       const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
-      if (providerController.signal.aborted) return;
+      if (providerController.signal.aborted) {
+        await failConversationRequest(credential, requestId, dependencies.runAccountTransaction);
+        return;
+      }
       const result = await runBrain({
         prompt,
+        conversationHistory: reservation.history,
         preferredProvider,
         internetConnected: await checkConnectivity(false),
         operatorId: credential.accountId,
@@ -142,16 +270,28 @@ export function registerWhiteHackerBrainRoute(
         learningContext,
         signal: providerController.signal,
       });
-      if (providerController.signal.aborted) return;
-      const interactionId = await saveBrainInteraction(credential, {
+      if (providerController.signal.aborted) {
+        await failConversationRequest(credential, requestId, dependencies.runAccountTransaction);
+        return;
+      }
+      const completed = await completeConversationRequest(credential, {
+        requestId,
+        conversationId,
         prompt,
         answer: result.content,
         provider: result.providerUsed || 'deterministic',
         model: result.modelUsed || 'unknown',
-        requestId,
+        message: { ...result },
       }, dependencies.runAccountTransaction);
-      res.json({ interactionId, requestId, message: result });
+      res.set('Cache-Control', 'no-store').json(completed);
     } catch (error) {
+      if (requestStarted) {
+        try {
+          await failConversationRequest(credential, requestId, dependencies.runAccountTransaction);
+        } catch {
+          // Preserve the original safe response; stale requests fail closed on retry.
+        }
+      }
       if (!providerController.signal.aborted) sendBrainLearningError(res, error);
     } finally {
       req.off('aborted', abortOnRequestAborted);

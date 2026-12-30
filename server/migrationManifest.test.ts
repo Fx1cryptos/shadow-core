@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import test from 'node:test';
 import {
   analyzeMigration002Compatibility,
+  defaultMigrationsDirectory,
   MIGRATIONS,
   sqlChecksum,
   validateLedger,
@@ -60,4 +63,16 @@ test('migration 002 compatibility analysis covers soft deletion, stale readers, 
   const pending = analyzeMigration002Compatibility(['001_learning']).map((entry) => entry.code);
   assert.ok(pending.includes('MIGRATION_002_PENDING_COMPATIBILITY'));
   assert.ok(!pending.includes('MIGRATION_002_SOFT_DELETE_VISIBILITY'));
+});
+
+test('migration 003 stores conversations separately with account-forced RLS', async () => {
+  const definition = MIGRATIONS.find((entry) => entry.version === '003_conversations');
+  assert.ok(definition);
+  const sql = await fs.readFile(path.join(defaultMigrationsDirectory(), '003_conversations.sql'), 'utf8');
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS fx1_conversations/);
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS fx1_conversation_requests/);
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS fx1_conversation_messages/);
+  assert.match(sql, /UNIQUE \(account_id, request_id, role\)/);
+  assert.match(sql, /ALTER TABLE %I FORCE ROW LEVEL SECURITY/);
+  assert.match(sql, /current_setting\(''app\.fx1_account_id'', true\)/);
 });
