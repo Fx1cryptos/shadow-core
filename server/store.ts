@@ -959,7 +959,7 @@ export function purgeExpiredRecords(): number {
 const workstationAccount = process.env.FX1_WORKSTATION_ACCOUNT_ID;
 
 function ownedBy(memory: MindMemory, operator: string) {
-  return memory.ownerOperatorId === operator && memory.ownerAccountId === workstationAccount;
+  return Boolean(workstationAccount) && memory.ownerOperatorId === operator && memory.ownerAccountId === workstationAccount;
 }
 
 function approvedHeads(records: MindMemory[], operator: string) {
@@ -996,7 +996,7 @@ export function createMindMemory(
     createdByDeviceId?: string;
   },
 ): MindMemory {
-  if (input.ownerAccountId !== workstationAccount) throw new PersistentStateError();
+  if (!workstationAccount || input.ownerAccountId !== workstationAccount) throw new PersistentStateError();
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   const sourceSha256 = crypto.createHash('sha256').update(input.input.content, 'utf8').digest('hex');
@@ -1066,6 +1066,34 @@ export function reviewMindMemory(
   return reviewed;
 }
 
+export function reviewMindMemoryAsAdmin(
+  id: string,
+  reviewerOperatorId: string,
+  input: ReviewMindMemoryInput,
+): MindMemory | null {
+  let reviewed: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    if (!workstationAccount) return;
+    const memory = draft.mindMemories.find((m) =>
+      m.id === id && m.ownerAccountId === workstationAccount && !m.deletedAt);
+    if (!memory || memory.status !== 'proposed') return;
+    const memoryOwnerOperatorId = memory.ownerOperatorId;
+    if (input.decision === 'approve' && memory.supersedesId &&
+        !approvedHeads(draft.mindMemories, memoryOwnerOperatorId).some(parent =>
+          parent.id === memory.supersedesId && parent.version + 1 === memory.version)) return;
+    memory.status = input.decision === 'approve' ? 'approved' : 'rejected';
+    memory.reviewedByOperatorId = reviewerOperatorId;
+    memory.reviewedAt = new Date().toISOString();
+    memory.updatedAt = memory.reviewedAt;
+    audit({
+      actor: reviewerOperatorId, role: 'admin', action: 'mind:memory:' + input.decision,
+      target: id, outcome: 'success',
+      detail: 'Administrator reviewed memory version ' + memory.version + ' owned by ' + memoryOwnerOperatorId + '.',
+    });
+    reviewed = memory;
+  });
+  return reviewed;
+}
 export function revokeMindMemory(id: string, ownerOperatorId: string): MindMemory | null {
   let revoked: MindMemory | null = null;
   updateStateWithAudit((draft, audit) => {
@@ -1084,6 +1112,26 @@ export function revokeMindMemory(id: string, ownerOperatorId: string): MindMemor
   return revoked;
 }
 
+export function revokeMindMemoryAsAdmin(id: string, reviewerOperatorId: string): MindMemory | null {
+  let revoked: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    if (!workstationAccount) return;
+    const memory = draft.mindMemories.find((m) =>
+      m.id === id && m.ownerAccountId === workstationAccount && !m.deletedAt);
+    if (!memory || memory.status === 'revoked') return;
+    memory.revokedFrom = memory.status;
+    memory.status = 'revoked';
+    memory.deletedAt = new Date().toISOString();
+    memory.updatedAt = memory.deletedAt;
+    audit({
+      actor: reviewerOperatorId, role: 'admin', action: 'mind:memory:revoke',
+      target: id, outcome: 'success',
+      detail: 'Administrator revoked memory version ' + memory.version + ' owned by ' + memory.ownerOperatorId + '.',
+    });
+    revoked = memory;
+  });
+  return revoked;
+}
 export function correctMindMemory(
   originalId: string,
   ownerOperatorId: string,
@@ -1163,7 +1211,7 @@ export function getMindStatus(ownerOperatorId: string): {
     .map((m) => ({ id: m.id, title: m.title, status: m.status, updatedAt: m.updatedAt }));
 
   return {
-    status: storage.healthy ? 'operational' : 'degraded',
+    status: storage.healthy && Boolean(workstationAccount) ? 'operational' : 'degraded',
     storageAvailable: storage.healthy,
     storageType: 'file',
     approvedCount,
@@ -1171,8 +1219,8 @@ export function getMindStatus(ownerOperatorId: string): {
     rejectedCount,
     revokedCount,
     recentActivity,
-    retrievalAvailable: storage.healthy && approvedCount > 0,
-    accountIsolated: true,
-    governanceEnabled: true,
+    retrievalAvailable: storage.healthy && Boolean(workstationAccount) && approvedCount > 0,
+    accountIsolated: Boolean(workstationAccount),
+    governanceEnabled: Boolean(workstationAccount),
   };
 }
