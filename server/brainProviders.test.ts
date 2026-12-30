@@ -200,3 +200,41 @@ test('provider failure uses deterministic fallback and a later recovered respons
   assert.equal(second, 'provider response');
   assert.equal(fallbackCalls, 1);
 });
+
+test('Gemini SDK network failures retain safe diagnostic metadata without exposing messages', async () => {
+  const geminiClient = {
+    models: {
+      generateContent: async () => { throw new TypeError('fetch failed: synthetic-secret-must-not-leak'); },
+    },
+  } as unknown as Pick<GoogleGenAI, 'models'>;
+  await assert.rejects(
+    requestBrainProvider(provider('gemini'), 'synthetic prompt', 'synthetic system', '', { geminiClient }),
+    (error: unknown) => error instanceof BrainProviderError &&
+      error.kind === 'unavailable' &&
+      error.diagnostic?.category === 'network' &&
+      error.diagnostic.errorName === 'TypeError' &&
+      !error.message.includes('synthetic-secret'),
+  );
+});
+
+test('Gemini SDK HTTP failures classify authentication and rate limits safely', async (t) => {
+  for (const item of [
+    { status: 401, category: 'authentication' },
+    { status: 429, category: 'rate_limit' },
+  ] as const) {
+    await t.test(String(item.status), async () => {
+      const apiError = Object.assign(new Error('private response text'), { name: 'ApiError', status: item.status });
+      const geminiClient = {
+        models: { generateContent: async () => { throw apiError; } },
+      } as unknown as Pick<GoogleGenAI, 'models'>;
+      await assert.rejects(
+        requestBrainProvider(provider('gemini'), 'synthetic prompt', 'synthetic system', '', { geminiClient }),
+        (error: unknown) => error instanceof BrainProviderError &&
+          error.diagnostic?.category === item.category &&
+          error.diagnostic.httpStatus === item.status &&
+          error.diagnostic.errorName === 'ApiError' &&
+          !error.message.includes('private response text'),
+      );
+    });
+  }
+});
