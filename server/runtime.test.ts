@@ -83,7 +83,7 @@ test('development operator restart preserves sessions and replay protection afte
   await first.ready();
   const jsonHeaders = { ...viaProxy, 'content-type': 'application/json' };
 
-  for (const endpoint of ['/api/auth/me', '/api/health', '/api/integrations/white-hacker/v1/status']) {
+  for (const endpoint of ['/api/auth/me', '/api/health', '/api/emailosint/targets', '/api/integrations/white-hacker/v1/status']) {
     const res = await fetch(url + endpoint, { headers: viaProxy });
     assert.equal(res.status, 401);
     await res.arrayBuffer();
@@ -99,6 +99,9 @@ test('development operator restart preserves sessions and replay protection afte
   assert.equal(health.status, 200);
   assert.equal(health.headers.get('cache-control'), 'no-store');
   assert.equal((await health.json()).supervisorRunning, true);
+  const emailOsint = await fetch(url + '/api/emailosint/targets', { headers: auth });
+  assert.equal(emailOsint.status, 200);
+  assert.deepEqual((await emailOsint.json()).targets, []);
 
   const pair = generateKeyPairSync('ed25519');
   const issued = await fetch(url + '/api/settings/service-integrations/white-hacker/keys', {
@@ -226,7 +229,7 @@ test('production rejects operator entry and preserves service replay protection 
   for (const expected of [200, 401]) {
     const server = fixture.start(undefined, true);
     await server.ready();
-    for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query']) {
+    for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query', 'emailosint/targets']) {
       const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
       assert.equal(response.status, 404);
     }

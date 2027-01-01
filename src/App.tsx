@@ -29,6 +29,7 @@ import type {
 } from './types/fx1';
 import { AuthGate } from './components/AuthGate';
 import { BrainPanel } from './components/BrainPanel';
+import { EmailOsintPanel } from './components/EmailOsintPanel';
 import { EarsPanel } from './components/EarsPanel';
 import { EyesPanel } from './components/EyesPanel';
 import { HeartBreathingPanel } from './components/HeartBreathingPanel';
@@ -94,6 +95,7 @@ export default function App() {
   const [brainBoundary] = useState(createBrainSessionBoundary);
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>('command');
+  const [scannerTab, setScannerTab] = useState<'assessments' | 'email'>('assessments');
   const [perceptionTab, setPerceptionTab] = useState<PerceptionSubTab>('eyes');
   const [systemTab, setSystemTab] = useState<SystemSubTab>('heart');
 
@@ -652,6 +654,20 @@ export default function App() {
         )}
 
         {activeTab === 'scanners' && (
+          <nav aria-label="Scanner tools" className="mb-4 flex flex-wrap gap-2">
+            {(['assessments', ...(session.user.role === 'viewer' ? [] : ['email'])] as const).map(tab => (
+              <button key={tab} type="button" aria-pressed={scannerTab === tab}
+                className="rounded border border-slate-700 px-3 py-2 text-sm aria-pressed:border-emerald-400"
+                onClick={() => setScannerTab(tab === 'email' ? 'email' : 'assessments')}>
+                {tab === 'email' ? 'EmailOSINT' : 'Assessments'}
+              </button>
+            ))}
+          </nav>
+        )}
+        {activeTab === 'scanners' && scannerTab === 'email' && session.user.role !== 'viewer' && (
+          <EmailOsintPanel key={session.user.id} />
+        )}
+        {activeTab === 'scanners' && (scannerTab === 'assessments' || session.user.role === 'viewer') && (
           <ScannersWorkspace
             scopes={scopes}
             assessments={assessments}

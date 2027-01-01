@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import express from 'express';
+import type { OperatorUser } from '../../src/types/fx1.ts';
+import { createApplicationWork } from '../applicationWork.ts';
+import { openInvestigationMind } from './mind.ts';
+import { createProviders } from './providers.ts';
+
+test('workstation API enforces operator, role and HEART owner boundaries and persists only safe evidence', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'shadowcore-email-'));
+  process.env.FX1_DATA_DIR = folder;
+  const account = 'fx1_' + '1'.repeat(64);
+  const otherAccount = 'fx1_' + '2'.repeat(64);
+  const { updateState } = await import('../store.ts');
+  const { emailOsintRouter } = await import('./routes.ts');
+  const { signSessionToken, revokeSessionToken } = await import('../security.ts');
+  const operator = (id: string, role: OperatorUser['role']): OperatorUser => ({
+    id, role, username: id, createdAt: new Date().toISOString(),
+  });
+  const alice = operator('alice', 'admin');
+  const bob = operator('bob', 'analyst');
+  const viewer = operator('viewer', 'viewer');
+  process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [account]: alice.id });
+  updateState(state => {
+    state.settings.airGapForced = false;
+    state.operators.push(...[alice, bob, viewer].map(user => ({ ...user, passwordHash: 'synthetic-unused' })));
+  });
+  const aliceToken = signSessionToken(alice).token;
+  const bobToken = signSessionToken(bob).token;
+  const viewerToken = signSessionToken(viewer).token;
+  const file = join(folder, 'emailosint.sqlite');
+  const mind = openInvestigationMind(file);
+  const rawHeaders = 'Received: from relay ([8.8.8.8])\r\nSubject: synthetic-secret-marker';
+  let holdProvider = false;
+  let releaseProvider!: () => void;
+  let providerStarted!: () => void;
+  const started = new Promise<void>(resolve => { providerStarted = resolve; });
+  const providers = createProviders({ hibpKey: 'synthetic-provider-key' }, async () => {
+    if (holdProvider) {
+      await new Promise<void>(resolve => {
+        releaseProvider = resolve;
+        providerStarted();
+      });
+    }
+    return new Response('private provider detail', { status: 503 });
+  });
+  const dns: NonNullable<Parameters<typeof emailOsintRouter>[0]['dns']> = async (domain) => ({
+    domain, mx: { status: 'not_found' }, spf: { status: 'unavailable' }, dmarc: { status: 'not_found' }, dkim: [],
+  });
+  const work = createApplicationWork();
+  const app = express();
+  app.use('/a', emailOsintRouter({ mind, track: work.track, providers, dns, workstationAccount: account }));
+  app.use('/b', emailOsintRouter({ mind, track: work.track, providers, dns, workstationAccount: otherAccount }));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const address = server.address() as { port: number };
+  const request = (token: string | undefined, path: string, method = 'GET', body?: unknown) =>
+    fetch('http://127.0.0.1:' + address.port + path, {
+      method,
+      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  try {
+    const invalid = await request(undefined, '/a/targets');
+    assert.equal(invalid.status, 401);
+    assert.equal(invalid.headers.get('cache-control'), 'no-store');
+    assert.equal((await request(viewerToken, '/a/targets')).status, 403);
+    assert.equal((await request(aliceToken, '/a/targets', 'POST', { email: 'x@127.0.0.1' })).status, 400);
+    const added = await request(aliceToken, '/a/targets', 'POST', { email: 'owner@example.com', label: 'initial' });
+    assert.equal(added.status, 201);
+    const { target } = await added.json();
+    const root = '/a/targets/' + target.id;
+    assert.deepEqual((await (await request(bobToken, '/a/targets')).json()).targets, []);
+    assert.deepEqual((await (await request(aliceToken, '/b/targets')).json()).targets, []);
+    assert.equal((await request(bobToken, root + '/history')).status, 404);
+    assert.equal((await request(bobToken, root, 'PATCH', { label: 'forged' })).status, 404);
+    assert.equal((await request(bobToken, root, 'DELETE')).status, 404);
+    assert.equal((await request(aliceToken, root, 'PATCH', { label: 'current' })).status, 204);
+    const { target: bobTarget } = await (await request(bobToken, '/a/targets', 'POST', { email: 'bob@example.com' })).json();
+    const { target: otherTarget } = await (await request(aliceToken, '/b/targets', 'POST', { email: 'owner@example.com' })).json();
+    assert.equal((await request(bobToken, '/a/targets/' + bobTarget.id + '/investigations', 'POST',
+      { headers: rawHeaders, authorized: true })).status, 403);
+    assert.equal((await request(aliceToken, '/b/targets/' + otherTarget.id + '/investigations', 'POST',
+      { breach: true, authorized: true })).status, 403);
+    assert.equal((await request(aliceToken, root + '/investigations', 'POST', { breach: true })).status, 403);
+    assert.equal((await request(aliceToken, root + '/investigations', 'POST', { ip: '169.254.169.254' })).status, 400);
+    const completed = await request(aliceToken, root + '/investigations', 'POST', {
+      headers: rawHeaders, breach: true, authorized: true,
+    });
+    assert.equal(completed.status, 201);
+    const { investigation } = await completed.json();
+    assert.equal(investigation.evidence.breaches.status, 'unavailable');
+    assert.deepEqual(investigation.evidence.headers.publicRelayCandidates, ['8.8.8.8']);
+    const reportUrl = '/investigations/' + investigation.id + '/report?download=1';
+    assert.equal((await request(bobToken, '/a' + reportUrl)).status, 404);
+    assert.equal((await request(aliceToken, '/b' + reportUrl)).status, 404);
+    const report = await request(aliceToken, '/a' + reportUrl);
+    assert.equal(report.status, 200);
+    assert.match(report.headers.get('content-disposition') ?? '', /^attachment;.*\.json/);
+    assert.equal((await report.json()).target.label, 'current');
+    process.env.FX1_HEART_ACCOUNT_OWNERS = '{}';
+    assert.equal((await request(aliceToken, '/a' + reportUrl)).status, 403);
+    process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [account]: alice.id });
+    assert.equal((await (await request(aliceToken, root + '/history')).json()).history.length, 1);
+    const secondary = openInvestigationMind(file);
+    try {
+      const saved = secondary.report({ account, operator: alice.id }, investigation.id);
+      assert.equal(saved?.evidence.breaches.status, 'unavailable');
+      assert.equal(secondary.report({ account: otherAccount, operator: alice.id }, investigation.id), undefined);
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+    } finally {
+      secondary.close();
+    }
+    assert.equal((await request(aliceToken, '/a/password-range', 'POST', { prefix: 'ABCDE', fullHash: 'ignored' })).status, 400);
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await request(aliceToken, '/a/password-range', 'POST', { prefix: 'ABCDE' })).status, 503);
+    }
+    assert.equal((await request(aliceToken, '/a/password-range', 'POST', { prefix: 'ABCDE' })).status, 429);
+    const inFlight = signSessionToken(alice).token;
+    holdProvider = true;
+    const pending = request(inFlight, root + '/investigations', 'POST', { breach: true, authorized: true });
+    await started;
+    revokeSessionToken(inFlight);
+    releaseProvider();
+    assert.equal((await pending).status, 403);
+    assert.equal((await (await request(aliceToken, root + '/history')).json()).history.length, 1);
+    updateState(state => { state.settings.airGapForced = true; });
+    assert.equal((await request(aliceToken, root + '/investigations', 'POST', { breach: true, authorized: true })).status, 503);
+    assert.equal((await request(bobToken, '/a/password-range', 'POST', { prefix: 'ABCDE' })).status, 503);
+    const offline = await request(aliceToken, root + '/investigations', 'POST', { headers: rawHeaders, authorized: true });
+    assert.equal(offline.status, 201);
+    assert.equal((await offline.json()).investigation.evidence.mx.status, 'not_requested');
+    assert.equal((await request(aliceToken, root, 'DELETE')).status, 204);
+    assert.equal((await request(aliceToken, '/a' + reportUrl)).status, 404);
+    const privateFiles = readFileSync(file).toString() + readFileSync(join(folder, 'audit.jsonl'), 'utf8');
+    assert.doesNotMatch(privateFiles, /synthetic-secret-marker|synthetic-provider-key|private provider detail|ABCDE/);
+    assert.match(privateFiles, /emailosint:report-export/);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await work.drain();
+    mind.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
