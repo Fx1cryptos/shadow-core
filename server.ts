@@ -2,6 +2,8 @@ import 'dotenv/config';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
+import { emailOsintRouter } from './server/emailOsint/routes.ts';
+import { openInvestigationMind } from './server/emailOsint/mind.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -89,6 +91,7 @@ import { resolveStartupConfig, RestoreAuthorizationHoldError } from './server/st
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
+  DATA_DIR,
   PersistentStateLockError,
   appendAuditLog,
   correctMindMemory,
@@ -236,6 +239,12 @@ async function startServer() {
       if (req.path.startsWith('/api/integrations/white-hacker/v1/')) return next();
       res.status(404).end();
     });
+  }
+  const emailMind = startupMode === 'development'
+    ? openInvestigationMind(path.join(DATA_DIR, 'emailosint.sqlite'))
+    : undefined;
+  if (emailMind) {
+    app.use('/api/emailosint', emailOsintRouter({ mind: emailMind, track, workstationAccount: scopeAccountId }));
   }
   app.use(express.json({
     limit: '10mb',
@@ -1638,6 +1647,11 @@ async function startServer() {
       const results = await Promise.allSettled([httpClosed, applicationDrained, supervisorStopped, devClosed]);
       const failed = results.some((result) => result.status === 'rejected');
       let code = failed || process.exitCode ? 1 : 0;
+      try {
+        emailMind?.close();
+      } catch {
+        code = 1;
+      }
       try {
         await closeNeonPool();
       } catch {
