@@ -115,3 +115,59 @@ test('an unconfirmed job lock release cannot report a clean apply', async () => 
     (error: unknown) => error instanceof MigrationSafetyError && error.code === 'MIGRATION_JOB_LOCK_UNCONFIRMED',
   );
 });
+
+test('migration transaction acquires a bounded transaction advisory lock before work', async () => {
+  const calls: string[] = [];
+  const client = {
+    async query(sql: string) {
+      calls.push(sql);
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  let executed = false;
+  await withMigrationTransaction(client, async () => {
+    executed = true;
+    calls.push('MIGRATION');
+  });
+  assert.equal(executed, true);
+  assert.deepEqual(calls, [
+    'BEGIN',
+    "SET LOCAL lock_timeout = '5000ms'",
+    "SET LOCAL statement_timeout = '30000ms'",
+    'SELECT pg_advisory_xact_lock($1, $2)',
+    'MIGRATION',
+    'COMMIT',
+  ]);
+});
+
+test('migration transaction rolls back errors and releases its transaction lock', async () => {
+  const calls: string[] = [];
+  const client = {
+    async query(sql: string) {
+      calls.push(sql);
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  await assert.rejects(
+    withMigrationTransaction(client, async () => { throw new Error('synthetic migration failure'); }),
+    (error: unknown) => error instanceof MigrationSafetyError &&
+      error.code === 'MIGRATION_TRANSACTION_FAILED' && !error.message.includes('synthetic'),
+  );
+  assert.equal(calls.at(-1), 'ROLLBACK');
+});
+
+test('migration transaction reports rollback failure without exposing either database error', async () => {
+  const original = new Error('synthetic migration failure');
+  const rollback = new Error('synthetic rollback failure');
+  const client = {
+    async query(sql: string) {
+      if (sql === 'ROLLBACK') throw rollback;
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  await assert.rejects(
+    withMigrationTransaction(client, async () => { throw original; }),
+    (error: unknown) => error instanceof MigrationSafetyError && error.code === 'MIGRATION_ROLLBACK_UNCONFIRMED' &&
+      !error.message.includes('synthetic'),
+  );
+});

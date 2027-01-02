@@ -10,7 +10,21 @@ Production and development listen on IPv4 loopback. Omit `PORT` for 3000; an exp
 
 Provision the session secret through the deployment secret manager. Use an absolute durable local data path for `FX1_DATA_DIR` and a single active writer. Startup validates settings, claims the process lock and checks persisted state before listening.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7d71aaf5ef2ae3435e93a833ad45ac66b7a3c9b1edc8798f5d31ec5b7c0a7ef8 -->
+
+## WHITE HACKER engine status
+
+Signed GET /api/integrations/white-hacker/v1/capabilities requires service:status:read. This uncached declaration contains no account or device data. It does not authorize an operation. POST /api/integrations/white-hacker/v1/devices/capabilities remains a separate owner-authorized devices:read request.
+
+The v1 response names SHADOWCORE, the non-streaming conversation endpoint, reasoning features, verified providers, memory features and unavailable APIs. The additional health object gives conversation, memory and per-provider states. Cloud credentials alone mean unverified; air-gap policy disables cloud access. Altare stays disabled. A successful local model listing with a usable model name is required to list Ollama. The deterministic provider is built in. No inference runs. The signed conversation depends on learning storage; when that check fails, reasoning and memory lists are empty even though the deterministic provider exists. A 503 means the declaration itself could not be completed within the probe budget or authentication storage was unavailable.
+
+For the cross-repository test, install dependencies in both checkouts and run `WHITE_HACKER_CHECKOUT=../Fx1-white-hacker bun run test` from SHADOWCORE with the path to the trusted WHITE HACKER checkout (tested at ec3db1a). The test imports that checkout's clients, uses ephemeral identities and runs the real HTTP handlers on loopback with synthetic storage and probe results. Without the checkout variable the peer test is skipped.
+
 ## Health and shutdown
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Use GET or HEAD on `/livez` and `/readyz` for local infrastructure checks. Only these minimal probes can use HTTP in production. Probe responses are uncached and contain process state only. Readiness is not proof of Neon availability, AI availability, device enrollment, or dashboard assets. Detailed `/api/health` requires an operator session over the normal production transport. Move infrastructure checks off that endpoint as part of adoption.
 

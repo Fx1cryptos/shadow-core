@@ -33,16 +33,25 @@ function validSnapshot(): PreflightSnapshot {
       checkExpression: "(account_id = current_setting('app.fx1_account_id', true))",
     })),
     columns: [
+      { tableName: 'fx1_accounts', columnName: 'heart_owner_id', dataType: 'text', isNullable: 'YES', columnDefault: null },
+      { tableName: 'fx1_devices', columnName: 'platform', dataType: 'text', isNullable: 'YES', columnDefault: null },
+      { tableName: 'fx1_devices', columnName: 'enrollment_expires_at', dataType: 'timestamp with time zone', isNullable: 'YES', columnDefault: null },
       { tableName: 'fx1_learning_records', columnName: 'status', dataType: 'text', isNullable: 'NO', columnDefault: null },
       { tableName: 'fx1_learning_records', columnName: 'category', dataType: 'text', isNullable: 'NO', columnDefault: "'general'::text" },
       { tableName: 'fx1_learning_records', columnName: 'deleted_at', dataType: 'timestamp with time zone', isNullable: 'YES', columnDefault: null },
     ],
-    constraints: [{
-      tableName: 'fx1_learning_records',
-      constraintName: 'fx1_learning_records_category_check',
-      definition: 'CHECK ((category ~ ...))',
-    }],
+    constraints: [
+      { tableName: 'fx1_accounts', constraintName: 'fx1_heart_owner_check', definition: 'CHECK (...)' },
+      { tableName: 'fx1_devices', constraintName: 'fx1_device_platform_check', definition: 'CHECK (...)' },
+      {
+        tableName: 'fx1_learning_records',
+        constraintName: 'fx1_learning_records_category_check',
+        definition: 'CHECK ((category ~ ...))',
+      },
+    ],
     indexes: [
+      { tableName: 'fx1_devices', indexName: 'fx1_device_activity_idx', definition: 'CREATE INDEX ...', isUnique: false },
+      { tableName: 'fx1_learning_events', indexName: 'fx1_heart_event_idx', definition: 'CREATE INDEX ...', isUnique: false },
       { tableName: 'fx1_learning_records', indexName: 'fx1_learning_owner_status_idx', definition: 'CREATE INDEX ...', isUnique: false },
       { tableName: 'fx1_learning_records', indexName: 'fx1_learning_active_owner_category_idx', definition: 'CREATE INDEX ...', isUnique: false },
     ],
@@ -168,6 +177,21 @@ test('a compliant staging snapshot passes with only compatibility advisories', (
   assert.equal(result.nextVersion, null);
   assert.ok(codes(result).includes('MIGRATION_002_SOFT_DELETE_VISIBILITY'));
   assert.ok(result.findings.every((entry) => entry.severity !== 'blocking'));
+});
+
+test('003 requires an intact 002 baseline, and partial or unrecorded upgrades block inspection', () => {
+  const before = validSnapshot();
+  before.ledger.rows = before.ledger.rows.filter(r => r.version !== '003_owner_devices');
+  assert.ok(codes(analyzePreflightSnapshot(before, OPTIONS)).includes('SCHEMA_HISTORY_MISMATCH'));
+  before.columns = before.columns.filter(c => c.tableName === 'fx1_learning_records');
+  before.constraints = before.constraints.filter(c => c.tableName === 'fx1_learning_records');
+  before.indexes = before.indexes.filter(i => i.tableName === 'fx1_learning_records');
+  const result = analyzePreflightSnapshot(before, OPTIONS);
+  assert.equal(result.ok, true);
+  assert.equal(result.nextVersion, '003_owner_devices');
+  const partial = validSnapshot();
+  partial.columns = partial.columns.filter(c => c.columnName !== 'heart_owner_id');
+  assert.ok(codes(analyzePreflightSnapshot(partial, OPTIONS)).includes('SCHEMA_HISTORY_MISMATCH'));
 });
 
 test('database mismatch and overprivileged migration and runtime roles are blocking', () => {

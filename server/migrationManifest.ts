@@ -53,6 +53,11 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
     checksum: 'ae2ed531f70f65a36fc59f5e0b72daeefa4f3fb52aaf46e41a307d6ad0a7d380',
     description: 'Adds instruction kinds/sources, category labels, soft deletion, and an active-category index.',
   },
+  {
+    version: '003_owner_devices',
+    checksum: '04f221a26f131d3e2892c8a014515e214a9e288d7a4c84b6ae07187f01080ecd',
+    description: 'Bind approved owners, retain enrollment metadata and index device activity and HEART events.',
+  },
 ] as const;
 
 export const MIGRATION_VERSIONS: readonly string[] = MIGRATIONS.map((entry) => entry.version);

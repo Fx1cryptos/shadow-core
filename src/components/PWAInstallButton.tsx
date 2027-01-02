@@ -36,7 +36,7 @@ export const PWAInstallButton: React.FC = () => {
         {showIOSGuide && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
             <div className="w-full max-w-sm rounded-xl border border-slate-800 bg-[#121821] p-6">
-              <h3 className="text-lg font-semibold text-slate-100">Install FX1 White Hacker on iOS</h3>
+              <h3 className="text-lg font-semibold text-slate-100">Install SHADOWCORE on iOS</h3>
               <p className="mt-2 text-sm leading-relaxed text-slate-300">
                 1. Tap the <strong>Share</strong> icon in Safari.
                 <br />

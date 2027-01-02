@@ -1,3 +1,4 @@
+import { enabled, reserveCloudCall } from './providerPolicy.ts';
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
 import type { AIProviderId, EvidenceDataClassification, EvidenceItem } from '../src/types/fx1.ts';
@@ -5,10 +6,10 @@ import { canSendVisualToCloud } from './evidencePrivacy.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  if (!enabled('gemini') || !key || key === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey: key,
-    httpOptions: {
+    httpOptions: { timeout: 15000, retryOptions: { attempts: 1 },
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -123,6 +124,7 @@ export async function analyzeVisualOrDocumentEvidence(params: {
           'Analyze this security screenshot or document. Identify visible security indicators, potential misconfigurations, exposed headers/services, and items that require human validation.';
         if (params.base64Data && params.mimeType.startsWith('image/')) {
           const cleanB64 = params.base64Data.replace(/^data:[^;]+;base64,/, '');
+          if (cloudClientFactory === getGeminiClient) reserveCloudCall('gemini');
           const response = await ai.models.generateContent({
             model: 'gemini-3.8-flash',
             contents: {
@@ -137,6 +139,7 @@ export async function analyzeVisualOrDocumentEvidence(params: {
           aiAnalysis = response.text || undefined;
           providerUsed = 'gemini';
         } else if (params.textContent) {
+          if (cloudClientFactory === getGeminiClient) reserveCloudCall('gemini');
           const response = await ai.models.generateContent({
             model: 'gemini-3.8-flash',
             contents: `${userQuestion}\n\nDocument excerpt:\n${params.textContent.slice(0, 12000)}`,
@@ -144,8 +147,8 @@ export async function analyzeVisualOrDocumentEvidence(params: {
           aiAnalysis = response.text || undefined;
           providerUsed = 'gemini';
         }
-      } catch (err) {
-        aiAnalysis = `Cloud visual analysis unavailable (${err instanceof Error ? err.message : 'request failed'}). Local inspection preserved.`;
+      } catch {
+        aiAnalysis = 'Cloud visual analysis unavailable. Local inspection preserved.';
       }
     } else {
       aiAnalysis = 'Gemini API key is not configured on the server; local inspection completed.';
@@ -207,6 +210,7 @@ export async function transcribeAudioClip(params: {
     throw new Error('Server audio transcription requires GEMINI_API_KEY; use browser local Web Speech recognition offline.');
   }
   const cleanB64 = params.base64Audio.replace(/^data:[^,]*;base64,/, '');
+  reserveCloudCall('gemini');
   const response = await ai.models.generateContent({
     model: 'gemini-3.5-transcribe',
     contents: {

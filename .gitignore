@@ -8,4 +8,9 @@ coverage/
 !.env.example
 
 # Operator state and investigation history
-/.fx1-data/
+.fx1-data/
+
+# Local Python tool artifacts
+__pycache__/
+screen_drops/
+.venv/

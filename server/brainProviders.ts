@@ -1,3 +1,4 @@
+import { llamaOrigin, localJson } from './llamaCpp.ts';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { ProviderStatus } from '../src/types/fx1.ts';
 
@@ -5,13 +6,16 @@ export const BRAIN_PROVIDER_TIMEOUT_MS = 15_000;
 
 export type BrainProviderFailureKind = 'timeout' | 'cancelled' | 'unavailable' | 'protocol';
 
+export type BrainProviderDiagnosticCategory = 'network' | 'authentication' | 'rate_limit' | 'upstream' | 'request' | 'protocol' | 'timeout' | 'cancelled' | 'unknown';
+export interface BrainProviderDiagnostic { category: BrainProviderDiagnosticCategory; errorName: string; httpStatus?: number; causeCode?: string; }
 export class BrainProviderError extends Error {
   readonly kind: BrainProviderFailureKind;
-
-  constructor(kind: BrainProviderFailureKind) {
-    super(`Brain provider ${kind}.`);
+  readonly diagnostic?: BrainProviderDiagnostic;
+  constructor(kind: BrainProviderFailureKind, diagnostic?: BrainProviderDiagnostic) {
+    super('Brain provider ' + kind + '.');
     this.name = 'BrainProviderError';
     this.kind = kind;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -34,7 +38,25 @@ export interface BrainProviderRequestOptions {
 }
 
 function protocolFailure(): BrainProviderError {
-  return new BrainProviderError('protocol');
+  return new BrainProviderError('protocol', { category: 'protocol', errorName: 'ProtocolError' });
+}
+function safeDiagnostic(error: unknown): BrainProviderDiagnostic {
+  const value = typeof error === 'object' && error !== null ? error as Record<string, unknown> : {};
+  const response = typeof value.response === 'object' && value.response !== null ? value.response as Record<string, unknown> : {};
+  const statusValue = value.status ?? value.statusCode ?? response.status;
+  const status = typeof statusValue === 'number' && Number.isInteger(statusValue) ? statusValue : undefined;
+  const rawName = typeof value.name === 'string' ? value.name : 'Error';
+  const errorName = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(rawName) ? rawName : 'Error';
+  const cause = typeof value.cause === 'object' && value.cause !== null ? value.cause as Record<string, unknown> : {};
+  const rawCode = typeof cause.code === 'string' ? cause.code : undefined;
+  const causeCode = rawCode && /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : undefined;
+  let category: BrainProviderDiagnosticCategory = 'unknown';
+  if (status === 401 || status === 403) category = 'authentication';
+  else if (status === 429) category = 'rate_limit';
+  else if (status !== undefined && status >= 500) category = 'upstream';
+  else if (status !== undefined && status >= 400) category = 'request';
+  else if (causeCode || errorName === 'TypeError' || errorName === 'FetchError') category = 'network';
+  return { category, errorName, ...(status !== undefined ? { httpStatus: status } : {}), ...(causeCode ? { causeCode } : {}) };
 }
 
 function requireText(value: unknown): string {
@@ -81,7 +103,7 @@ function geminiClient(): GoogleGenAI | null {
   if (!key || key === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey: key,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { retryOptions: { attempts: 1 } },
   });
 }
 
@@ -107,7 +129,7 @@ function ollamaEndpoint(baseUrl: string): URL {
 
 function responseContent(provider: ProviderStatus['id'], payload: unknown): string {
   const record = parseJson(payload);
-  if (provider === 'openai' || provider === 'cerebras') {
+  if (provider === 'llamacpp' || provider === 'openai' || provider === 'cerebras' || provider === 'groq' || provider === 'openrouter') {
     const choices = record.choices;
     if (!Array.isArray(choices) || !choices.length) throw protocolFailure();
     const first = parseJson(choices[0]);
@@ -174,12 +196,15 @@ export async function requestBrainProvider(
     let endpoint: string | URL;
     let headers: Record<string, string>;
     let body: string;
-    if (provider.id === 'openai' || provider.id === 'cerebras') {
-      const key = provider.id === 'openai' ? process.env.OPENAI_API_KEY : process.env.CEREBRAS_API_KEY;
+    if (provider.id === 'openai' || provider.id === 'cerebras' || provider.id === 'groq' || provider.id === 'openrouter') {
+      const key = process.env[provider.id.toUpperCase() + '_API_KEY'];
       if (!key?.trim()) throw new BrainProviderError('unavailable');
-      endpoint = provider.id === 'openai'
-        ? 'https://api.openai.com/v1/chat/completions'
-        : 'https://api.cerebras.ai/v1/chat/completions';
+      endpoint = {
+        openai: 'https://api.openai.com/v1/chat/completions',
+        cerebras: 'https://api.cerebras.ai/v1/chat/completions',
+        groq: 'https://api.groq.com/openai/v1/chat/completions',
+        openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+      }[provider.id];
       headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
       body = JSON.stringify({
         model: provider.activeModel,
@@ -196,6 +221,11 @@ export async function requestBrainProvider(
         system: systemInstruction,
         messages: [{ role: 'user', content: prompt }],
       });
+    } else if (provider.id === 'llamacpp') {
+      endpoint = llamaOrigin + '/v1/chat/completions';
+      headers = { 'Content-Type': 'application/json' };
+      body = JSON.stringify({ model: provider.activeModel, stream: false, max_tokens: 512,
+        messages: [{ role: 'system', content: systemInstruction }, { role: 'user', content: prompt }] });
     } else if (provider.id === 'ollama') {
       endpoint = ollamaEndpoint(ollamaBaseUrl);
       headers = { 'Content-Type': 'application/json' };
@@ -219,7 +249,8 @@ export async function requestBrainProvider(
     if (!response.ok) throw new BrainProviderError('unavailable');
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = provider.kind === 'local' ? await localJson(response) : await response.json();
+      if (provider.id === 'llamacpp' && parseJson(payload).model !== provider.activeModel) throw protocolFailure();
     } catch {
       throw protocolFailure();
     }
@@ -228,7 +259,7 @@ export async function requestBrainProvider(
     if (timedOut) throw new BrainProviderError('timeout');
     if (options.signal?.aborted) throw new BrainProviderError('cancelled');
     if (error instanceof BrainProviderError) throw error;
-    throw new BrainProviderError('unavailable');
+    throw new BrainProviderError('unavailable', safeDiagnostic(error));
   } finally {
     clearTimeout(timeout);
     options.signal?.removeEventListener('abort', abortFromCaller);

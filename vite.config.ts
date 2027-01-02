@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'FX1 White Hacker — Living Intelligence System',
-          short_name: 'FX1 Hacker',
+          name: 'SHADOWCORE — Living Intelligence System',
+          short_name: 'SHADOWCORE',
           description: 'Living, local-first cybersecurity command centre with Brain, Eyes, Ears, Heart, and Breathing.',
           theme_color: '#0b0f14',
           background_color: '#0b0f14',
@@ -47,6 +47,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api(?:\/|\?|$)/i],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

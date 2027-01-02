@@ -47,7 +47,14 @@ test('provider HTTP adapters validate successful payloads and use mocked fetch',
     else process.env.CEREBRAS_API_KEY = originalCerebrasKey;
   });
 
+  for (const key of ['GROQ_API_KEY', 'OPENROUTER_API_KEY']) {
+    const original = process.env[key];
+    process.env[key] = 'synthetic';
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  }
   const cases: Array<{ id: ProviderStatus['id']; payload: unknown; expected: string; url: string }> = [
+    { id: 'groq', payload: { choices: [{ message: { content: 'sample' } }] }, expected: 'sample', url: 'https://api.groq.com/openai/v1/chat/completions' },
+    { id: 'openrouter', payload: { choices: [{ message: { content: 'sample' } }] }, expected: 'sample', url: 'https://openrouter.ai/api/v1/chat/completions' },
     { id: 'openai', payload: { choices: [{ message: { content: 'OpenAI test answer' } }] }, expected: 'OpenAI test answer', url: 'https://api.openai.com/v1/chat/completions' },
     { id: 'anthropic', payload: { content: [{ type: 'text', text: 'Anthropic test answer' }] }, expected: 'Anthropic test answer', url: 'https://api.anthropic.com/v1/messages' },
     { id: 'cerebras', payload: { choices: [{ message: { content: 'Cerebras test answer' } }] }, expected: 'Cerebras test answer', url: 'https://api.cerebras.ai/v1/chat/completions' },
@@ -192,4 +199,92 @@ test('provider failure uses deterministic fallback and a later recovered respons
   assert.equal(first, 'deterministic');
   assert.equal(second, 'provider response');
   assert.equal(fallbackCalls, 1);
+});
+
+test('Gemini SDK network failures retain safe diagnostic metadata without exposing messages', async () => {
+  const geminiClient = {
+    models: {
+      generateContent: async () => { throw new TypeError('fetch failed: synthetic-secret-must-not-leak'); },
+    },
+  } as unknown as Pick<GoogleGenAI, 'models'>;
+  await assert.rejects(
+    requestBrainProvider(provider('gemini'), 'synthetic prompt', 'synthetic system', '', { geminiClient }),
+    (error: unknown) => error instanceof BrainProviderError &&
+      error.kind === 'unavailable' &&
+      error.diagnostic?.category === 'network' &&
+      error.diagnostic.errorName === 'TypeError' &&
+      !error.message.includes('synthetic-secret'),
+  );
+});
+
+test('Gemini SDK HTTP failures classify authentication and rate limits safely', async (t) => {
+  for (const item of [
+    { status: 401, category: 'authentication' },
+    { status: 429, category: 'rate_limit' },
+  ] as const) {
+    await t.test(String(item.status), async () => {
+      const apiError = Object.assign(new Error('private response text'), { name: 'ApiError', status: item.status });
+      const geminiClient = {
+        models: { generateContent: async () => { throw apiError; } },
+      } as unknown as Pick<GoogleGenAI, 'models'>;
+      await assert.rejects(
+        requestBrainProvider(provider('gemini'), 'synthetic prompt', 'synthetic system', '', { geminiClient }),
+        (error: unknown) => error instanceof BrainProviderError &&
+          error.diagnostic?.category === item.category &&
+          error.diagnostic.httpStatus === item.status &&
+          error.diagnostic.errorName === 'ApiError' &&
+          !error.message.includes('private response text'),
+      );
+    });
+  }
+});
+
+test('llama.cpp needs a ready single model, stays local, and detects disconnects', async t => {
+  const { probeLlamaCpp } = await import('./llamaCpp.ts');
+  const before = process.env.FX1_LLAMACPP_ENABLED;
+  t.after(() => {
+    if (before === undefined) delete process.env.FX1_LLAMACPP_ENABLED;
+    else process.env.FX1_LLAMACPP_ENABLED = before;
+  });
+  process.env.FX1_LLAMACPP_ENABLED = 'true';
+  const fetcher: typeof fetch = async (url, init) => {
+    assert.equal(init?.redirect, 'error');
+    assert.equal(new URL(String(url)).origin, 'http://127.0.0.1:8080');
+    switch (new URL(String(url)).pathname) {
+      case '/health': return jsonResponse({ status: 'ok' });
+      case '/v1/models': return jsonResponse({ data: [{ id: 'fixture' }] });
+      case '/v1/chat/completions':
+        assert.equal(JSON.parse(String(init?.body)).messages[1].content, 'hello');
+        return jsonResponse({ model: 'fixture', choices: [{ message: { content: 'local answer' } }] });
+      default: throw new Error('Unexpected route');
+    }
+  };
+  const ready = await probeLlamaCpp(fetcher);
+  assert.equal(ready.reachable, true);
+  assert.equal(selectBrainProvider([provider('gemini'), ready], undefined, true).id, 'llamacpp');
+  const answer = await requestBrainProvider(ready, 'hello', 'system', '', { fetcher });
+  assert.equal(answer.content, 'local answer');
+  await assert.rejects(requestBrainProvider(ready, 'hello', 'system', '', {
+    fetcher: async () => jsonResponse({ model: 'different', choices: [{ message: { content: 'wrong' } }] }),
+  }), BrainProviderError);
+  assert.equal((await probeLlamaCpp(async () => { throw new Error('disconnected'); })).reachable, false);
+  assert.equal((await probeLlamaCpp(async () => jsonResponse({ status: 'ok', data: [] }))).reachable, false);
+});
+
+test('reply delivery is one-shot, explicitly addressed and discarded after disconnect', async () => {
+  const { createReplyChannel } = await import('./ownerUpdates.ts');
+  const channel = createReplyChannel();
+  const controller = new AbortController();
+  const first = channel.receive('a', 'phone', controller.signal);
+  assert.ok(first);
+  assert.equal(channel.receive('a', 'phone', controller.signal), undefined);
+  const reply = { interactionId: 'id', answer: 'private' };
+  channel.offer('b', 'phone', reply);
+  channel.offer('a', 'laptop', reply);
+  controller.abort();
+  assert.equal(await first, undefined);
+  channel.offer('a', 'phone', reply);
+  const second = channel.receive('a', 'phone', new AbortController().signal);
+  channel.offer('a', 'phone', { ...reply, answer: 'new' });
+  assert.equal((await second)?.answer, 'new');
 });

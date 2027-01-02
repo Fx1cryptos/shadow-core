@@ -466,3 +466,34 @@ test('concurrent state updates remain serialized and preserve every update', asy
     assert.equal(store.loadState().settings.supervisorIntervalMs, initial + 5);
   });
 });
+
+test('audit reads fit within the byte ceiling and return only complete records', async () => {
+  await inTemporaryDataDirectory('audit-tail', () => {}, (store, dataDir) => {
+    const file = path.join(dataDir, 'audit.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ id: 'old', detail: 'x'.repeat(1024 * 1024) }) + '\n');
+    fs.appendFileSync(file, '{"id":"whole"}\n{"id":"uncommitted"}');
+    assert.deepEqual(store.readAuditLogs().map(entry => entry.id), ['whole']);
+    fs.writeFileSync(file, 'x'.repeat(1024 * 1024));
+    assert.deepEqual(store.readAuditLogs(), []);
+  });
+});
+
+test('audit tail handles short reads and truncation after stat', async t => {
+  await inTemporaryDataDirectory('short-audit-tail', () => {}, (store, dataDir) => {
+    const file = path.join(dataDir, 'audit.jsonl');
+    const complete = '{"id":"retained"}\n';
+    fs.writeFileSync(file, complete + '{"id":"truncated"}\n');
+    const read = fs.readSync;
+    let reads = 0;
+    const mock = t.mock.method(fs, 'readSync', ((fd: number, buffer: Buffer, offset: number, length: number, position: number) => {
+      if (!reads++) fs.truncateSync(file, Buffer.byteLength(complete) + 4);
+      return read(fd, buffer, offset, Math.min(length, 3), position);
+    }) as typeof fs.readSync);
+    try {
+      assert.deepEqual(store.readAuditLogs().map(entry => entry.id), ['retained']);
+      assert.ok(reads > 1);
+    } finally {
+      mock.mock.restore();
+    }
+  });
+});

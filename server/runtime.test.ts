@@ -33,10 +33,14 @@ test('probes report process state and drain rejects ordinary traffic', async (t)
   const url = `http://127.0.0.1:${address.port}`;
   for (const state of ['starting', 'ready', 'draining']) {
     if (state === 'ready') probes.ready();
-    if (state === 'draining') probes.stop();
+    if (state === 'draining') {
+      probes.stop();
+      probes.ready(); // A late listener callback must not reopen a draining process.
+    }
     const live = await fetch(url + '/livez');
     assert.deepEqual(await live.json(), { status: 'live' });
     const ready = await fetch(url + '/readyz');
+    assert.equal(ready.headers.get('retry-after'), state === 'ready' ? null : '5');
     assert.equal(ready.status, state === 'ready' ? 200 : 503);
     assert.deepEqual(await ready.json(), { status: state === 'ready' ? 'ready' : 'not_ready' });
     const ordinary = await fetch(url + '/ordinary');
@@ -73,17 +77,17 @@ test('declared production start exposes only minimal HTTP probes and protects de
   }
 });
 
-test('production restart preserves sessions and replay protection after draining a request', {
+test('development operator restart preserves sessions and replay protection after draining a request', {
   timeout: 90_000, skip: process.platform === 'win32' && 'requires graceful service-manager shutdown on Windows',
 }, async (t) => {
-  const fixture = await productionFixture(t);
+  const fixture = await productionFixture(t, 'development');
   const { url, owner } = fixture;
   await offlineState(fixture.dir);
   const first = fixture.start(undefined, true);
   await first.ready();
   const jsonHeaders = { ...viaProxy, 'content-type': 'application/json' };
 
-  for (const endpoint of ['/api/auth/me', '/api/health', '/api/integrations/white-hacker/v1/status']) {
+  for (const endpoint of ['/api/auth/me', '/api/health', '/api/emailosint/targets', '/api/integrations/white-hacker/v1/status']) {
     const res = await fetch(url + endpoint, { headers: viaProxy });
     assert.equal(res.status, 401);
     await res.arrayBuffer();
@@ -99,6 +103,9 @@ test('production restart preserves sessions and replay protection after draining
   assert.equal(health.status, 200);
   assert.equal(health.headers.get('cache-control'), 'no-store');
   assert.equal((await health.json()).supervisorRunning, true);
+  const emailOsint = await fetch(url + '/api/emailosint/targets', { headers: auth });
+  assert.equal(emailOsint.status, 200);
+  assert.deepEqual((await emailOsint.json()).targets, []);
 
   const pair = generateKeyPairSync('ed25519');
   const issued = await fetch(url + '/api/settings/service-integrations/white-hacker/keys', {
@@ -199,11 +206,65 @@ test('production restart preserves sessions and replay protection after draining
   await assert.rejects(access(owner), { code: 'ENOENT' });
 });
 
+async function serviceFixture(dir: string) {
+  const pair = generateKeyPairSync('ed25519');
+  const permissions = ['service:verify', 'service:status:read', 'learning:write', 'learning:review'];
+  const createdAt = new Date().toISOString();
+  await writeFile(path.join(dir, 'state.json'), JSON.stringify({
+    version: 1, operators: [], settings: { airGapForced: true },
+    serviceIntegrations: [{ id: 'white-hacker', status: 'active', permissions, createdAt,
+      createdBy: 'fixture', keys: [{ id: 'key-current', createdAt, permissions,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' }) }] }],
+  }));
+  return (originalUrl: string, rawBody?: Buffer) => ({
+    ...viaProxy,
+    ...signedRequest({ privateKey: pair.privateKey, originalUrl, rawBody, method: rawBody ? 'POST' : 'GET' }).headers,
+  });
+}
+
+test('production rejects operator entry and preserves service replay protection across restart', {
+  timeout: 60000, skip: process.platform === 'win32' && 'requires graceful shutdown',
+}, async t => {
+  const fixture = await productionFixture(t);
+  const sign = await serviceFixture(fixture.dir);
+  const route = '/api/integrations/white-hacker/v1/auth/verify';
+  const headers = sign(route);
+  for (const expected of [200, 401]) {
+    const server = fixture.start(undefined, true);
+    await server.ready();
+    for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query', 'emailosint/targets',
+      'shadowtools/wifitool/inventory', 'shadowtools/screentool/image']) {
+      const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
+      assert.equal(response.status, 404);
+    }
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      const response = await fetch(fixture.url + '/api/shadowtools/security-reports', { headers: viaProxy, method });
+      assert.equal(response.status, 404);
+    }
+    for (const suffix of ['instruction', '123e4567-e89b-42d3-a456-426614174001/delete']) {
+      const path = '/api/integrations/white-hacker/v1/learning/records/' + suffix;
+      const body = Buffer.from('{}');
+      const response = await fetch(fixture.url + path, {
+        method: 'POST', body, headers: { ...sign(path, body), 'content-type': 'application/json' },
+      });
+      assert.equal(response.status, 403);
+      // A review-only service key must fail before owner verification on deletion.
+      assert.equal((await response.json()).error,
+        suffix.endsWith('/delete') ? 'Service permission denied.' : 'Owner authorization required.');
+    }
+    assert.equal((await fetch(fixture.url + route, { headers })).status, expected);
+    assert.equal((await fetch(fixture.url + route, { headers: sign(route) })).status, 200);
+    server.child.kill('SIGTERM');
+    assert.equal((await server.exited).code, 0);
+  }
+});
+
 test('production drain waits for a disconnected handler without releasing its lock', {
   timeout: 45_000, skip: process.platform === 'win32' && 'requires graceful service-manager shutdown on Windows',
 }, async (t) => {
   const fixture = await productionFixture(t);
-  await offlineState(fixture.dir);
+  const sign = await serviceFixture(fixture.dir);
   const preload = path.join(fixture.dir, 'delayed-health.mjs');
   const admitted = path.join(fixture.dir, 'health-admitted');
   const finish = path.join(fixture.dir, 'finish-health');
@@ -222,15 +283,8 @@ test('production drain waits for a disconnected handler without releasing its lo
   `);
   const server = fixture.start(undefined, true, pathToFileURL(preload).href);
   await server.ready();
-  const login = await fetch(fixture.url + '/api/auth/login', {
-    method: 'POST', headers: { ...viaProxy, 'content-type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: fixture.password }),
-  });
-  assert.equal(login.status, 200);
-  const { token } = await login.json();
-  const req = request(fixture.url + '/api/health', {
-    agent: false, headers: { ...viaProxy, authorization: `Bearer ${token}` },
-  });
+  const route = '/api/integrations/white-hacker/v1/capabilities';
+  const req = request(fixture.url + route, { agent: false, headers: sign(route) });
   req.on('error', () => {});
   const disconnected = new Promise<void>((resolve) => req.on('close', resolve));
   req.end();
@@ -272,7 +326,7 @@ test('a hanging HTTP request cannot hold the production lock beyond the drain de
   await offlineState(fixture.dir);
   const server = fixture.start(undefined, true);
   await server.ready();
-  const req = request(fixture.url + '/api/auth/login', {
+  const req = request(fixture.url + '/api/integrations/white-hacker/v1/command-centre/status', {
     method: 'POST', agent: false,
     headers: { ...viaProxy, 'content-type': 'application/json', expect: '100-continue', 'content-length': 1 },
   });

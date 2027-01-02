@@ -48,8 +48,11 @@ export function speakLocalText(text: string): boolean {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return false;
   }
+  const voice = window.speechSynthesis.getVoices().find(v => v.localService && v.lang.startsWith('en'));
+  if (!voice || typeof SpeechSynthesisUtterance === 'undefined') return false;
   window.speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
+  utterance.voice = voice;
   utterance.rate = 1.02;
   utterance.pitch = 1.0;
   window.speechSynthesis.speak(utterance);

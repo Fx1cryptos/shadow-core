@@ -1,3 +1,4 @@
+import { accountOwner } from './ownerPolicy.ts';
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { OperatorUser } from '../src/types/fx1.ts';
@@ -5,6 +6,7 @@ import {
   appendAuditLog,
   loadState,
   updateState,
+  updateStateWithAudit,
   type ServiceIntegration,
   type ServicePermission,
   type ServicePublicKey,
@@ -26,10 +28,13 @@ const SERVICE_PERMISSIONS: ServicePermission[] = [
   'devices:manage',
   'brain:query',
 ];
+const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [...SERVICE_PERMISSIONS, 'learning:delete'];
 const KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 
 export interface AuthenticatedServiceRequest extends Request {
+  ownerWorkstationId?: string;
+  recheckOwner?: () => void;
   rawBody?: Buffer;
   service?: {
     id: typeof SERVICE_ID;
@@ -119,13 +124,13 @@ function recordServiceAudit(
   });
 }
 
-function recordAdminAudit(
+function adminAudit(
   actor: OperatorUser,
   keyId: string,
   action: string,
   detail: string
-): void {
-  appendAuditLog({
+) {
+  return {
     actor: actor.username,
     role: actor.role,
     actorType: 'human',
@@ -135,7 +140,7 @@ function recordAdminAudit(
     action,
     outcome: 'success',
     detail,
-  });
+  } as const;
 }
 
 export function requireServiceAuth(
@@ -272,11 +277,20 @@ export function requireServiceAuth(
 }
 
 export function provisionWhiteHackerKey(params: {
+  permissions?: unknown;
+  accountId?: unknown;
   keyId: unknown;
   publicKeyPem: unknown;
   expiresAt: unknown;
   actor: OperatorUser;
 }): ServiceKeyProvisionResult {
+  const { permissions, accountId } = params;
+  const scoped = accountId !== undefined || permissions !== undefined;
+  if (scoped && (!accountOwner(accountId, params.actor.id) || !Array.isArray(permissions) ||
+    !permissions.length || new Set(permissions).size !== permissions.length ||
+    permissions.some(p => ![...ALL_SERVICE_PERMISSIONS, 'owner:session:revoke'].includes(p)))) {
+    return { ok: false, reason: 'invalid' };
+  }
   const keyId = typeof params.keyId === 'string' ? params.keyId.trim() : '';
   const publicKeyPem = typeof params.publicKeyPem === 'string' ? params.publicKeyPem.trim() : '';
   const expiresAt = typeof params.expiresAt === 'string' ? params.expiresAt : '';
@@ -301,7 +315,7 @@ export function provisionWhiteHackerKey(params: {
 
   let result: ServiceKeyProvisionResult = { ok: false, reason: 'invalid' };
   const now = new Date().toISOString();
-  updateState((draft) => {
+  updateStateWithAudit((draft, audit) => {
     let service = draft.serviceIntegrations.find((entry) => entry.id === SERVICE_ID);
     if (service?.status === 'revoked') {
       result = { ok: false, reason: 'revoked' };
@@ -326,12 +340,25 @@ export function provisionWhiteHackerKey(params: {
       };
       draft.serviceIntegrations.push(service);
     }
+    const requested = permissions as ServicePermission[] | undefined;
+    const explicitlyRequestsDelete = scoped && requested?.includes('learning:delete') === true;
+    if (requested?.some(p => p !== 'owner:session:revoke' && p !== 'learning:delete' &&
+      !service!.permissions.includes(p))) return;
+    const grantedLearningDelete = explicitlyRequestsDelete && !service.permissions.includes('learning:delete');
+    if (grantedLearningDelete) {
+      service.permissions.push('learning:delete');
+    }
+    if (requested?.includes('owner:session:revoke') && !service.permissions.includes('owner:session:revoke')) {
+      service.permissions.push('owner:session:revoke');
+    }
+    if (scoped) service.heart ??= { grants: [], revocations: [], challenges: [], devices: [] };
     const key = {
+      ...(scoped ? { accountId: accountId as string, ownerId: params.actor.id } : {}),
       id: keyId,
       publicKeyPem: canonicalPublicKey,
       createdAt: now,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      permissions: [...service.permissions],
+      permissions: requested ?? service.permissions.filter(p => SERVICE_PERMISSIONS.includes(p)),
     };
     service.keys.push(key);
     result = {
@@ -339,41 +366,39 @@ export function provisionWhiteHackerKey(params: {
       service: structuredClone(service),
       key: { id: key.id, createdAt: key.createdAt, expiresAt: key.expiresAt },
     };
+    audit(adminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key for WHITE HACKER.'));
+    if (grantedLearningDelete) {
+      audit(adminAudit(params.actor, keyId, 'service:permission_grant',
+        'Granted the service-level learning:delete capability through explicit owner-scoped key provisioning.'));
+    }
   });
-  if (result.ok) {
-    recordAdminAudit(params.actor, keyId, 'service:key_provision', 'Provisioned a public key with the current WHITE HACKER service permissions.');
-  }
   return result;
 }
 
 export function revokeWhiteHackerKey(keyId: string, actor: OperatorUser): boolean {
   let revoked = false;
-  updateState((draft) => {
+  updateStateWithAudit((draft, audit) => {
     const service = draft.serviceIntegrations.find((entry) => entry.id === SERVICE_ID);
     const key = service?.keys.find((entry) => entry.id === keyId);
     if (key && !key.revokedAt) {
       key.revokedAt = new Date().toISOString();
+      audit(adminAudit(actor, keyId, 'service:key_revoke', 'Revoked a service public key.'));
       revoked = true;
     }
   });
-  if (revoked) {
-    recordAdminAudit(actor, keyId, 'service:key_revoke', 'Revoked a service public key.');
-  }
   return revoked;
 }
 
 export function revokeWhiteHackerService(actor: OperatorUser): boolean {
   let revoked = false;
-  updateState((draft) => {
+  updateStateWithAudit((draft, audit) => {
     const service = draft.serviceIntegrations.find((entry) => entry.id === SERVICE_ID);
     if (service?.status === 'active') {
       service.status = 'revoked';
       service.revokedAt = new Date().toISOString();
+      audit(adminAudit(actor, 'all', 'service:revoke', 'Revoked the service identity.'));
       revoked = true;
     }
   });
-  if (revoked) {
-    recordAdminAudit(actor, 'all', 'service:revoke', 'Revoked the service identity.');
-  }
   return revoked;
 }

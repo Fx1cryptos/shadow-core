@@ -78,6 +78,8 @@ test('approved knowledge retrieval is bounded and term-ranked', () => {
       sourceSha256: 'a'.repeat(64),
       confidence: 0.9,
       version: 1,
+      kind: 'lesson',
+      category: 'operations',
     },
     {
       recordId: '22222222-2222-4222-8222-222222222222',
@@ -87,6 +89,19 @@ test('approved knowledge retrieval is bounded and term-ranked', () => {
       sourceSha256: 'b'.repeat(64),
       confidence: 0.8,
       version: 1,
+      kind: 'lesson',
+      category: 'security',
+    },
+    {
+      recordId: '33333333-3333-4333-8333-333333333333',
+      title: 'Persistent instruction',
+      content: 'Prefer concise answers for incident response checklist questions.',
+      sourceName: 'owner instruction',
+      sourceSha256: 'c'.repeat(64),
+      confidence: 1,
+      version: 1,
+      kind: 'instruction',
+      category: 'preferences',
     },
   ];
   assert.deepEqual(
@@ -123,6 +138,7 @@ test('rollback uncertainty discards the client before another account can use th
     const current = clientId;
     return {
       query: async (sql: string, parameters?: unknown[]) => {
+        if (sql.includes('row_security_active')) return { rows: [{ present: 6, isolated: true }] };
         if (sql.startsWith('SELECT set_config')) checkedAccounts.push(parameters?.[0]);
         if (sql === 'ROLLBACK' && current === 1) throw new Error('synthetic unconfirmed rollback');
       },
@@ -177,7 +193,10 @@ test('drain blocks late checkout after verification and lets an admitted transac
   t.mock.method(pg.Pool.prototype, 'connect', async () => {
     calls.push('checkout');
     return {
-      query: async (statement: string) => { calls.push(statement); },
+      query: async (statement: string) => {
+        calls.push(statement);
+        if (statement.includes('row_security_active')) return { rows: [{ present: 6, isolated: true }] };
+      },
       release: () => { calls.push('release'); },
     };
   });

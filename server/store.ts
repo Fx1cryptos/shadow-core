@@ -1,4 +1,5 @@
 import type { CaseEvent } from '../src/types/investigation.ts';
+import { validHeart } from './ownerPolicy.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -37,6 +38,8 @@ export interface StoredSession {
 }
 
 export interface ServicePublicKey {
+  accountId?: string;
+  ownerId?: string;
   id: string;
   publicKeyPem: string;
   createdAt: string;
@@ -51,18 +54,22 @@ export type ServicePermission =
   | 'learning:read'
   | 'learning:write'
   | 'learning:review'
+  | 'learning:delete'
   | 'observations:write'
   | 'feedback:write'
   | 'devices:read'
   | 'devices:manage'
+  | 'owner:session:revoke'
   | 'brain:query';
 
 const LEGACY_SERVICE_PERMISSIONS: ServicePermission[] = ['service:verify', 'service:status:read'];
 const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
   ...LEGACY_SERVICE_PERMISSIONS,
+  'owner:session:revoke',
   'learning:read',
   'learning:write',
   'learning:review',
+  'learning:delete',
   'observations:write',
   'feedback:write',
   'devices:read',
@@ -71,6 +78,7 @@ const ALL_SERVICE_PERMISSIONS: ServicePermission[] = [
 ];
 
 export interface ServiceIntegration {
+  heart?: import('./ownerPolicy.ts').HeartState;
   id: 'white-hacker';
   status: 'active' | 'revoked';
   permissions: ServicePermission[];
@@ -92,7 +100,11 @@ export interface StoredCaseEvent extends CaseEvent {
   accountId?: string;
 }
 
+type AuditInput = Omit<AuditLogEntry, 'id' | 'timestamp'>;
+
 export interface FX1PersistedState {
+  pendingAudit?: { offset: number; entries: AuditLogEntry[] };
+  providerBudget?: { day: string; reservedMicros: number };
   caseEvents: StoredCaseEvent[];
   version: number;
   operators: StoredOperator[];
@@ -136,6 +148,7 @@ export interface MindMemory {
   sourceSha256: string;
   confidence: number;
   status: MindMemoryStatus;
+  revokedFrom?: 'proposed' | 'approved' | 'rejected';
   version: number;
   supersedesId?: string;
   createdByDeviceId?: string;
@@ -158,7 +171,7 @@ export interface ReviewMindMemoryInput {
   decision: 'approve' | 'reject';
 }
 
-const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
+export const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
 const PROCESS_LOCK_DIR = path.join(DATA_DIR, '.shadowcore-process-lock');
@@ -233,6 +246,10 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
   if (!isRecord(value)) throw new PersistentStateError();
   if (value.version !== undefined && value.version !== DEFAULT_STATE.version) throw new PersistentStateError();
 
+  const budget = value.providerBudget;
+  if (budget !== undefined && (!isRecord(budget) || typeof budget.day !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(budget.day) || typeof budget.reservedMicros !== 'number' ||
+    !Number.isSafeInteger(budget.reservedMicros) || budget.reservedMicros < 0)) throw new PersistentStateError();
   for (const field of ARRAY_FIELDS) {
     if (value[field] !== undefined && !Array.isArray(value[field])) throw new PersistentStateError();
     if (Array.isArray(value[field]) && value[field].some((entry) => !isRecord(entry) && field !== 'reconciledClientIds')) {
@@ -277,8 +294,12 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     )) return true;
     if ((service.status === 'revoked') !== (service.revokedAt !== undefined)) return true;
     const keys = service.keys as unknown[];
+    if (service.heart !== undefined && !validHeart(service.heart)) return true;
     return keys.some((entry) => {
       if (!isRecord(entry) || !isStringRecord(entry, ['id', 'publicKeyPem', 'createdAt', 'expiresAt'])) return true;
+      if ((entry.accountId !== undefined || entry.ownerId !== undefined) &&
+        (!service.heart || typeof entry.accountId !== 'string' || !/^fx1_[a-f0-9]{64}$/.test(entry.accountId) ||
+          typeof entry.ownerId !== 'string' || !entry.ownerId)) return true;
       const permissions = entry.permissions === undefined ? legacyServicePermissions : entry.permissions;
       return typeof entry.id !== 'string' ||
         !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(entry.id) ||
@@ -338,6 +359,7 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
       typeof item.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(String(item.sourceSha256)) ||
       typeof item.confidence !== 'number' || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1 ||
       !validMindMemoryStatuses.includes(String(item.status)) ||
+      (item.revokedFrom !== undefined && !['proposed', 'approved', 'rejected'].includes(String(item.revokedFrom))) ||
       typeof item.version !== 'number' || !Number.isFinite(item.version) || item.version < 1 ||
       (item.supersedesId !== undefined && typeof item.supersedesId !== 'string') ||
       (item.createdByDeviceId !== undefined && typeof item.createdByDeviceId !== 'string') ||
@@ -492,6 +514,15 @@ function normalizePersistedState(value: unknown): FX1PersistedState {
     if (settings[field] !== undefined && !valid(settings[field])) throw new PersistentStateError();
   }
 
+  const pendingAudit = value.pendingAudit;
+  if (pendingAudit !== undefined && (
+    !isRecord(pendingAudit) || typeof pendingAudit.offset !== 'number' ||
+    !Number.isSafeInteger(pendingAudit.offset) || pendingAudit.offset < 0 ||
+    !Array.isArray(pendingAudit.entries) || !pendingAudit.entries.length ||
+    pendingAudit.entries.some(entry =>
+      !isStringRecord(entry, ['id', 'timestamp', 'actor', 'role', 'action', 'outcome', 'detail']))
+  )) throw new PersistentStateError();
+
   return {
     ...structuredClone(DEFAULT_STATE),
     ...value,
@@ -544,12 +575,17 @@ function replaceStateFileDurably(temporaryFile: string): void {
     if (result.error || result.status !== 0) throw result.error ?? new Error('Atomic state replacement failed on Windows.');
   } else {
     fs.renameSync(temporaryFile, STATE_FILE);
-    const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
-    try {
-      fs.fsyncSync(directoryDescriptor);
-    } finally {
-      fs.closeSync(directoryDescriptor);
-    }
+    syncDataDirectory();
+  }
+}
+
+function syncDataDirectory(): void {
+  if (process.platform === 'win32') return;
+  const directoryDescriptor = fs.openSync(DATA_DIR, fs.constants.O_RDONLY);
+  try {
+    fs.fsyncSync(directoryDescriptor);
+  } finally {
+    fs.closeSync(directoryDescriptor);
   }
 }
 
@@ -615,7 +651,7 @@ export function loadState(): FX1PersistedState {
   if (stateCache) {
     try {
       if (!readExistingState()) throw new PersistentStateError();
-      return stateCache;
+      return reconcilePendingAudit(stateCache);
     } catch (error) {
       stateCache = null;
       throw new PersistentStateError({ cause: error });
@@ -624,7 +660,7 @@ export function loadState(): FX1PersistedState {
   const existing = readExistingState();
   if (existing) {
     stateCache = existing;
-    return stateCache;
+    return reconcilePendingAudit(stateCache);
   }
   const initialState = structuredClone(DEFAULT_STATE);
   saveState(initialState);
@@ -674,6 +710,73 @@ export function updateState(mutator: (draft: FX1PersistedState) => void): FX1Per
   return draft;
 }
 
+// The single writer journals the audit batch in the same replacement as the
+// grant. No caller may use that state until the audit has reached the JSONL log.
+export function updateStateWithAudit(
+  mutator: (draft: FX1PersistedState, audit: (entry: AuditInput) => void) => void,
+): void {
+  updateState(draft => {
+    const entries: AuditLogEntry[] = [];
+    mutator(draft, entry => entries.push(createAuditEntry(entry)));
+    if (entries.length) {
+      draft.pendingAudit = { offset: fs.statSync(AUDIT_FILE, { throwIfNoEntry: false })?.size ?? 0, entries };
+    }
+  });
+  loadState();
+}
+
+function reconcilePendingAudit(state: FX1PersistedState): FX1PersistedState {
+  const pending = state.pendingAudit;
+  if (!pending) return state;
+  const { offset, entries } = pending;
+  try {
+    const descriptor = fs.openSync(AUDIT_FILE, 'a+', 0o600);
+    try {
+      const size = fs.fstatSync(descriptor).size;
+      const boundary = Buffer.alloc(1);
+      if (size < offset || (offset > 0 && fs.readSync(descriptor, boundary, 0, 1, offset - 1) !== 1)) {
+        throw new Error('Audit log changed during a pending transaction.');
+      }
+      const lines = entries.map((entry, index) => Buffer.from(
+        (index === 0 && offset > 0 && boundary[0] !== 0x0a ? '\n' : '') + JSON.stringify(entry) + '\n'
+      ));
+      const expected = Buffer.concat(lines);
+      let remaining = size - offset;
+      if (remaining > expected.length) throw new Error('Audit log changed during a pending transaction.');
+      const written = Buffer.alloc(remaining);
+      let read = 0;
+      while (read < written.length) {
+        const count = fs.readSync(descriptor, written, read, written.length - read, offset + read);
+        if (!count) throw new Error('Audit log changed during a pending transaction.');
+        read += count;
+      }
+      if (!written.equals(expected.subarray(0, remaining))) {
+        throw new Error('Audit log changed during a pending transaction.');
+      }
+      // Resume after the exact prefix already written, including a torn line.
+      for (const line of lines) {
+        if (remaining < line.length) fs.appendFileSync(descriptor, line.subarray(remaining));
+        remaining = Math.max(0, remaining - line.length);
+      }
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    syncDataDirectory();
+    const { pendingAudit: _completed, ...completed } = state;
+    saveState(completed);
+    return completed;
+  } catch (error) {
+    throw new PersistentStateError({ cause: error });
+  }
+}
+
+function finishPendingAudit(): void {
+  // Audit writers must not append behind an unfinished transaction.
+  const state = stateCache ?? readExistingState();
+  if (state?.pendingAudit) loadState();
+}
+
 export function createInitialAdmin(operator: StoredOperator): boolean {
   ensureDataDir();
   // Validate or initialize state before reserving the one-time claim marker.
@@ -700,26 +803,92 @@ export function createInitialAdmin(operator: StoredOperator): boolean {
   }
 }
 
-export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): AuditLogEntry {
-  ensureDataDir();
-  const full: AuditLogEntry = {
+function createAuditEntry(entry: AuditInput): AuditLogEntry {
+  return {
     id: crypto.randomUUID(),
     timestamp: new Date().toISOString(),
     ...entry,
   };
-  fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600 });
+}
+
+export function appendAuditLog(entry: AuditInput): AuditLogEntry {
+  finishPendingAudit();
+  ensureDataDir();
+  const full = createAuditEntry(entry);
+  fs.appendFileSync(AUDIT_FILE, JSON.stringify(full) + '\n', { mode: 0o600, flush: true });
+  if (entry.actorType === 'service') observeService(entry.outcome === 'denied');
   return full;
 }
 
-export function readAuditLogs(limit = 100): AuditLogEntry[] {
-  ensureDataDir();
-  if (!fs.existsSync(AUDIT_FILE)) {
-    return [];
+// Coalesce bursts; no user identifiers, request data or configuration values in findings.
+let pendingScan = false;
+let denials = 0;
+let windowStart = 0;
+let baseline: string | undefined;
+function observeService(denied: boolean) {
+  const now = Date.now();
+  if (now - windowStart >= 60_000) {
+    denials = 0;
+    windowStart = now;
   }
-  const content = fs.readFileSync(AUDIT_FILE, 'utf8').trim();
-  if (!content) return [];
-  const lines = content.split('\n');
-  const slice = lines.slice(-Math.min(limit, 500));
+  if (denied) denials++;
+  if (pendingScan) return;
+  pendingScan = true;
+  setImmediate(() => {
+    pendingScan = false;
+    try {
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
+        process.env.FX1_HEART_ACCOUNT_OWNERS, process.env.ALTARE_ENABLED,
+        loadState().settings.airGapForced,
+      ])).digest('hex');
+      const drift = baseline !== undefined && baseline !== fingerprint;
+      baseline = fingerprint;
+      const finding = (detail: string) => appendAuditLog({ actor: 'sentinel', role: 'observer',
+        actorType: 'system', action: 'sentinel:finding', outcome: 'error', detail });
+      if (drift) finding('Authorization or provider policy changed.');
+      if (denials >= 5) {
+        denials = 0;
+        finding('Repeated service authorization denials.');
+      }
+    } catch { /* Advisory only. Required authorization audits remain synchronous. */ }
+  }).unref();
+}
+
+// A status request must never scan an unbounded audit record on the Node event loop.
+const AUDIT_TAIL_MAX_BYTES = 256 * 1024;
+
+function readAuditTail(filePath: string, limit: number): string[] {
+  if (!limit) return [];
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    const size = fs.fstatSync(descriptor).size;
+    const length = Math.min(size, AUDIT_TAIL_MAX_BYTES);
+    const start = size - length;
+    const buffer = Buffer.alloc(length);
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const count = fs.readSync(descriptor, buffer, bytesRead, length - bytesRead, start + bytesRead);
+      if (!count) break; // The file was shortened after stat.
+      bytesRead += count;
+    }
+    const tail = buffer.subarray(0, bytesRead);
+    // Never parse a leading fragment cut by the byte ceiling, or a trailing
+    // record without the newline written by appendAuditLog.
+    const first = start ? tail.indexOf(0x0a) + 1 : 0;
+    const last = tail.lastIndexOf(0x0a);
+    if ((start && !first) || last < first) return [];
+    return tail.subarray(first, last).toString('utf8').split('\n').slice(-limit);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+export function readAuditLogs(limit = 100): AuditLogEntry[] {
+  finishPendingAudit();
+  ensureDataDir();
+  if (!fs.existsSync(AUDIT_FILE)) return [];
+  const boundedLimit = Math.max(0, Math.min(Math.trunc(limit), 500));
+  const slice = readAuditTail(AUDIT_FILE, boundedLimit);
   const entries: AuditLogEntry[] = [];
   for (let i = slice.length - 1; i >= 0; i--) {
     try {
@@ -794,6 +963,40 @@ export function purgeExpiredRecords(): number {
 /* MIND memory CRUD (account-isolated, file-backed store)             */
 /* ------------------------------------------------------------------ */
 
+// The workstation account is fixed at startup, never derived from the request.
+// An unscoped installation cannot read memories from a previously bound account.
+const workstationAccount = process.env.FX1_WORKSTATION_ACCOUNT_ID;
+
+function ownedBy(memory: MindMemory, operator: string) {
+  return Boolean(workstationAccount) && memory.ownerOperatorId === operator && memory.ownerAccountId === workstationAccount;
+}
+
+function approvedHeads(records: MindMemory[], operator: string) {
+  // Legacy revoked revisions lack a prior status: conservatively suppress the
+  // predecessor rather than accidentally restoring a revoked instruction.
+  const lineage = records.filter(m => ownedBy(m, operator) &&
+    (m.status === 'approved' || (m.status === 'revoked' && (!m.revokedFrom || m.revokedFrom === 'approved'))));
+  // Traverse from roots so a missing, foreign or unapproved ancestor breaks
+  // the entire chain. Keep tombstones in the walk but never return them.
+  const children = new Map<string, MindMemory[]>();
+  const reachable: MindMemory[] = [];
+  for (const memory of lineage) {
+    if (memory.supersedesId === undefined) {
+      reachable.push(memory);
+    } else {
+      const siblings = children.get(memory.supersedesId) ?? [];
+      siblings.push(memory);
+      children.set(memory.supersedesId, siblings);
+    }
+  }
+  for (const parent of reachable) {
+    for (const child of children.get(parent.id) ?? []) {
+      if (child.version === parent.version + 1) reachable.push(child);
+    }
+  }
+  return reachable.filter(m => m.status === 'approved' && !m.deletedAt && !children.has(m.id));
+}
+
 export function createMindMemory(
   input: {
     ownerOperatorId: string;
@@ -802,6 +1005,7 @@ export function createMindMemory(
     createdByDeviceId?: string;
   },
 ): MindMemory {
+  if (!workstationAccount || input.ownerAccountId !== workstationAccount) throw new PersistentStateError();
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   const sourceSha256 = crypto.createHash('sha256').update(input.input.content, 'utf8').digest('hex');
@@ -822,16 +1026,12 @@ export function createMindMemory(
     createdAt: now,
     updatedAt: now,
   };
-  updateState((draft) => {
+  updateStateWithAudit((draft, audit) => {
     draft.mindMemories.push(memory);
-  });
-  appendAuditLog({
-    actor: input.ownerOperatorId,
-    role: 'operator',
-    action: 'mind:memory:create',
-    target: id,
-    outcome: 'success',
-    detail: `Created proposed memory "${input.input.title}" (category=${input.input.category}).`,
+    audit({
+      actor: input.ownerOperatorId, role: 'operator', action: 'mind:memory:create',
+      target: id, outcome: 'success', detail: 'Created proposed memory.',
+    });
   });
   return memory;
 }
@@ -839,13 +1039,13 @@ export function createMindMemory(
 export function listMindMemories(ownerOperatorId: string): MindMemory[] {
   const state = loadState();
   return state.mindMemories
-    .filter((m) => m.ownerOperatorId === ownerOperatorId && !m.deletedAt)
+    .filter((m) => ownedBy(m, ownerOperatorId) && !m.deletedAt)
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 }
 
 export function getMindMemoryById(id: string, ownerOperatorId: string): MindMemory | null {
   const state = loadState();
-  const memory = state.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
+  const memory = state.mindMemories.find((m) => m.id === id && ownedBy(m, ownerOperatorId) && !m.deletedAt);
   return memory ?? null;
 }
 
@@ -854,51 +1054,93 @@ export function reviewMindMemory(
   ownerOperatorId: string,
   input: ReviewMindMemoryInput,
 ): MindMemory | null {
-  updateState((draft) => {
-    const memory = draft.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
+  let reviewed: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    const memory = draft.mindMemories.find((m) => m.id === id && ownedBy(m, ownerOperatorId) && !m.deletedAt);
     if (!memory) return;
     if (memory.status !== 'proposed') return;
+    if (input.decision === 'approve' && memory.supersedesId &&
+        !approvedHeads(draft.mindMemories, ownerOperatorId).some(parent =>
+          parent.id === memory.supersedesId && parent.version + 1 === memory.version)) return;
     memory.status = input.decision === 'approve' ? 'approved' : 'rejected';
     memory.reviewedByOperatorId = ownerOperatorId;
     memory.reviewedAt = new Date().toISOString();
     memory.updatedAt = memory.reviewedAt;
-  });
-  const memory = getMindMemoryById(id, ownerOperatorId);
-  if (memory && memory.status === (input.decision === 'approve' ? 'approved' : 'rejected')) {
-    appendAuditLog({
-      actor: ownerOperatorId,
-      role: 'operator',
-      action: `mind:memory:${input.decision}`,
-      target: id,
-      outcome: 'success',
-      detail: `${input.decision} memory "${memory.title}" (version ${memory.version}).`,
+    audit({
+      actor: ownerOperatorId, role: 'operator', action: `mind:memory:${input.decision}`,
+      target: id, outcome: 'success', detail: `Reviewed memory version ${memory.version}.`,
     });
-    return memory;
-  }
-  return null;
+    reviewed = memory;
+  });
+  return reviewed;
 }
 
+export function reviewMindMemoryAsAdmin(
+  id: string,
+  reviewerOperatorId: string,
+  input: ReviewMindMemoryInput,
+): MindMemory | null {
+  let reviewed: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    if (!workstationAccount) return;
+    const memory = draft.mindMemories.find((m) =>
+      m.id === id && m.ownerAccountId === workstationAccount && !m.deletedAt);
+    if (!memory || memory.status !== 'proposed') return;
+    const memoryOwnerOperatorId = memory.ownerOperatorId;
+    if (input.decision === 'approve' && memory.supersedesId &&
+        !approvedHeads(draft.mindMemories, memoryOwnerOperatorId).some(parent =>
+          parent.id === memory.supersedesId && parent.version + 1 === memory.version)) return;
+    memory.status = input.decision === 'approve' ? 'approved' : 'rejected';
+    memory.reviewedByOperatorId = reviewerOperatorId;
+    memory.reviewedAt = new Date().toISOString();
+    memory.updatedAt = memory.reviewedAt;
+    audit({
+      actor: reviewerOperatorId, role: 'admin', action: 'mind:memory:' + input.decision,
+      target: id, outcome: 'success',
+      detail: 'Administrator reviewed memory version ' + memory.version + ' owned by ' + memoryOwnerOperatorId + '.',
+    });
+    reviewed = memory;
+  });
+  return reviewed;
+}
 export function revokeMindMemory(id: string, ownerOperatorId: string): MindMemory | null {
-  const before = getMindMemoryById(id, ownerOperatorId);
-  if (!before) return null;
-  updateState((draft) => {
-    const memory = draft.mindMemories.find((m) => m.id === id && m.ownerOperatorId === ownerOperatorId && !m.deletedAt);
-    if (!memory) return;
+  let revoked: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    const memory = draft.mindMemories.find(m => m.id === id && ownedBy(m, ownerOperatorId) && !m.deletedAt);
+    if (!memory || memory.status === 'revoked') return;
+    memory.revokedFrom = memory.status;
     memory.status = 'revoked';
     memory.deletedAt = new Date().toISOString();
     memory.updatedAt = memory.deletedAt;
+    audit({
+      actor: ownerOperatorId, role: 'operator', action: 'mind:memory:revoke',
+      target: id, outcome: 'success', detail: `Revoked memory version ${memory.version}.`,
+    });
+    revoked = memory;
   });
-  appendAuditLog({
-    actor: ownerOperatorId,
-    role: 'operator',
-    action: 'mind:memory:revoke',
-    target: id,
-    outcome: 'success',
-    detail: `Revoked memory "${before.title}" (version ${before.version}).`,
-  });
-  return { ...before, status: 'revoked', deletedAt: new Date().toISOString(), updatedAt: before.deletedAt ?? new Date().toISOString() };
+  return revoked;
 }
 
+export function revokeMindMemoryAsAdmin(id: string, reviewerOperatorId: string): MindMemory | null {
+  let revoked: MindMemory | null = null;
+  updateStateWithAudit((draft, audit) => {
+    if (!workstationAccount) return;
+    const memory = draft.mindMemories.find((m) =>
+      m.id === id && m.ownerAccountId === workstationAccount && !m.deletedAt);
+    if (!memory || memory.status === 'revoked') return;
+    memory.revokedFrom = memory.status;
+    memory.status = 'revoked';
+    memory.deletedAt = new Date().toISOString();
+    memory.updatedAt = memory.deletedAt;
+    audit({
+      actor: reviewerOperatorId, role: 'admin', action: 'mind:memory:revoke',
+      target: id, outcome: 'success',
+      detail: 'Administrator revoked memory version ' + memory.version + ' owned by ' + memory.ownerOperatorId + '.',
+    });
+    revoked = memory;
+  });
+  return revoked;
+}
 export function correctMindMemory(
   originalId: string,
   ownerOperatorId: string,
@@ -908,11 +1150,10 @@ export function correctMindMemory(
   },
 ): MindMemory | null {
   let correctionId: string | null = null;
-  updateState((draft) => {
-    const original = draft.mindMemories.find(
-      (m) => m.id === originalId && m.ownerOperatorId === ownerOperatorId && !m.deletedAt,
-    );
-    if (!original || original.status !== 'approved') return;
+  updateStateWithAudit((draft, audit) => {
+    const original = approvedHeads(draft.mindMemories, ownerOperatorId).find(m => m.id === originalId);
+    if (!original || draft.mindMemories.some(m => ownedBy(m, ownerOperatorId) &&
+        m.supersedesId === originalId && m.status === 'proposed' && !m.deletedAt)) return;
     const now = new Date().toISOString();
     const sourceSha256 = crypto
       .createHash('sha256')
@@ -938,33 +1179,17 @@ export function correctMindMemory(
     };
     correctionId = correction.id;
     draft.mindMemories.push(correction);
-  });
-  if (!correctionId) return null;
-  const correction = getMindMemoryById(correctionId, ownerOperatorId);
-  if (correction) {
-    appendAuditLog({
-      actor: ownerOperatorId,
-      role: 'operator',
-      action: 'mind:memory:correct',
-      target: correction.id,
-      outcome: 'success',
-      detail: `Created correction v${correction.version} for memory "${correction.title}" (supersedes ${originalId}).`,
+    audit({
+      actor: ownerOperatorId, role: 'operator', action: 'mind:memory:correct',
+      target: correction.id, outcome: 'success', detail: `Proposed correction version ${correction.version}.`,
     });
-  }
-  return correction;
+  });
+  return correctionId ? getMindMemoryById(correctionId, ownerOperatorId) : null;
 }
 
 export function getApprovedMindMemories(ownerOperatorId: string, limit = 20): MindMemory[] {
-  const state = loadState();
-  return state.mindMemories
-    .filter(
-      (m) =>
-        m.ownerOperatorId === ownerOperatorId &&
-        m.status === 'approved' &&
-        !m.deletedAt &&
-        !m.supersedesId,
-    )
-    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+  return approvedHeads(loadState().mindMemories, ownerOperatorId)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id))
     .slice(0, limit);
 }
 
@@ -983,8 +1208,8 @@ export function getMindStatus(ownerOperatorId: string): {
 } {
   const state = loadState();
   const storage = checkStorageHealth();
-  const ownMemories = state.mindMemories.filter((m) => m.ownerOperatorId === ownerOperatorId);
-  const approvedCount = ownMemories.filter((m) => m.status === 'approved' && !m.deletedAt).length;
+  const ownMemories = state.mindMemories.filter((m) => ownedBy(m, ownerOperatorId));
+  const approvedCount = approvedHeads(ownMemories, ownerOperatorId).length;
   const proposedCount = ownMemories.filter((m) => m.status === 'proposed' && !m.deletedAt).length;
   const rejectedCount = ownMemories.filter((m) => m.status === 'rejected' && !m.deletedAt).length;
   const revokedCount = ownMemories.filter((m) => m.status === 'revoked').length;
@@ -995,7 +1220,7 @@ export function getMindStatus(ownerOperatorId: string): {
     .map((m) => ({ id: m.id, title: m.title, status: m.status, updatedAt: m.updatedAt }));
 
   return {
-    status: storage.healthy ? 'operational' : 'degraded',
+    status: storage.healthy && Boolean(workstationAccount) ? 'operational' : 'degraded',
     storageAvailable: storage.healthy,
     storageType: 'file',
     approvedCount,
@@ -1003,9 +1228,8 @@ export function getMindStatus(ownerOperatorId: string): {
     rejectedCount,
     revokedCount,
     recentActivity,
-    retrievalAvailable: storage.healthy && approvedCount > 0,
-    accountIsolated: true,
-    governanceEnabled: true,
+    retrievalAvailable: storage.healthy && Boolean(workstationAccount) && approvedCount > 0,
+    accountIsolated: Boolean(workstationAccount),
+    governanceEnabled: Boolean(workstationAccount),
   };
 }
-

@@ -1,5 +1,12 @@
 import 'dotenv/config';
 import { registerInvestigations } from './server/investigations.ts';
+import { registerCommandCentre } from './server/commandCentre.ts';
+import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
+import { registerEngineCapabilities } from './server/engineCapabilities.ts';
+import { shadowToolsRouter } from './server/shadowTools/routes.ts';
+import { emailOsintRouter } from './server/emailOsint/routes.ts';
+import { openInvestigationMind } from './server/emailOsint/mind.ts';
+import { registerOwnerApprovals } from './server/ownerApproval.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -20,6 +27,7 @@ import type {
   PrivateCameraRegistration,
 } from './src/types/fx1.ts';
 import { queryBrain } from './server/brain.ts';
+import { mindMemoryToApprovedKnowledge } from './server/mindBrainContext.ts';
 import { workstationBrainEvidence, visibleBrainHistory } from './server/brainHistory.ts';
 import { publicQueuedTask } from './server/queuedAuthorization.ts';
 import { QueueCapacityError } from './server/queueClaims.ts';
@@ -30,12 +38,13 @@ import {
   loadLearningSnapshot,
   revokeDevice,
   reviewLearningRecord,
+  deleteLearningRecord,
   submitFeedback,
   type DeviceCredential,
   type LearningKind,
   type ApprovedKnowledge,
 } from './server/learning.ts';
-import { assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
+import { withAccountTransaction, assertValidFx1AccountId, beginNeonDrain, checkNeonConnection, closeNeonPool } from './server/neonStore.ts';
 import {
   cancelTask,
   enqueueTask,
@@ -84,6 +93,7 @@ import { resolveStartupConfig, RestoreAuthorizationHoldError } from './server/st
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
+  DATA_DIR,
   PersistentStateLockError,
   appendAuditLog,
   correctMindMemory,
@@ -96,8 +106,8 @@ import {
   PersistentStateError,
   purgeExpiredRecords,
   readAuditLogs,
-  reviewMindMemory,
-  revokeMindMemory,
+  reviewMindMemoryAsAdmin,
+  revokeMindMemoryAsAdmin,
   updateState,
 } from './server/store.ts';
 import {
@@ -106,7 +116,6 @@ import {
   type WorkerAuthenticatedRequest,
 } from './server/workers.ts';
 import {
-  provisionWhiteHackerKey,
   requireServiceAuth,
   revokeWhiteHackerKey,
   revokeWhiteHackerService,
@@ -123,8 +132,9 @@ function servicePayload(req: AuthenticatedServiceRequest): Record<string, unknow
     : {};
 }
 
-function serviceDeviceCredential(body: Record<string, unknown>): DeviceCredential {
+function serviceDeviceCredential(body: Record<string, unknown>, req: AuthenticatedServiceRequest): DeviceCredential {
   return {
+    recheck: req.recheckOwner,
     accountId: typeof body.accountId === 'string' ? body.accountId : '',
     deviceId: typeof body.deviceId === 'string' ? body.deviceId : '',
     deviceToken: typeof body.deviceToken === 'string' ? body.deviceToken : '',
@@ -150,7 +160,8 @@ async function respondLearning<T>(
   statusCode = 200,
 ): Promise<void> {
   try {
-    res.status(statusCode).json(await operation());
+    const result = await operation();
+    res.status(statusCode).json(result);
   } catch (error) {
     sendLearningError(res, error);
   }
@@ -174,6 +185,7 @@ function createLearningInput(
   sourceName: string;
   uploaded: boolean;
   confidence: number;
+  category?: string;
   supersedesId?: string;
 } {
   return {
@@ -183,6 +195,7 @@ function createLearningInput(
     sourceName: stringField(body, 'sourceName'),
     uploaded: body.uploaded === true,
     confidence: numberField(body, 'confidence'),
+    ...(typeof body.category === 'string' ? { category: body.category } : {}),
     ...(typeof body.supersedesId === 'string' ? { supersedesId: body.supersedesId } : {}),
   };
 }
@@ -222,6 +235,22 @@ async function startServer() {
   const probes = registerProbes(app);
   app.use(applyHttpSecurityHeaders);
   app.use(probes.gate);
+  if (startupMode === 'production') {
+    // Probes are registered above. No independent browser login or provisioning surface.
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/integrations/white-hacker/v1/')) return next();
+      res.status(404).end();
+    });
+  }
+  const emailMind = startupMode === 'development'
+    ? openInvestigationMind(path.join(DATA_DIR, 'emailosint.sqlite'))
+    : undefined;
+  if (emailMind) {
+    app.use('/api/emailosint', emailOsintRouter({ mind: emailMind, track, workstationAccount: scopeAccountId }));
+  }
+  if (startupMode === 'development') {
+    app.use('/api/shadowtools', shadowToolsRouter({ track, workstationAccount: scopeAccountId }));
+  }
   app.use(express.json({
     limit: '10mb',
     verify: (req, _res, buffer) => {
@@ -329,7 +358,7 @@ async function startServer() {
 
   app.get(
     '/api/integrations/white-hacker/v1/auth/verify',
-    requireServiceAuth('service:verify'),
+    requireHeart('service:verify'),
     (req: AuthenticatedServiceRequest, res) => {
       res.json({
         authenticated: true,
@@ -367,10 +396,10 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/read',
-    requireServiceAuth('learning:read'),
+    requireHeart('learning:read'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
-      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body)));
+      await respondLearning(res, () => loadLearningSnapshot(serviceDeviceCredential(body, req)));
     })
   );
 
@@ -389,11 +418,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/devices/revoke',
-    requireServiceAuth('devices:manage'),
+    requireHeart('devices:manage'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, async () => {
-        await revokeDevice(serviceDeviceCredential(body), stringField(body, 'targetDeviceId'));
+        await revokeDevice(serviceDeviceCredential(body, req), stringField(body, 'targetDeviceId'));
         return { revoked: true };
       });
     })
@@ -401,11 +430,11 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/lesson',
-    requireServiceAuth('learning:write'),
+    requireHeart('learning:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => createLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         createLearningInput(body, 'lesson'),
       ), 201);
     })
@@ -413,23 +442,35 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/observations',
-    requireServiceAuth('observations:write'),
+    requireHeart('observations:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => createLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         createLearningInput(body, 'observation'),
       ), 201);
     })
   );
 
   app.post(
+    '/api/integrations/white-hacker/v1/learning/records/instruction',
+    requireHeart('learning:write'),
+    track(async (req: AuthenticatedServiceRequest, res) => {
+      const body = servicePayload(req);
+      await respondLearning(res, () => createLearningRecord(
+        serviceDeviceCredential(body, req),
+        createLearningInput(body, 'instruction'),
+      ), 201);
+    })
+  );
+
+  app.post(
     '/api/integrations/white-hacker/v1/learning/feedback',
-    requireServiceAuth('feedback:write'),
+    requireHeart('feedback:write'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       await respondLearning(res, () => submitFeedback({
-        credential: serviceDeviceCredential(body),
+        credential: serviceDeviceCredential(body, req),
         category: body.category as 'helpful' | 'incorrect' | 'incomplete',
         note: stringField(body, 'note'),
         ...(typeof body.correction === 'object' && body.correction !== null && !Array.isArray(body.correction)
@@ -441,7 +482,7 @@ async function startServer() {
 
   app.post(
     '/api/integrations/white-hacker/v1/learning/records/:recordId/review',
-    requireServiceAuth('learning:review'),
+    requireHeart('learning:review'),
     track(async (req: AuthenticatedServiceRequest, res) => {
       const body = servicePayload(req);
       if (body.decision !== 'approve' && body.decision !== 'reject') {
@@ -449,44 +490,31 @@ async function startServer() {
         return;
       }
       await respondLearning(res, () => reviewLearningRecord(
-        serviceDeviceCredential(body),
+        serviceDeviceCredential(body, req),
         req.params.recordId || stringField(body, 'recordId'),
         body.decision as 'approve' | 'reject',
       ));
     })
   );
 
-  registerWhiteHackerBrainRoute(app, { track });
-
   app.post(
-    '/api/settings/service-integrations/white-hacker/keys',
-    requireAuth(['admin']),
-    (req: AuthenticatedRequest, res) => {
-      try {
-        const result = provisionWhiteHackerKey({
-          keyId: req.body?.keyId,
-          publicKeyPem: req.body?.publicKeyPem,
-          expiresAt: req.body?.expiresAt,
-          actor: req.operator!,
-        });
-        if (result.ok === false) {
-          const status = result.reason === 'invalid' ? 400 : 409;
-          res.status(status).json({
-            error: result.reason === 'invalid'
-              ? 'A valid Ed25519 public key, key ID, and future expiration are required.'
-              : 'The service identity or key ID cannot be provisioned.',
-          });
-          return;
-        }
-        res.status(201).json({
-          service: { id: result.service.id, status: result.service.status, permissions: result.service.permissions },
-          key: result.key,
-        });
-      } catch {
-        res.status(503).json({ error: 'Service credential storage is unavailable.' });
-      }
-    }
+    '/api/integrations/white-hacker/v1/learning/records/:recordId/delete',
+    requireHeart('learning:delete'),
+    track(async (req: AuthenticatedServiceRequest, res) => {
+      const body = servicePayload(req);
+      await respondLearning(res, async () => {
+        await deleteLearningRecord(serviceDeviceCredential(body, req), req.params.recordId);
+        return { deleted: true };
+      });
+    })
   );
+
+  registerEngineCapabilities(app, track);
+  registerCommandCentre(app, track, withAccountTransaction);
+  registerWhiteHackerBrainRoute(app, { track });
+  registerOwnerApprovals(app, track);
+  app.post('/api/integrations/white-hacker/v1/owner/session/revocations',
+    requireServiceAuth('owner:session:revoke'), receiveRevocation);
 
   app.delete(
     '/api/settings/service-integrations/white-hacker/keys/:keyId',
@@ -954,7 +982,7 @@ async function startServer() {
       }
       const memory = createMindMemory({
         ownerOperatorId: req.operator!.id,
-        ownerAccountId: req.operator!.id === 'env-admin' ? undefined : scopeAccountId,
+        ownerAccountId: scopeAccountId,
         input: { title, content, category, sourceName, confidence },
       });
       res.status(201).json({ memory });
@@ -970,7 +998,7 @@ async function startServer() {
         res.status(400).json({ error: 'Decision must be approve or reject.' });
         return;
       }
-      const memory = reviewMindMemory(req.params.id, req.operator!.id, { decision });
+      const memory = reviewMindMemoryAsAdmin(req.params.id, req.operator!.id, { decision });
       if (!memory) {
         res.status(404).json({ error: 'Memory not found or not in proposed state.' });
         return;
@@ -983,7 +1011,7 @@ async function startServer() {
 
   app.delete('/api/mind/memory/:id', requireAuth(['admin']), (req: AuthenticatedRequest, res) => {
     try {
-      const memory = revokeMindMemory(req.params.id, req.operator!.id);
+      const memory = revokeMindMemoryAsAdmin(req.params.id, req.operator!.id);
       if (!memory) {
         res.status(404).json({ error: 'Memory not found.' });
         return;
@@ -1072,7 +1100,9 @@ async function startServer() {
     const owner = { ownerOperatorId: req.operator!.id, ownerAccountId: scopeAccountId };
     const assertWorkstationAccess = () => {
       const current = new Set(workstationBrainEvidence(loadState(), req.operator!.id, scopeAccountId).map((item) => item.id));
-      if (req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
+      const currentMemories = new Set(getApprovedMindMemories(req.operator!.id, 10).map(m => m.id));
+      if (learningContext.some(m => !currentMemories.has(m.recordId)) ||
+          req.aborted || res.destroyed || !stillAuthorized() || contextEvidenceIds.some((id: string) => !current.has(id))) {
         throw Object.assign(new Error('Brain access or evidence is no longer authorized.'), { status: 403 });
       }
     };
@@ -1080,18 +1110,20 @@ async function startServer() {
     // Retrieve approved MIND memories as untrusted context for inference.
     let learningContext: ApprovedKnowledge[] = [];
     try {
-      learningContext = getApprovedMindMemories(req.operator!.id, 10).map((m) => ({
-        recordId: m.id,
-        title: m.title,
-        content: m.content,
-        sourceName: m.sourceName,
-        sourceSha256: m.sourceSha256,
-        confidence: m.confidence,
-        version: m.version,
-      }));
+      learningContext = getApprovedMindMemories(req.operator!.id, 10).map(mindMemoryToApprovedKnowledge);
     } catch {
       // Retrieval failure must not crash inference; proceed without learning context.
       learningContext = [];
+    }
+
+    if (req.body?.shareMindMemoryWithCloud === true && learningContext.length > 0) {
+      appendAuditLog({
+        actor: req.operator!.username,
+        role: req.operator!.role,
+        action: 'mind:memory:cloud-egress-consent',
+        outcome: 'success',
+        detail: 'Request-scoped consent for cloud egress of ' + learningContext.length + ' approved MIND memory item(s); content is sent only if this request selects a cloud provider.',
+      });
     }
 
     const userMsg: BrainMessage = {
@@ -1118,6 +1150,7 @@ async function startServer() {
         workstationAccountId: scopeAccountId,
         assertWorkstationAccess,
         learningContext,
+        allowCloudMemoryContext: req.body?.shareMindMemoryWithCloud === true,
       });
     } catch (error) {
       if (req.body?.preferredProvider !== 'altare') throw error;
@@ -1604,6 +1637,8 @@ async function startServer() {
     if (draining) return;
     draining = true;
     probes.stop();
+    const started = performance.now();
+    console.log(JSON.stringify({ event: 'shutdown_started', mode: startupMode }));
     const applicationDrained = applicationWork.drain();
     beginNeonDrain();
     const deadline = setTimeout(() => {
@@ -1621,6 +1656,11 @@ async function startServer() {
       const failed = results.some((result) => result.status === 'rejected');
       let code = failed || process.exitCode ? 1 : 0;
       try {
+        emailMind?.close();
+      } catch {
+        code = 1;
+      }
+      try {
         await closeNeonPool();
       } catch {
         code = 1;
@@ -1628,6 +1668,7 @@ async function startServer() {
       clearTimeout(deadline);
       if (!releaseOwnedLock()) code = 1;
       if (code) console.error('SHADOWCORE shutdown cleanup failed.');
+      console.log(JSON.stringify({ event: 'shutdown_complete', code, elapsedMs: Math.round(performance.now() - started) }));
       process.exit(code);
     })();
   }
@@ -1642,7 +1683,7 @@ async function startServer() {
   httpServer.listen(port, host, () => {
     if (draining) return;
     probes.ready();
-    console.log('SHADOWCORE HTTP listener ready.');
+    console.log(JSON.stringify({ event: 'listener_ready', mode: startupMode, message: 'SHADOWCORE HTTP listener ready.' }));
   });
 }
 

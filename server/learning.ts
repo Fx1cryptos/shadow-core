@@ -1,20 +1,36 @@
+import { configuredOwner } from './ownerPolicy.ts';
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { NeonStoreUnavailableError, withAccountTransaction } from './neonStore.ts';
+
+export const approvedLineage = `WITH RECURSIVE approved_lineage AS (
+      SELECT record_id, supersedes_id, kind = 'instruction' AS is_instruction
+        FROM fx1_learning_records
+       WHERE account_id = $1 AND status = 'approved' AND supersedes_id IS NULL
+      UNION ALL
+      SELECT child.record_id, child.supersedes_id, parent.is_instruction OR child.kind = 'instruction'
+        FROM fx1_learning_records child
+        JOIN approved_lineage parent ON child.supersedes_id = parent.record_id
+       WHERE child.account_id = $1 AND child.status = 'approved'
+    ), superseded AS (
+      SELECT DISTINCT supersedes_id AS record_id
+        FROM approved_lineage
+       WHERE supersedes_id IS NOT NULL
+    ) `;
 
 const DEVICE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_LEARNING_CONTENT = 32_000;
 
-export type LearningKind = 'lesson' | 'correction' | 'observation';
+export type LearningKind = 'lesson' | 'correction' | 'observation' | 'instruction';
 export type LearningStatus = 'proposed' | 'approved' | 'rejected';
 
 export class LearningRequestError extends Error {
-  readonly status: 400 | 401 | 404 | 409 | 413;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413;
 
   constructor(
     message: string,
-    status: 400 | 401 | 404 | 409 | 413,
+    status: 400 | 401 | 403 | 404 | 409 | 413,
   ) {
     super(message);
     this.name = 'LearningRequestError';
@@ -23,6 +39,7 @@ export class LearningRequestError extends Error {
 }
 
 export interface DeviceCredential {
+  recheck?: () => void;
   accountId: string;
   deviceId: string;
   deviceToken: string;
@@ -49,6 +66,8 @@ export interface LearningRecord {
   reviewedByDeviceId: string | null;
   createdAt: string;
   updatedAt: string;
+  category: string;
+  deletedAt: string | null;
 }
 
 export interface RegisteredDevice {
@@ -67,6 +86,8 @@ export interface ApprovedKnowledge {
   sourceSha256: string;
   confidence: number;
   version: number;
+  kind?: LearningKind;
+  category?: string;
 }
 
 // Device authentication establishes no operator ownership. Only constant
@@ -85,6 +106,7 @@ export interface CreateLearningInput {
   content: string;
   sourceName: string;
   uploaded?: boolean;
+  category?: string;
   confidence: number;
   supersedesId?: string;
 }
@@ -97,8 +119,8 @@ export interface BrainInteractionInput {
   requestId?: string;
 }
 
-function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value);
 }
 
 function requiredText(value: unknown, label: string, maximum: number): string {
@@ -111,7 +133,7 @@ function requiredText(value: unknown, label: string, maximum: number): string {
 }
 
 function requireDeviceCredential(credential: DeviceCredential): void {
-  if (!isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
+  if (typeof credential.deviceToken !== 'string' || !isUuid(credential.deviceId) || !DEVICE_TOKEN_PATTERN.test(credential.deviceToken)) {
     throw new LearningRequestError('A registered device credential is required.', 401);
   }
 }
@@ -120,23 +142,31 @@ function tokenHash(token: string): string {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
-async function authenticateDevice(
+export async function authenticateDevice(
   client: PoolClient,
   credential: DeviceCredential,
 ): Promise<void> {
+  credential.recheck?.();
   requireDeviceCredential(credential);
   const result = await client.query(
     `UPDATE fx1_devices
        SET last_seen_at = now()
      WHERE account_id = $1 AND device_id = $2
        AND credential_hash = $3 AND revoked_at IS NULL
+       AND ((to_jsonb(fx1_devices)->>'enrollment_expires_at')::timestamptz IS NULL
+            OR (to_jsonb(fx1_devices)->>'enrollment_expires_at')::timestamptz > clock_timestamp())
+       AND EXISTS (
+         SELECT 1 FROM fx1_accounts a WHERE a.account_id = $1
+           AND (to_jsonb(a)->>'heart_owner_id' IS NULL OR to_jsonb(a)->>'heart_owner_id' = $4)
+       )
      RETURNING device_id`,
-    [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken)],
+    [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken), configuredOwner(credential.accountId)],
   );
+  credential.recheck?.();
   if (!result.rowCount) throw new LearningRequestError('Registered device is invalid or revoked.', 401);
 }
 
-function appendEvent(
+export function appendEvent(
   client: PoolClient,
   accountId: string,
   deviceId: string | null,
@@ -169,7 +199,16 @@ function mapRecord(row: Record<string, unknown>): LearningRecord {
     reviewedByDeviceId: row.reviewed_by_device_id ? String(row.reviewed_by_device_id) : null,
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
+    category: String(row.category ?? 'general'),
+    deletedAt: row.deleted_at ? new Date(String(row.deleted_at)).toISOString() : null,
   };
+}
+
+function rejectSensitive(...fields: string[]) {
+  const sensitive = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:password|api[_-]?key|deviceToken|access_token)\s*["']?\s*[:=]|\bsk-[\w-]{16,}|file:\/\/|(?:\/home\/|\/Users\/|[a-z]:\\Users\\)/i;
+  if (fields.some(text => sensitive.test(text))) {
+    throw new LearningRequestError('Sensitive learning material is not accepted.', 400);
+  }
 }
 
 function validateCreateInput(input: CreateLearningInput): {
@@ -180,8 +219,9 @@ function validateCreateInput(input: CreateLearningInput): {
   sourceType: string;
   confidence: number;
   supersedesId: string | null;
+  category: string;
 } {
-  if (!['lesson', 'correction', 'observation'].includes(input.kind)) {
+  if (!['lesson', 'correction', 'observation', 'instruction'].includes(input.kind)) {
     throw new LearningRequestError('Unsupported learning record type.', 400);
   }
   if (typeof input.confidence !== 'number' || !Number.isFinite(input.confidence) ||
@@ -189,6 +229,9 @@ function validateCreateInput(input: CreateLearningInput): {
     throw new LearningRequestError('Confidence must be a number from 0 to 1.', 400);
   }
   const content = requiredText(input.content, 'Content', MAX_LEARNING_CONTENT);
+  const title = requiredText(input.title, 'Title', 160);
+  const sourceName = requiredText(input.sourceName, 'Source name', 255);
+  rejectSensitive(content, title, sourceName);
   const supersedesId = input.supersedesId ? requiredText(input.supersedesId, 'Version reference', 36) : null;
   if (supersedesId && !isUuid(supersedesId)) {
     throw new LearningRequestError('Version reference is invalid.', 400);
@@ -198,14 +241,20 @@ function validateCreateInput(input: CreateLearningInput): {
   }
   const sourceType = input.kind === 'lesson'
     ? input.uploaded ? 'uploaded_text' : 'owner_lesson'
-    : input.kind === 'correction' ? 'answer_correction' : 'manual_observation';
+    : input.kind === 'correction' ? 'answer_correction'
+      : input.kind === 'instruction' ? 'owner_instruction' : 'manual_observation';
+  const category = input.category?.trim().toLowerCase() ?? 'general';
+  if (!/^[a-z0-9][a-z0-9 _-]{0,39}$/.test(category)) {
+    throw new LearningRequestError('Category must use 1 to 40 letters, numbers, spaces, underscores, or hyphens.', 400);
+  }
   return {
     kind: input.kind,
-    title: requiredText(input.title, 'Title', 160),
+    title,
     content,
-    sourceName: requiredText(input.sourceName, 'Source name', 255),
+    sourceName,
     sourceType,
     confidence: input.confidence,
+    category,
     supersedesId,
   };
 }
@@ -216,27 +265,51 @@ async function insertLearningRecord(
   input: ReturnType<typeof validateCreateInput>,
 ): Promise<LearningRecord> {
   let version = 1;
+  let kind = input.kind;
+  let sourceType = input.sourceType;
   if (input.supersedesId) {
     version = await nextLearningVersion(client, credential.accountId, input.supersedesId);
+    // A correction is the transport type for every revision, but it must not
+    // erase the semantic purpose of an instruction in its approved ancestry.
+    const purpose = await client.query(
+      `WITH RECURSIVE ancestors AS (
+         SELECT record_id, supersedes_id, kind
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND record_id = $2 AND status = 'approved'
+         UNION
+         SELECT parent.record_id, parent.supersedes_id, parent.kind
+           FROM fx1_learning_records parent
+           JOIN ancestors child ON child.supersedes_id = parent.record_id
+          WHERE parent.account_id = $1 AND parent.status = 'approved'
+       )
+       SELECT EXISTS (SELECT 1 FROM ancestors WHERE kind = 'instruction') AS persistent_instruction`,
+      [credential.accountId, input.supersedesId],
+    );
+    if (purpose.rows[0]?.persistent_instruction === true) {
+      kind = 'instruction';
+      sourceType = 'owner_instruction';
+    }
   }
 
   const recordId = crypto.randomUUID();
   const sourceSha256 = crypto.createHash('sha256').update(input.content, 'utf8').digest('hex');
+  const hasCategory = input.category !== 'general';
   const result = await client.query(
     `INSERT INTO fx1_learning_records
        (account_id, record_id, kind, status, title, content, source_type, source_name,
-        source_sha256, confidence, version, supersedes_id, created_by_device_id)
-     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        source_sha256, confidence, version, supersedes_id, created_by_device_id${hasCategory ? ', category' : ''})
+     VALUES ($1, $2, $3, 'proposed', $4, $5, $6, $7, $8, $9, $10, $11, $12${hasCategory ? ', $13' : ''})
      RETURNING *`,
     [
-      credential.accountId, recordId, input.kind, input.title, input.content,
-      input.sourceType, input.sourceName, sourceSha256, input.confidence,
+      credential.accountId, recordId, kind, input.title, input.content,
+      sourceType, input.sourceName, sourceSha256, input.confidence,
       version, input.supersedesId, credential.deviceId,
+      ...(hasCategory ? [input.category] : []),
     ],
   );
   await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.proposed', {
-    kind: input.kind,
-    sourceType: input.sourceType,
+    kind,
+    sourceType,
     confidence: input.confidence,
     version,
   }, recordId);
@@ -259,15 +332,28 @@ export async function nextLearningVersion(
   if (!previous.rowCount || previous.rows[0].status !== 'approved') {
     throw new LearningRequestError('Only existing approved knowledge can be revised.', 409);
   }
+  // Ignore deleted proposals when checking for an existing correction, but
+  // follow approved descendants through tombstones to prevent stale branching.
   const existingRevision = await client.query(
-    `SELECT 1
-       FROM fx1_learning_records
-      WHERE account_id = $1 AND supersedes_id = $2
+    `WITH RECURSIVE descendants AS (
+       SELECT record_id, supersedes_id, status,
+              to_jsonb(fx1_learning_records)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records
+        WHERE account_id = $1 AND supersedes_id = $2
+       UNION
+       SELECT child.record_id, child.supersedes_id, child.status,
+              to_jsonb(child)->>'deleted_at' AS deleted_at
+         FROM fx1_learning_records child
+         JOIN descendants parent ON child.supersedes_id = parent.record_id
+        WHERE child.account_id = $1
+     )
+     SELECT 1 FROM descendants
+      WHERE deleted_at IS NULL AND status IN ('proposed', 'approved')
       LIMIT 1`,
     [accountId, supersedesId],
   );
   if (existingRevision.rowCount) {
-    throw new LearningRequestError('This approved version already has a proposed or saved correction.', 409);
+    throw new LearningRequestError('This approved version already has a proposed or active approved correction.', 409);
   }
   return Number(previous.rows[0].version) + 1;
 }
@@ -289,17 +375,21 @@ export async function revokeDevice(
     await appendEvent(client, credential.accountId, credential.deviceId, 'device.revoked', {
       targetDeviceId,
     });
+    credential.recheck?.();
   });
 }
 
 export async function createLearningRecord(
   credential: DeviceCredential,
   input: CreateLearningInput,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
 ): Promise<LearningRecord> {
   const validated = validateCreateInput(input);
-  return withAccountTransaction(credential.accountId, async (client) => {
+  return runTransaction(credential.accountId, async (client) => {
     await authenticateDevice(client, credential);
-    return insertLearningRecord(client, credential, validated);
+    const record = await insertLearningRecord(client, credential, validated);
+    credential.recheck?.();
+    return record;
   });
 }
 
@@ -335,6 +425,7 @@ export async function reviewLearningRecord(
       decision === 'approve' ? 'knowledge.approved' : 'knowledge.rejected', {
       version: record.version,
     }, recordId);
+    credential.recheck?.();
     return record;
   });
 }
@@ -349,6 +440,7 @@ export async function submitFeedback(params: {
     throw new LearningRequestError('Feedback category is invalid.', 400);
   }
   const note = requiredText(params.note, 'Feedback', 4_000);
+  rejectSensitive(note);
   if (params.correction && !['incorrect', 'incomplete'].includes(params.category)) {
     throw new LearningRequestError('A correction requires incorrect or incomplete feedback.', 400);
   }
@@ -372,6 +464,7 @@ export async function submitFeedback(params: {
       category: params.category,
       hasCorrection: Boolean(correction),
     }, correction?.recordId || null);
+    params.credential.recheck?.();
     return { feedbackId, correction };
   });
 }
@@ -402,36 +495,89 @@ export async function loadApprovedKnowledge(
     const deletionGuard = schema.rows[0]?.tombstones === false
       ? "(to_jsonb(fx1_learning_records)->>'deleted_at') IS NULL"
       : 'deleted_at IS NULL';
-    const result = await client.query(
-      `SELECT record_id, title, content, source_name, source_sha256, confidence, version
-         FROM fx1_learning_records
-        WHERE account_id = $1 AND status = 'approved'
-          AND ${deletionGuard}
-          AND NOT EXISTS (
-            SELECT 1 FROM fx1_learning_records revision
-             WHERE revision.account_id = $1 AND revision.supersedes_id = fx1_learning_records.record_id
-               AND revision.status = 'approved'
-          )
-        ORDER BY updated_at DESC LIMIT 20`,
+    // Follow approved ancestry through deleted tombstones. A deleted middle
+    // revision must never make an older approved predecessor reappear.
+    const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version,
+              COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category, updated_at`;
+    const retrieval = await client.query(
+      `${approvedLineage}
+       , instructions AS (
+         SELECT ${selectColumns}, 'instruction'::text AS kind, 'instruction'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND record_id IN (SELECT record_id FROM approved_lineage WHERE is_instruction)
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC, record_id LIMIT 10
+       ), reference_items AS (
+         SELECT ${selectColumns}, kind, 'reference'::text AS retrieval_bucket
+           FROM fx1_learning_records
+          WHERE account_id = $1 AND status = 'approved'
+            AND record_id IN (SELECT record_id FROM approved_lineage WHERE NOT is_instruction)
+            AND ${deletionGuard}
+            AND NOT EXISTS (SELECT 1 FROM superseded WHERE superseded.record_id = fx1_learning_records.record_id)
+          ORDER BY updated_at DESC, record_id LIMIT 20
+       )
+       SELECT * FROM instructions
+       UNION ALL
+       SELECT * FROM reference_items
+       ORDER BY retrieval_bucket, updated_at DESC, record_id`,
       [credential.accountId],
     );
-    let remaining = 16_000;
-    const items: ApprovedKnowledge[] = [];
-    for (const row of result.rows) {
-      if (remaining <= 0) break;
-      const content = String(row.content).slice(0, remaining);
-      remaining -= content.length;
-      items.push({
-        recordId: String(row.record_id),
-        title: String(row.title),
-        content,
-        sourceName: String(row.source_name),
-        sourceSha256: String(row.source_sha256).trim(),
-        confidence: Number(row.confidence),
-        version: Number(row.version),
-      });
-    }
+    const mapRows = (rows: Array<Record<string, unknown>>, limit: number): ApprovedKnowledge[] => {
+      let remaining = limit;
+      const items: ApprovedKnowledge[] = [];
+      for (const row of rows) {
+        if (remaining <= 0) break;
+        const content = String(row.content).slice(0, remaining);
+        remaining -= content.length;
+        items.push({
+          recordId: String(row.record_id),
+          title: String(row.title),
+          content,
+          sourceName: String(row.source_name),
+          sourceSha256: String(row.source_sha256).trim(),
+          confidence: Number(row.confidence),
+          version: Number(row.version),
+          kind: row.kind as LearningKind,
+          category: String(row.category ?? 'general'),
+        });
+      }
+      return items;
+    };
+    // Owner instructions have their own bounded retrieval budget and cannot be
+    // displaced by reference notes filling the reference window.
+    const items = [
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'instruction'), 8_000),
+      ...mapRows(retrieval.rows.filter((row) => row.retrieval_bucket === 'reference'), 16_000),
+    ];
+    credential.recheck?.();
     return items;
+  });
+}
+
+export async function deleteLearningRecord(
+  credential: DeviceCredential,
+  recordId: string,
+  runTransaction: AccountTransactionRunner = withAccountTransaction,
+): Promise<void> {
+  if (!isUuid(recordId)) throw new LearningRequestError('Knowledge record identifier is invalid.', 400);
+  await runTransaction(credential.accountId, async (client) => {
+    await authenticateDevice(client, credential);
+    const result = await client.query(
+      `UPDATE fx1_learning_records
+          SET title = '[deleted]', content = '[deleted]', source_name = '[deleted]',
+              deleted_at = now(), updated_at = now()
+        WHERE account_id = $1 AND record_id = $2 AND deleted_at IS NULL
+        RETURNING source_sha256`,
+      [credential.accountId, recordId],
+    );
+    if (!result.rowCount) throw new LearningRequestError('Knowledge record was not found or is already deleted.', 404);
+    await appendEvent(client, credential.accountId, credential.deviceId, 'knowledge.deleted', {
+      recordId,
+      sourceSha256: String(result.rows[0].source_sha256).trim(),
+    }, recordId);
+    credential.recheck?.();
   });
 }
 
@@ -459,6 +605,7 @@ export async function saveBrainInteraction(
       model,
       promptSha256: crypto.createHash('sha256').update(prompt, 'utf8').digest('hex'),
     });
+    credential.recheck?.();
     return interactionId;
   });
 }

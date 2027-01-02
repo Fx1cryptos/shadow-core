@@ -127,6 +127,13 @@ export const REQUIRED_OBJECTS: readonly RequiredObject[] = [
   { version: '002_memory_governance', kind: 'column', table: 'fx1_learning_records', name: 'deleted_at' },
   { version: '002_memory_governance', kind: 'constraint', table: 'fx1_learning_records', name: 'fx1_learning_records_category_check' },
   { version: '002_memory_governance', kind: 'index', table: 'fx1_learning_records', name: 'fx1_learning_active_owner_category_idx' },
+  { version: '003_owner_devices', kind: 'column', table: 'fx1_accounts', name: 'heart_owner_id' },
+  { version: '003_owner_devices', kind: 'constraint', table: 'fx1_accounts', name: 'fx1_heart_owner_check' },
+  { version: '003_owner_devices', kind: 'column', table: 'fx1_devices', name: 'platform' },
+  { version: '003_owner_devices', kind: 'column', table: 'fx1_devices', name: 'enrollment_expires_at' },
+  { version: '003_owner_devices', kind: 'constraint', table: 'fx1_devices', name: 'fx1_device_platform_check' },
+  { version: '003_owner_devices', kind: 'index', table: 'fx1_devices', name: 'fx1_device_activity_idx' },
+  { version: '003_owner_devices', kind: 'index', table: 'fx1_learning_events', name: 'fx1_heart_event_idx' },
 ];
 
 function finding(code: string, message: string, severity: MigrationFinding['severity'] = 'blocking'): MigrationFinding {

@@ -91,8 +91,8 @@ export const HeartBreathingPanel: React.FC<HeartBreathingPanelProps> = ({
             {idbSupported ? 'Deterministic + IndexedDB' : 'Memory Only'}
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            {health?.providers.find((p) => p.id === 'ollama' && p.reachable)
-              ? 'Local Ollama LLM reachable'
+            {health?.providers.find((p) => p.kind === 'local' && p.reachable)
+              ? 'Local model endpoint reachable'
               : 'Deterministic rule engine active'}
           </div>
         </div>
