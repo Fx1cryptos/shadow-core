@@ -8,7 +8,29 @@ import { accountOwner, device, revoked, session, validProfile, validScopes, work
 import { activeKey } from './ownerHeart.ts';
 import { withAccountTransaction } from './neonStore.ts';
 import { registerDeviceCapabilities } from './deviceCapabilities.ts';
+import type { PoolClient } from 'pg';
 import type { AccountTransactionRunner } from './learning.ts';
+
+// Only invoked after independent admin mapping and device signature checks.
+// Schema 001/002 retain their existing enrollment path until 003 is installed.
+export async function bindEnrollment(client: PoolClient, accountId: string, ownerId: string,
+  enrollment: Pick<Challenge, 'deviceId' | 'profile' | 'expiresAt'>) {
+  if (!accountOwner(accountId, ownerId)) throw new Error('Owner mapping unavailable');
+  const account = await client.query(
+    "SELECT to_jsonb(a) ? 'heart_owner_id' AS upgraded FROM fx1_accounts a WHERE account_id=$1 FOR UPDATE",
+    [accountId]);
+  if (!account.rows.length) throw new Error('Account unavailable');
+  if (account.rows[0].upgraded === false) return;
+  const binding = await client.query(
+    `UPDATE fx1_accounts SET heart_owner_id=$2
+      WHERE account_id=$1 AND (heart_owner_id IS NULL OR heart_owner_id=$2)`, [accountId, ownerId]);
+  if (binding.rowCount !== 1) throw new Error('Owner mismatch');
+  const result = await client.query(
+    `UPDATE fx1_devices SET platform=$3, enrollment_expires_at=$4
+      WHERE account_id=$1 AND device_id=$2 AND revoked_at IS NULL AND enrollment_expires_at IS NULL`,
+    [accountId, enrollment.deviceId, enrollment.profile?.platform ?? null, new Date(enrollment.expiresAt)]);
+  if (result.rowCount !== 1) throw new Error('Enrollment unavailable');
+}
 
 function audit(req: AuthenticatedRequest, allowed: boolean,
   write: (entry: Parameters<typeof appendAuditLog>[0]) => void = appendAuditLog) {
@@ -91,6 +113,7 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
             }
             await client.query(`INSERT INTO fx1_devices (account_id, device_id, label, credential_hash)
               VALUES ($1, $2, 'WHITE HACKER', $3)`, [accountId, c.deviceId, tokenHash]);
+            await bindEnrollment(client, accountId, ownerId, c);
           });
           updateStateWithAudit((draft, write) => {
             const devices = draft.serviceIntegrations[0].heart!.devices;

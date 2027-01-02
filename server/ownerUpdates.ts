@@ -38,6 +38,10 @@ export async function dailySummary(client: PoolClient, account: string) {
        SELECT finish - interval '24 hours' AS start, finish FROM bounds
      )
      SELECT start, finish,
+       (SELECT max(created_at) FROM fx1_learning_events
+        WHERE account_id=$1 AND action='heart.beat' AND created_at >= start AND created_at < finish) AS last_heartbeat_request,
+       (SELECT count(*)::int FROM fx1_learning_events
+        WHERE account_id=$1 AND action='reply.authorized' AND created_at >= start AND created_at < finish) AS replies_authorized,
        ARRAY(SELECT DISTINCT 'daily-review:' || to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
         FROM fx1_brain_interactions i
         WHERE i.account_id=$1 AND i.created_at >= finish - interval '168 hours' AND i.created_at < finish

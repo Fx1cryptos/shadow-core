@@ -16,6 +16,10 @@ export function recordHeartbeatBeat(): void {
   lastHeartbeatAt = new Date().toISOString();
 }
 
+export function supervisorSnapshot() {
+  return { supervisorRunning, lastHeartbeatAt: heartbeatCount ? lastHeartbeatAt : null };
+}
+
 export function setSupervisorStatus(running: boolean): void {
   supervisorRunning = running;
 }

@@ -1,3 +1,6 @@
+import { runtimeIsolation } from './neonStore.ts';
+import { bindEnrollment } from './ownerApproval.ts';
+import { appendEvent, authenticateDevice } from './learning.ts';
 import { dailySummary } from './ownerUpdates.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -177,6 +180,49 @@ test('learning policies isolate two disposable accounts under a separate runtime
       const snapshot = await loadLearningSnapshot(credential, run);
       assert.deepEqual(snapshot, { records: [], feedback: [], events: [], devices: [], interactions: [] });
       assert.doesNotMatch(JSON.stringify(snapshot), /private-operator-/);
+    }
+    // Upgrade a populated 002 schema without assigning any legacy device an owner.
+    await client.query('RESET ROLE');
+    await client.query(await readFile(new URL('./migrations/003_owner_devices.sql', import.meta.url), 'utf8'));
+    const db = client as unknown as PoolClient;
+    const admin = await client.query('SELECT rolsuper OR rolbypassrls AS bypass FROM pg_roles WHERE rolname=current_user');
+    if (admin.rows[0].bypass) assert.equal(await runtimeIsolation(db, schema), 'unavailable');
+    await client.query(`SET LOCAL ROLE ${role}`);
+    await setAccount(a);
+    assert.equal(await runtimeIsolation(db, schema), 'available');
+    assert.equal(await runtimeIsolation(db, schema + '_missing'), 'schema_missing');
+    assert.equal((await client.query('SELECT heart_owner_id FROM fx1_accounts')).rows[0].heart_owner_id, null);
+    assert.equal((await client.query('SELECT * FROM fx1_brain_interactions')).rowCount, 2);
+    await authenticateDevice(db, credentials[0]);
+    const old = process.env.FX1_HEART_ACCOUNT_OWNERS;
+    try {
+      const enrollment = { deviceId, expiresAt: Date.now() + 60000,
+        profile: { platform: 'iphone' as const, declared: [] } };
+      process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [a]: 'owner-a' });
+      await assert.rejects(bindEnrollment(db, a, 'admin', enrollment), /mapping/);
+      await bindEnrollment(db, a, 'owner-a', enrollment);
+      await authenticateDevice(db, credentials[0]);
+      assert.equal((await client.query('SELECT platform FROM fx1_devices WHERE device_id=$1', [deviceId])).rows[0].platform, 'iphone');
+      await appendEvent(db, a, deviceId, 'heart.beat', { supervisorRunning: true });
+      await appendEvent(db, a, deviceId, 'reply.authorized');
+      await client.query("UPDATE fx1_learning_events SET created_at=now()-interval '24 hours' WHERE action IN ('heart.beat','reply.authorized')");
+      const summary = await dailySummary(db, a);
+      assert.ok(summary.last_heartbeat_request);
+      assert.equal(summary.replies_authorized, 1);
+      await setAccount(b);
+      assert.equal((await dailySummary(db, a)).last_heartbeat_request, null);
+      await setAccount(a);
+      process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [a]: 'different' });
+      await assert.rejects(bindEnrollment(db, a, 'different', { ...enrollment, deviceId: secondDevice }), /mismatch/);
+      await assert.rejects(authenticateDevice(db, credentials[0]), LearningRequestError);
+      process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [a]: 'owner-a' });
+      await client.query('UPDATE fx1_devices SET enrollment_expires_at=now() WHERE device_id=$1', [deviceId]);
+      await assert.rejects(authenticateDevice(db, credentials[0]), LearningRequestError);
+      await client.query('UPDATE fx1_devices SET revoked_at=now() WHERE device_id=$1', [secondDevice]);
+      await assert.rejects(authenticateDevice(db, credentials[1]), LearningRequestError);
+    } finally {
+      if (old === undefined) delete process.env.FX1_HEART_ACCOUNT_OWNERS;
+      else process.env.FX1_HEART_ACCOUNT_OWNERS = old;
     }
     await assert.rejects(loadLearningSnapshot({ ...credentials[1], accountId: b }, run),
       (error: unknown) => error instanceof LearningRequestError && error.status === 401);

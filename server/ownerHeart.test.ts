@@ -40,6 +40,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   const transaction: AccountTransactionRunner = async (id, operation) => {
     assert.equal(id, accountId);
     return operation({ query: async (sql: string, values: unknown[]) => {
+      if (sql.includes('AS upgraded')) return { rows: [{ upgraded: false }] };
       if (/fx1_devices/.test(sql)) {
         assert.equal(values[0], accountId);
         const id = String(values[1]);
@@ -47,7 +48,7 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
         if (sql.includes('INSERT INTO')) {
           assert.ok(!row);
           devices.set(id, { hash: values[2], last_seen_at: null, revoked_at: null });
-        } else if (sql.includes('SELECT')) {
+        } else if (sql.trimStart().startsWith('SELECT')) {
           return { rows: row ? [row] : [] };
         } else {
           if (!row || revoked || row.revoked_at) return { rowCount: 0 };
@@ -188,6 +189,10 @@ test('signed owner workflow: independent approval, MIND, BRAIN and durable denia
   assert.equal((await request('brain/query', body, 'learning:write')()).status, 403);
   assert.equal((await request('learning/read', body, 'learning:read')()).status, 200);
   const receiver = { accountId, deviceId, deviceToken };
+  assert.equal((await request('owner/heartbeat', receiver, 'brain:query')()).status, 403);
+  const beat = await request('owner/heartbeat', receiver, 'devices:read')();
+  assert.equal(beat.status, 200);
+  assert.deepEqual(await beat.json(), { supervisorRunning: false, lastHeartbeatAt: null });
   assert.equal((await request('owner/receive', receiver, 'learning:read')()).status, 403);
   assert.equal((await request('owner/receive', { ...receiver, deviceToken: 'x' }, 'brain:query')()).status, 401);
   assert.equal((await request('owner/daily', receiver, 'brain:query')()).status, 403);

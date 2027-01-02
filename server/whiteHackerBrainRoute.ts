@@ -7,6 +7,7 @@ import type { AIProviderId } from '../src/types/fx1.ts';
 import type { createApplicationWork } from './applicationWork.ts';
 import { queryBrain } from './brain.ts';
 import {
+  appendEvent,
   authenticateDevice,
   isNeonUnavailable,
   LearningRequestError,
@@ -15,7 +16,7 @@ import {
   type AccountTransactionRunner,
   type DeviceCredential,
 } from './learning.ts';
-import { checkInternetConnectivity } from './heart.ts';
+import { checkInternetConnectivity, supervisorSnapshot } from './heart.ts';
 import { requireServiceAuth, type AuthenticatedServiceRequest, type ServiceAuthTimingObserver } from './serviceAuth.ts';
 import { withAccountTransaction } from './neonStore.ts';
 import { appendAuditLog } from './store.ts';
@@ -93,7 +94,7 @@ export function registerWhiteHackerBrainRoute(
   const channel = createReplyChannel();
   const admit = windowLimit(12);
   const transaction = dependencies.runAccountTransaction ?? withAccountTransaction;
-  for (const type of ['receive', 'daily'] as const) {
+  for (const type of ['receive', 'daily', 'heartbeat'] as const) {
     const handler = async (req: AuthenticatedServiceRequest, res: Response) => {
       res.set('Cache-Control', 'no-store');
       const body = servicePayload(req);
@@ -115,10 +116,16 @@ export function registerWhiteHackerBrainRoute(
         const summary = await transaction(accountId, async client => {
           await authenticateDevice(client, credential);
           if (type === 'daily') return dailySummary(client, accountId);
+          if (type === 'heartbeat') {
+            const beat = supervisorSnapshot();
+            await appendEvent(client, accountId, deviceId, 'heart.beat', beat);
+            credential.recheck?.();
+            return beat;
+          }
         });
         credential.recheck?.();
         if (controller.signal.aborted) return;
-        if (type === 'daily') {
+        if (type !== 'receive') {
           res.json(summary);
           return;
         }
@@ -134,7 +141,12 @@ export function registerWhiteHackerBrainRoute(
           res.status(204).end();
           return;
         }
-        await transaction(accountId, client => authenticateDevice(client, credential));
+        await transaction(accountId, async client => {
+          await authenticateDevice(client, credential);
+          // Authorization to return the answer, not proof the client received it.
+          await appendEvent(client, accountId, deviceId, 'reply.authorized', { interactionId: reply.interactionId });
+          credential.recheck?.();
+        });
         credential.recheck?.();
         if (!controller.signal.aborted) res.json(reply);
       } catch (error) {
@@ -144,7 +156,7 @@ export function registerWhiteHackerBrainRoute(
       }
     };
     app.post('/api/integrations/white-hacker/v1/owner/' + type,
-      requireHeart(type === 'daily' ? 'learning:read' : 'brain:query'),
+      requireHeart(type === 'daily' ? 'learning:read' : type === 'heartbeat' ? 'devices:read' : 'brain:query'),
       dependencies.track ? dependencies.track(handler) : handler);
   }
 

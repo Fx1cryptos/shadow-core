@@ -79,7 +79,26 @@ Important compatibility risk: an older application version that does not underst
 
 There is no down migration. Dropping `category` or `deleted_at` would lose governance metadata. Supported rollback is restoring a verified pre-002 snapshot/PITR point to a separate branch and validating it before use.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dbf52a05efd37de2807e7bbafcb91067d2b153c230a901c6a4a1c94289bb2b15 -->
+
+## Migration 003: owner and device reconciliation
+
+Before any change, compare the verified target's public catalog, forced account policies, effective privileges and fx1_schema_migrations history with the pinned 001, 002 and 003 definitions. A successful connection to neondb alone does not establish those facts. Use the protected configuration described above for a separately reviewed staging branch. Never supply a URL or password in a command line. The runtime uses FX1_NEON_DATABASE_URL, FX1_NEON_PROJECT_ID, FX1_NEON_BRANCH_ID and FX1_NEON_API_KEY, not generic DATABASE_URL. Use a dedicated runtime role subject to RLS. A database owner is not a HEART identity. The runtime probe and account transactions reject missing tenant tables or ineffective forced RLS. The probe does not validate ledger history or policy expressions; use inspect for those.
+
+003_owner_devices adds nullable heart_owner_id to fx1_accounts, platform and enrollment_expires_at to fx1_devices, two checks and two indexes. No owner or platform is inferred for existing data. Allow for table locks and index build time. Record the approved backup/PITR point, test restoration separately, fence old writers, and obtain a fresh inspection receipt before a separately authorized staging apply. If the ledger is missing or conflicts with schema objects, stop. Never mark a migration applied solely because a column exists.
+
+- Existing unbound accounts retain the external HEART mapping, device grants and signed session requirements. After 003, the next independently authorized enrollment binds the account to that mapped owner in the same transaction as the device insert. Rotation does not transfer ownership. For legacy devices, use approved replacement enrollment. Reconcile SQL rows and the durable host's HEART state if the host write fails after SQL commits; an SQL row alone never grants access.
+- Verify Windows, iPhone and itel profiles with signed V2 challenges; check mismatched owners, expired enrollment and revoked devices are denied. Keep grants, session revocations, keys and replay protection on the durable single writer. Do not issue direct database credentials to devices.
+- POST /api/integrations/white-hacker/v1/owner/heartbeat with signed devices:read scope and the same credential body as owner/receive. It shares the daily/receive request limit. A call records a server-observed supervisor snapshot in fx1_learning_events, not a continuous device connection. The previous UTC day summary includes the latest heartbeat request and count of authorized replies. reply.authorized indicates clearance to return a response, not receipt. No new prompt, answer or token is copied to those events.
+- Conversations and proposed/approved lessons stay in the existing interaction and learning tables. Reports and review questions remain derived on demand; no duplicate report archive, scheduler or offline reply queue. Check that approved titles exclude deleted or superseded notes.
+
+Rollback: on failure before commit, roll back the transaction and inspect schema and ledger again. If committed, stop writes, preserve the current database and matching host state, restore the verified pre-change snapshot to a separate isolated branch, and compare row counts, owner mappings, device revocations, grants, events and ledger before any separately approved cutover. Reconcile subsequent writes, fence stale sessions and recheck revoked credentials. Do not remove columns, edit ledger rows or run old binaries against bound accounts: they do not enforce the new binding or expiry.
+
 ## Tests and known limitation
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Automated coverage includes target-mode rejection, wrong project/branch/parent/database/endpoint, failed control-plane verification, overprivileged roles, missing/incorrect RLS, ledger inconsistency, checksum failures, schema mismatch, read-only query shape, receipt staleness, lock contention, deadlines, sanitized errors, and migration 002 compatibility.
 
