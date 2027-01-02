@@ -63,8 +63,11 @@ test('workstation tools validate input, enforce owner consent and do not log upl
     const dashboard = await (await reports(a)).json();
     assert.equal(dashboard.sources.length, 15);
     assert.equal(dashboard.reports[0].total, 1);
-    await reports(a, 'DELETE');
+    assert.equal((await reports(b, 'POST', true, {source:'ossec'})).status, 201);
+    assert.equal((await reports(a, 'DELETE')).status, 200);
     assert.deepEqual((await (await reports(a)).json()).reports, []);
+    const otherDashboard = await (await reports(b)).json();
+    assert.deepEqual(otherDashboard.reports.map((report: {source: string}) => report.source), ['ossec']);
     assert.doesNotMatch(readFileSync(join(dir,'audit.jsonl'),'utf8'), /private-alert/);
     const uri = '/screentool/image';
     assert.equal((await request(uri)).status,401);
@@ -92,4 +95,22 @@ test('workstation tools validate input, enforce owner consent and do not log upl
     await new Promise<void>(resolve=>server.close(()=>resolve()));
     rmSync(dir,{force:true,recursive:true});
   }
+});
+
+test('idle expiry removes reports independently of reads and insertion order', async t => {
+  const { createHistory } = await import('../securityTools/service.ts');
+  const { parseSummary } = await import('../../src/lib/securitySummary.ts');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+  const history = createHistory();
+  const older = parseSummary({ source: 'snort', counts: { high: 1, medium: 0, low: 0, info: 0 } })!;
+  t.mock.timers.tick(1_000);
+  const newer = { ...older, importedAt: new Date().toISOString() };
+  history.add('b', newer);
+  history.add('a', older);
+  t.mock.timers.tick(3_599_000);
+  // Rewind before reading, so read-time filtering alone cannot pass this assertion.
+  t.mock.timers.setTime(11_000);
+  assert.deepEqual(history.list('a'), []);
+  assert.deepEqual(history.list('b'), [newer]);
+  history.clear('b');
 });

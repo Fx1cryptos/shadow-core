@@ -238,6 +238,10 @@ test('production rejects operator entry and preserves service replay protection 
       const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
       assert.equal(response.status, 404);
     }
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      const response = await fetch(fixture.url + '/api/shadowtools/security-reports', { headers: viaProxy, method });
+      assert.equal(response.status, 404);
+    }
     for (const suffix of ['instruction', '123e4567-e89b-42d3-a456-426614174001/delete']) {
       const path = '/api/integrations/white-hacker/v1/learning/records/' + suffix;
       const body = Buffer.from('{}');

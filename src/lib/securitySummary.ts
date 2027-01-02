@@ -1,5 +1,11 @@
 import catalog from '../../shadow_core/tools/catalog.json';
 
+export const REPORT_TTL_MS = 3_600_000;
+
+export function reportExpiry(report: { importedAt: string }): number {
+  return Date.parse(report.importedAt) + REPORT_TTL_MS;
+}
+
 // Rebuild from fixed fields. Never retain filenames, alert text or arbitrary labels.
 export function parseSummary(body: unknown) {
   if (!body || typeof body !== 'object' || Object.keys(body).length !== 2 ||

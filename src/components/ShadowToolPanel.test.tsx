@@ -32,3 +32,12 @@ test('summary rejects arbitrary fields, invalid totals and unknown sources befor
   assert.match(html, /3 findings/);
   assert.match(html, /Export JSON/);
 });
+
+test('dashboard drops expired or invalid reports even when they are out of order', async () => {
+  const { activeReports } = await import('./SecurityToolsPanel');
+  const report = parseSummary({ source: 'ossec', counts: { high: 1, medium: 0, low: 0, info: 0 } })!;
+  const fresh = { ...report, importedAt: new Date(1_001).toISOString() };
+  const expired = { ...report, importedAt: new Date(1_000).toISOString() };
+  assert.deepEqual(activeReports([fresh, expired, { ...report, importedAt: '' }], 3_601_000), [fresh]);
+  assert.deepEqual(activeReports([fresh], 3_601_001), []);
+});

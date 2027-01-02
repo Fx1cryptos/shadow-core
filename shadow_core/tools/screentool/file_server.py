@@ -28,7 +28,7 @@ class UploadHandler(BaseHTTPRequestHandler):
         if not self.valid_host() or self.path != "/":
             return self.send(404, failure("Not found."))
         self.send(200, b"""<!doctype html><meta charset=utf-8><title>Screen Reader</title>
-        <h1>Screen Reader</h1><input id=image type=file accept='image/png,image/jpeg,image/webp'>
+        <h1>Screen Reader</h1><label for=image>Choose screenshot</label><input id=image type=file accept='image/png,image/jpeg,image/webp'>
         <button id=read>Read image</button><pre id=result role=status></pre>
         <script>read.onclick=async()=>{if(!image.files[0])return;
         read.disabled=true; result.textContent='Reading image...';
