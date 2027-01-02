@@ -17,6 +17,17 @@ class WifiTests(unittest.TestCase):
         self.assertEqual(diagnostics(records)["channel_counts"], {6: 1})
         self.assertEqual([n["security"] for n in records], ["legacy", "open"])
 
+    def test_signal_and_legacy_variants(self):
+        records = parse(r"Lab:AA\:BB\:CC\:DD\:EE\:01:1:WPA1 WPA2:45", "linux")
+        records += parse(json.dumps([dict(bssid="AA:BB:CC:DD:EE:02", frequency=5955,
+                                          level=-58, capabilities="[RSN-PSK-CCMP][ESS]")]), "termux")
+        records += parse("SSID 1 : Test\nAuthentication : WPA2-Personal\n"
+                         "BSSID 1 : aa:bb:cc:dd:ee:03\nSignal : 101%", "windows")
+        diagnostics(records)
+        self.assertEqual([n["signal_quality"] for n in records], ["fair", "strong", "unknown"])
+        self.assertEqual(records[0]["security"], "legacy")
+        self.assertEqual(records[1]["channel"], 1)
+
     def test_capabilities(self):
         for system, env, expected in [("linux", {}, "linux"), ("linux", {"TERMUX_VERSION": "1"}, "termux"),
                                       ("win32", {}, "windows"), ("darwin", {}, "darwin")]:

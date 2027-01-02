@@ -1635,6 +1635,8 @@ async function startServer() {
     if (draining) return;
     draining = true;
     probes.stop();
+    const started = performance.now();
+    console.log(JSON.stringify({ event: 'shutdown_started', mode: startupMode }));
     const applicationDrained = applicationWork.drain();
     beginNeonDrain();
     const deadline = setTimeout(() => {
@@ -1664,6 +1666,7 @@ async function startServer() {
       clearTimeout(deadline);
       if (!releaseOwnedLock()) code = 1;
       if (code) console.error('SHADOWCORE shutdown cleanup failed.');
+      console.log(JSON.stringify({ event: 'shutdown_complete', code, elapsedMs: Math.round(performance.now() - started) }));
       process.exit(code);
     })();
   }
@@ -1678,7 +1681,7 @@ async function startServer() {
   httpServer.listen(port, host, () => {
     if (draining) return;
     probes.ready();
-    console.log('SHADOWCORE HTTP listener ready.');
+    console.log(JSON.stringify({ event: 'listener_ready', mode: startupMode, message: 'SHADOWCORE HTTP listener ready.' }));
   });
 }
 

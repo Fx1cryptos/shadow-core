@@ -33,10 +33,14 @@ test('probes report process state and drain rejects ordinary traffic', async (t)
   const url = `http://127.0.0.1:${address.port}`;
   for (const state of ['starting', 'ready', 'draining']) {
     if (state === 'ready') probes.ready();
-    if (state === 'draining') probes.stop();
+    if (state === 'draining') {
+      probes.stop();
+      probes.ready(); // A late listener callback must not reopen a draining process.
+    }
     const live = await fetch(url + '/livez');
     assert.deepEqual(await live.json(), { status: 'live' });
     const ready = await fetch(url + '/readyz');
+    assert.equal(ready.headers.get('retry-after'), state === 'ready' ? null : '5');
     assert.equal(ready.status, state === 'ready' ? 200 : 503);
     assert.deepEqual(await ready.json(), { status: state === 'ready' ? 'ready' : 'not_ready' });
     const ordinary = await fetch(url + '/ordinary');
@@ -229,7 +233,8 @@ test('production rejects operator entry and preserves service replay protection 
   for (const expected of [200, 401]) {
     const server = fixture.start(undefined, true);
     await server.ready();
-    for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query', 'emailosint/targets']) {
+    for (const path of ['auth/login', 'auth/setup', 'settings/service-integrations/white-hacker/keys', 'brain/query', 'emailosint/targets',
+      'shadowtools/wifitool/inventory', 'shadowtools/screentool/image']) {
       const response = await fetch(fixture.url + '/api/' + path, { headers: viaProxy, method: 'POST' });
       assert.equal(response.status, 404);
     }

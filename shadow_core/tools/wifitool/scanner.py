@@ -44,8 +44,8 @@ def parse(text, platform):
         records = json.loads(text)
         if not isinstance(records, list):
             raise ValueError("Expected a scan list")
-        return [row(item.get("ssid"), item.get("bssid"), frequency_channel(item.get("frequency_mhz")),
-                    item.get("capabilities"), item.get("rssi"), "dBm")
+        return [row(item.get("ssid"), item.get("bssid"), frequency_channel(item.get("frequency_mhz", item.get("frequency"))),
+                    item.get("capabilities"), item.get("rssi", item.get("level")), "dBm")
                 for item in records if isinstance(item, dict)]
     if platform == "linux":
         result = []
@@ -88,14 +88,18 @@ def diagnostics(networks):
             ssids.setdefault(n["ssid"], set()).add(n["bssid"])
         if n["channel"] is not None:
             channels.setdefault(n["channel"], set()).add(n["bssid"])
+        signal = n["signal"]
+        good, fair = (-60, -75) if n["signal_unit"] == "dBm" else (70, 40)
+        n["signal_quality"] = ("unknown" if signal is None else "strong" if signal >= good
+                               else "fair" if signal >= fair else "weak")
         sec = n["encryption"].upper()
-        if re.search(r"\b(?:WEP|TKIP|WPA)(?![23])\b", sec):
+        if re.search(r"(?:^|[^A-Z0-9])(?:WEP(?:40|104)?|TKIP|WPA1?)(?![A-Z0-9])", sec):
             n["security"] = "legacy"
         elif "OWE_TRANSITION" in sec:
             n["security"] = "unknown"
-        elif "OWE" in sec:
+        elif re.search(r"\bOWE\b", sec):
             n["security"] = "encrypted_without_authentication"
-        elif sec == "OPEN" or sec == "[ESS]":
+        elif sec == "OPEN" or sec in ("[ESS]", "[WPS][ESS]"):
             n["security"] = "open"
         elif "WPA3" in sec or "SAE" in sec:
             n["security"] = "wpa3_advertised"
@@ -132,6 +136,6 @@ def scan_wifi():
         report["diagnostics"] = diagnostics(report["networks"])
     except subprocess.TimeoutExpired:
         report["error"] = "Wi-Fi inventory timed out."
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         report["error"] = "Wi-Fi inventory could not be read."
     return report
