@@ -12,9 +12,20 @@ test('browser sends only a five-character prefix and handles padded rows locally
     const request: typeof apiFetch = async <T>(path: string, options?: RequestInit) => {
       assert.equal(path, '/api/emailosint/password-range');
       assert.equal(options?.method, 'POST');
-      assert.deepEqual(JSON.parse(String(options?.body)), { prefix: hash.slice(0, 5) });
+      assert.deepEqual(JSON.parse(String(options?.body)), { prefix: hash.slice(0, 5), authorized: true });
       return { range: hash.slice(5) + ':' + count } as T;
     };
     assert.equal(await checkPwnedPassword(password, signal, request), found);
   }
+});
+
+test('an aborted submission makes no password range request', async () => {
+  let calls = 0;
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(checkPwnedPassword('synthetic', controller.signal, async () => {
+    calls++;
+    throw new Error('unexpected request');
+  }), { name: 'AbortError' });
+  assert.equal(calls, 0);
 });

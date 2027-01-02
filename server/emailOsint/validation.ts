@@ -44,3 +44,22 @@ export function isPublicIp(ip: string): boolean {
   return family === 4 ? !excludedIPv4.check(ip) :
     family === 6 && globalIPv6.check(ip, 'ipv6') && !excludedIPv6.check(ip, 'ipv6');
 }
+
+// ':' cannot occur in a supported mailbox. Typed local references share the existing unique key.
+export function targetKey(kind: unknown, input: unknown): string | undefined {
+  if (typeof input !== 'string' || input.length > 254 || /\p{C}/u.test(input)) return;
+  const value = input.trim();
+  switch (kind) {
+    case 'email': return mailbox(value)?.address;
+    case 'domain': {
+      const domain = dnsName(value);
+      if (domain && !reserved.has(domain.split('.').at(-1)!)) return 'domain:' + domain;
+      return;
+    }
+    case 'ip': if (isPublicIp(value)) return 'ip:' + value.toLowerCase(); return;
+    case 'phone': if (/^\+[1-9]\d{6,14}$/.test(value)) return 'phone:' + value; return;
+    case 'organization': if (/^[\p{L}\d][\p{L}\d .&'-]{0,99}$/u.test(value)) return 'organization:' + value; return;
+    case 'username': if (/^[\w.-]{1,39}$/.test(value)) return 'username:' + value; return;
+    case 'wallet': if (/^0x[a-f\d]{40}$/i.test(value)) return 'wallet:' + value; return;
+  }
+}
