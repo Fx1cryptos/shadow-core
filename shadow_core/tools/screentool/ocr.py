@@ -9,6 +9,15 @@ import warnings
 
 from .text_parser import redact_sensitive
 
+
+def grayscale(source, Image):
+    if "A" in source.getbands() or "transparency" in source.info:
+        with source.convert("RGBA") as rgba, rgba.getchannel("A") as alpha, rgba.convert("L") as gray:
+            page = Image.new("L", source.size, 255)
+            page.paste(gray, mask=alpha)
+            return page
+    return source.convert("L")
+
 MAX_BYTES = 4 * 1024 * 1024
 MAX_PIXELS = 8_000_000
 FORMATS = {"PNG", "JPEG", "WEBP"}
@@ -36,7 +45,7 @@ def extract_bytes(data):
                 if max(source.size) > 8192 or source.width * source.height > MAX_PIXELS or getattr(source, "is_animated", False):
                     return failure("Choose a single frame image of at most 8 megapixels and 8192 pixels per side.")
                 source.load()
-                with source.convert("L") as image:
+                with grayscale(source, Image) as image:
                     image.info.clear()
                     buf = BytesIO()
                     image.save(buf, format="PNG")
@@ -57,7 +66,9 @@ def extract_bytes(data):
             if not word.strip():
                 continue
             key = tuple(row[k] for k in ("page_num", "block_num", "par_num", "line_num"))
-            lines.setdefault(key, []).append(word.translate({10: 32, 13: 32})[:256])
+            if len(word) > 256:
+                return failure("Invalid OCR output.")
+            lines.setdefault(key, []).append(word.translate({10: 32, 13: 32}))
             confidence = float(row["conf"])
             if 0 <= confidence <= 100:
                 scores.append(confidence)

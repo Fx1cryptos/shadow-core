@@ -67,6 +67,21 @@ class ScreenTests(unittest.TestCase):
         run.side_effect = subprocess.TimeoutExpired([], 12)
         self.assertIsNotNone(extract_bytes(data)["error"])
 
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    @patch("shadow_core.tools.screentool.ocr.subprocess.run")
+    def test_transparency_composited_before_ocr(self, run, _which):
+        data = BytesIO()
+        with Image.new("RGBA", (2, 1), (0, 0, 0, 0)) as source:
+            source.putpixel((1, 0), (0, 0, 0, 255))
+            source.save(data, "PNG")
+        run.return_value = subprocess.CompletedProcess([], 0,
+            b"page_num\tblock_num\tpar_num\tline_num\tconf\ttext\n", b"")
+        self.assertIsNone(extract_bytes(data.getvalue())["error"])
+        with Image.open(BytesIO(run.call_args.kwargs["input"])) as page:
+            self.assertEqual(page.mode, "L")
+            self.assertEqual(page.getpixel((0, 0)), 255)
+            self.assertEqual(page.getpixel((1, 0)), 0)
+
     @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value=None)
     def test_missing_ocr(self, _which):
         self.assertIn("Tesseract", extract_bytes(synthetic_png())["error"])
