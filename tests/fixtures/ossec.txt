@@ -1,0 +1,2 @@
+{"rule":{"level":7},"full_log":"synthetic-private"}
+{"rule":{"level":15}}

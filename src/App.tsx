@@ -36,6 +36,7 @@ import { HeartBreathingPanel } from './components/HeartBreathingPanel';
 import { OrganTopology } from './components/OrganTopology';
 import { MindPanel } from './components/MindPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SecurityToolsPanel } from './components/SecurityToolsPanel';
 import { ShadowToolPanel } from './components/ShadowToolPanel';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -96,8 +97,8 @@ export default function App() {
   const [brainBoundary] = useState(createBrainSessionBoundary);
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>('command');
-  const [scannerTab, setScannerTab] = useState<'assessments' | 'email' | 'wifi' | 'screen'>('assessments');
-  const scannerLabels = { assessments: 'Assessments', email: 'EmailOSINT', wifi: 'WiFi Tools', screen: 'Screen Reader' };
+  const [scannerTab, setScannerTab] = useState<'assessments' | 'email' | 'wifi' | 'screen' | 'security'>('assessments');
+  const scannerLabels = { assessments: 'Assessments', email: 'EmailOSINT', wifi: 'WiFi Tools', screen: 'Screen Reader', security: 'Security Tools' };
   const [perceptionTab, setPerceptionTab] = useState<PerceptionSubTab>('eyes');
   const [systemTab, setSystemTab] = useState<SystemSubTab>('heart');
 
@@ -668,6 +669,7 @@ export default function App() {
             ))}
           </nav>
         )}
+        {activeTab === 'scanners' && scannerTab === 'security' && session.user.role !== 'viewer' && <SecurityToolsPanel key={session.user.id} />}
         {activeTab === 'scanners' && scannerTab === 'email' && session.user.role !== 'viewer' && (
           <EmailOsintPanel key={session.user.id} />
         )}

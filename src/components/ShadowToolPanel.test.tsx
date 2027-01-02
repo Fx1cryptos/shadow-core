@@ -15,3 +15,20 @@ test('inventory keeps imported labels inert, separates units and deduplicates ra
   }
   assert.doesNotMatch(html, /<img/);
 });
+
+import { SeverityReport } from './SecurityToolsPanel';
+import { parseSummary } from '../lib/securitySummary';
+
+test('summary rejects arbitrary fields, invalid totals and unknown sources before upload', () => {
+  const counts = { high: 2, medium: 0, low: 1, info: 0 };
+  for (const source of ['constructor', '<img>', 'unknown']) assert.equal(parseSummary({ source, counts }), undefined);
+  for (const high of [-1, 1.5, 1000000, '2']) {
+    assert.equal(parseSummary({ source: 'ossec', counts: { ...counts, high } }), undefined);
+  }
+  assert.equal(parseSummary({ source: 'ossec', counts, log: 'private' }), undefined);
+  const report = parseSummary({ source: 'ossec', counts })!;
+  const html = renderToStaticMarkup(<SeverityReport report={report} />);
+  assert.match(html, /Unverified import/);
+  assert.match(html, /3 findings/);
+  assert.match(html, /Export JSON/);
+});

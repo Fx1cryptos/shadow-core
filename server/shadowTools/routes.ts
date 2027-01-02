@@ -1,3 +1,4 @@
+import { securityReports } from '../securityTools/routes.ts';
 import { windowLimit } from '../workstationLimit.ts';
 import { spawn } from 'node:child_process';
 import express, { type ErrorRequestHandler } from 'express';
@@ -99,6 +100,8 @@ export function shadowToolsRouter(options: {
     }
     next();
   });
+
+  router.use('/security-reports', securityReports(audit));
 
   router.post('/wifitool/inventory', express.json({ limit: '160kb', inflate: false }), (req, res) => {
     const operator = (req as AuthenticatedRequest).operator!;

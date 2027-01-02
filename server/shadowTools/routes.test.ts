@@ -34,6 +34,7 @@ test('workstation tools validate input, enforce owner consent and do not log upl
   const a = signSessionToken(owner).token;
   const b = signSessionToken(analyst).token;
   const app = express();
+  app.use('/test-reports', shadowToolsRouter({ track: createApplicationWork().track, workstationAccount:account }));
   let calls = 0;
   app.use(shadowToolsRouter({ track: createApplicationWork().track, workstationAccount:account,
     ocr:async bytes => { calls++; assert.equal(bytes.toString(),'synthetic-private-image'); return {text:'Redacted', confidence:0.9}; } }));
@@ -48,6 +49,23 @@ test('workstation tools validate input, enforce owner consent and do not log upl
       ...(consent ? {'X-FX1-OCR-Consent':'yes'} : {}),
     }});
   try {
+    const reports = (token: string, method = 'GET', consent = false, extra = {}) =>
+      fetch(base + '/test-reports/security-reports', { method, headers: {
+        Authorization: 'Bearer ' + token, 'Content-Type': 'application/json',
+        'X-FX1-Report-Consent': consent ? 'yes' : 'no',
+      }, body: method === 'POST' ? JSON.stringify({source:'snort', counts:{high:1,medium:0,low:0,info:0}, ...extra}) : undefined });
+    assert.equal((await reports(signSessionToken(viewer).token)).status, 403);
+    assert.equal((await reports(a, 'POST')).status, 400);
+    assert.equal((await reports(a, 'POST', true, { payload:'private-alert' })).status, 400);
+    assert.equal((await reports(a, 'POST', true)).status, 201);
+    assert.deepEqual((await (await reports(b)).json()).reports, []);
+    await reports(b, 'DELETE');
+    const dashboard = await (await reports(a)).json();
+    assert.equal(dashboard.sources.length, 15);
+    assert.equal(dashboard.reports[0].total, 1);
+    await reports(a, 'DELETE');
+    assert.deepEqual((await (await reports(a)).json()).reports, []);
+    assert.doesNotMatch(readFileSync(join(dir,'audit.jsonl'),'utf8'), /private-alert/);
     const uri = '/screentool/image';
     assert.equal((await request(uri)).status,401);
     assert.equal((await request('/private-path-fixture',signSessionToken(viewer).token)).status,403);
