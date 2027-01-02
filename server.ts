@@ -469,7 +469,7 @@ async function startServer() {
           expiresAt: req.body?.expiresAt,
           actor: req.operator!,
         });
-        if (!result.ok) {
+        if (result.ok === false) {
           const status = result.reason === 'invalid' ? 400 : 409;
           res.status(status).json({
             error: result.reason === 'invalid'
