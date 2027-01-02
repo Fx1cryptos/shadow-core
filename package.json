@@ -43,5 +43,8 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "glob": "15.0.21"
   }
 }
