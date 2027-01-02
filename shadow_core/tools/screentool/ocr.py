@@ -33,14 +33,15 @@ def extract_bytes(data):
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data), formats=list(FORMATS)) as source:
-                if source.width * source.height > MAX_PIXELS or getattr(source, "is_animated", False):
-                    return failure("Choose a single frame image of at most 8 megapixels.")
+                if max(source.size) > 8192 or source.width * source.height > MAX_PIXELS or getattr(source, "is_animated", False):
+                    return failure("Choose a single frame image of at most 8 megapixels and 8192 pixels per side.")
                 source.load()
-                with source.convert("RGB") as image:
+                with source.convert("L") as image:
+                    image.info.clear()
                     buf = BytesIO()
                     image.save(buf, format="PNG")
         result = subprocess.run([executable, "stdin", "stdout", "tsv"], input=buf.getvalue(),
-                                capture_output=True, timeout=12, check=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True)
         if len(result.stdout) > 1_000_000:
             return failure("OCR output exceeded the limit.")
         rows = csv.DictReader(StringIO(result.stdout.decode("utf-8")), delimiter="\t", quoting=csv.QUOTE_NONE)
@@ -71,7 +72,7 @@ def extract_bytes(data):
 def extract_from_image(path):
     try:
         path = Path(path)
-        if path.suffix.lower() not in EXTENSIONS or not path.is_file():
+        if path.suffix.lower() not in EXTENSIONS or path.is_symlink() or not path.is_file():
             return failure("Choose a PNG, JPEG or WebP file.")
         with path.open("rb") as source:
             return extract_bytes(source.read(MAX_BYTES + 1))

@@ -39,13 +39,13 @@ export async function inspectDns(domain: string, selectors: string[],
   const [mx, spf, dmarc, dkim] = await Promise.all([
     q(() => resolver.resolveMx(domain + '.'), rows => {
       if (!rows.length) return { status: 'not_found' };
-      const entries = rows.slice(0, 20).map(row => ({
+      const entries = rows.map(row => ({
         exchange: row.exchange === '' || row.exchange === '.' ? '.' : dnsName(row.exchange),
         priority: row.priority,
       }));
       if (entries.some(row => !row.exchange || !Number.isInteger(row.priority) || row.priority < 0 || row.priority > 65535 ||
         (row.exchange === '.' && (row.priority !== 0 || rows.length !== 1)))) return { status: 'invalid' };
-      return { status: 'observed', value: entries.map(row => ({ exchange: row.exchange!, priority: row.priority })) };
+      return { status: 'observed', value: entries.sort((a, b) => a.priority - b.priority).slice(0, 20).map(row => ({ exchange: row.exchange!, priority: row.priority })) };
     }),
     q(() => resolver.resolveTxt(domain + '.'), rows => record(rows, /^v=spf1(?:\s|$)/i, line => {
       const mechanisms = line.split(/ +/).slice(1);

@@ -51,7 +51,18 @@ class UploadHandler(BaseHTTPRequestHandler):
         if not self.server.admit_upload():
             return self.send(429, failure("Upload limit reached. Try again in a minute."))
         try:
-            data = self.rfile.read(length)
+            deadline = monotonic() + 10
+            data = bytearray()
+            while len(data) < length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(min(5, remaining))
+                chunk = self.rfile.read1(min(65536, length - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            self.connection.settimeout(5)
         except TimeoutError:
             return self.send(408, failure("Upload timed out."))
         result = extract_bytes(data) if len(data) == length else failure("Incomplete upload.")

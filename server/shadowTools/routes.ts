@@ -1,3 +1,4 @@
+import { windowLimit } from '../workstationLimit.ts';
 import { spawn } from 'node:child_process';
 import express, { type ErrorRequestHandler } from 'express';
 import { accountOwner } from '../ownerPolicy.ts';
@@ -35,7 +36,9 @@ function readScreen(image: Buffer, signal: AbortSignal): Promise<ScreenResult> {
     // This process receives only the uploaded bytes. No request value becomes a command or path.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
       /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|LANG|LC_ALL|TESSDATA_PREFIX)$/i.test(k)));
-    const child = spawn(process.env.SHADOWCORE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    const python = process.env.SHADOWCORE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    if (/[\x00-\x1f]/.test(python) || python.trim() !== python) return fail();
+    const child = spawn(python,
       ['-B', '-m', 'shadow_core.tools.screentool', 'stdin'],
       { stdio: ['pipe', 'pipe', 'ignore'], env, shell: false, windowsHide: true, signal, timeout: 18_000 });
     let output = '';
@@ -71,10 +74,9 @@ export function shadowToolsRouter(options: {
 }) {
   const router = express.Router();
   const { track, workstationAccount, ocr = readScreen } = options;
-  let started = 0;
-  let reset = 0;
+  const operatorLimit = windowLimit(6);
+  const workstationLimit = windowLimit(24);
   let busy = false;
-  const operators = new Map<string, number>();
   router.use((_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
   router.use(requireAuth());
 
@@ -90,23 +92,21 @@ export function shadowToolsRouter(options: {
       res.status(403).json({ error: 'Insufficient role permissions' });
       return;
     }
-    if (Date.now() >= reset) {
-      reset = Date.now() + 60_000;
-      started = 0;
-      operators.clear();
-    }
-    const id = req.operator!.id;
-    const count = operators.get(id) ?? 0;
-    if (started >= 24 || count >= 6) {
+    if (!operatorLimit(req.operator!.id) || !workstationLimit('all')) {
+      audit(req, 'limit', 'denied');
       res.set('Retry-After', '60').status(429).json({ error: 'Tool rate limit reached.' });
       return;
     }
-    started++;
-    operators.set(id, count + 1);
     next();
   });
 
   router.post('/wifitool/inventory', express.json({ limit: '160kb', inflate: false }), (req, res) => {
+    const operator = (req as AuthenticatedRequest).operator!;
+    const current = verifySessionToken(req.headers.authorization!.slice(7).trim());
+    if (current?.id !== operator.id || current.role !== operator.role) {
+      audit(req as AuthenticatedRequest, 'wifi-import', 'denied');
+      return res.status(403).json({ error: 'Session no longer authorized.' });
+    }
     const report = parseInventory(req.body);
     if (!report) return res.status(400).json({ error: 'Invalid Wi-Fi inventory report.' });
     audit(req as AuthenticatedRequest, 'wifi-import', 'allowed');
@@ -121,6 +121,7 @@ export function shadowToolsRouter(options: {
       return;
     }
     if (req.get('X-FX1-OCR-Consent') !== 'yes' || !req.is('application/octet-stream')) {
+      audit(req, 'ocr-consent', 'denied');
       res.status(400).json({ error: 'Upload image bytes with explicit OCR consent.' });
       return;
     }
@@ -129,6 +130,16 @@ export function shadowToolsRouter(options: {
   track(async (req: AuthenticatedRequest, res) => {
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
       res.status(400).json({ error: 'Image bytes are required.' });
+      return;
+    }
+    const stillOwner = () => {
+      const who = verifySessionToken(req.headers.authorization!.slice(7).trim());
+      return who?.id === req.operator!.id && who.role === 'admin' &&
+        (workstationAccount === undefined || accountOwner(workstationAccount, who.id));
+    };
+    if (!stillOwner()) {
+      audit(req, 'ocr', 'denied');
+      res.status(403).json({ error: 'Workstation owner authorization required.' });
       return;
     }
     if (busy) {
@@ -143,9 +154,8 @@ export function shadowToolsRouter(options: {
     try {
       const report = await ocr(req.body, controller.signal);
       if (controller.signal.aborted) return;
-      const who = verifySessionToken(req.headers.authorization!.slice(7).trim());
-      if (who?.id !== req.operator!.id || who.role !== 'admin' ||
-          (workstationAccount !== undefined && !accountOwner(workstationAccount, who.id))) {
+      if (!stillOwner()) {
+        audit(req, 'ocr-result', 'denied');
         res.status(403).json({ error: 'Workstation owner authorization required.' });
         return;
       }

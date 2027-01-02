@@ -204,6 +204,19 @@ test('SQLite rejects unsafe permissions and rolls back partial schema creation',
   } finally { rmSync(directory,{recursive:true,force:true}); }
 });
 
+test('SQLite fails closed on orphaned archive rows', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'email-integrity-'));
+  const path = join(directory, 'test.sqlite');
+  try {
+    openInvestigationMind(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("PRAGMA foreign_keys = OFF; INSERT INTO email_archives VALUES ('demo','operator','missing')");
+    } finally { db.close(); }
+    assert.throws(() => openInvestigationMind(path), /integrity checks/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('invalid stored hop and MX records are rejected before report rendering', () => {
   const mind = openInvestigationMind(':memory:');
   const owner = { account: 'demo', operator: 'sample' };

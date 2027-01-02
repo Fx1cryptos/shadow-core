@@ -1,3 +1,4 @@
+import { windowLimit } from '../workstationLimit.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -5,6 +6,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import { createApplicationWork } from '../applicationWork.ts';
+
+test('limits roll per operator across minute boundaries', () => {
+  let now = 0;
+  const allow = windowLimit(2, () => now);
+  assert.ok(allow('a'));
+  now = 59_999;
+  assert.ok(allow('a'));
+  now++;
+  assert.ok(allow('a'));
+  assert.ok(!allow('a'));
+  assert.ok(allow('b'));
+});
 
 test('workstation tools validate input, enforce owner consent and do not log uploads', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'shadow-tools-test-'));

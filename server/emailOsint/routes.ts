@@ -11,21 +11,7 @@ import { emailInvestigationReport } from './mouth.ts';
 import { createProviders } from './providers.ts';
 import { githubHandlePattern, isPublicIp, mailbox, selectorPattern, targetKey } from './validation.ts';
 
-function windowLimit(max: number) {
-  const counts = new Map<string, number>();
-  let reset = 0;
-  return (key: string) => {
-    const now = Date.now();
-    if (now >= reset) {
-      counts.clear();
-      reset = now + 60_000;
-    }
-    const count = counts.get(key) ?? 0;
-    if (count >= max) return false;
-    counts.set(key, count + 1);
-    return true;
-  };
-}
+import { windowLimit } from '../workstationLimit.ts';
 
 function audit(req: AuthenticatedRequest, action: string, outcome: 'allowed' | 'denied' | 'error') {
   appendAuditLog({
@@ -91,6 +77,15 @@ export function emailOsintRouter(options: {
     next();
   });
   router.use(express.json({ limit: '40kb', inflate: false }));
+
+  // Sessions can be revoked while a request body is being received.
+  router.use((req: AuthenticatedRequest, res, next) => {
+    if (req.body !== undefined && !requireCurrentSession(req)) {
+      audit(req, 'session', 'denied');
+      return error(res, 403, 'Investigation access is no longer authorized.');
+    }
+    next();
+  });
 
   router.get('/targets', (req: AuthenticatedRequest, res) => {
     res.json({
@@ -190,7 +185,7 @@ export function emailOsintRouter(options: {
     const investigation = mind.save(owner(req), target.id, evidence);
     if (!investigation) return error(res, 409, 'This target has reached its investigation limit.');
     if ([evidence.mx, evidence.spf, evidence.dmarc, evidence.breaches, evidence.profile, evidence.reputation,
-      ...evidence.dkim.map(({ record }) => record)].some(result => ['unauthorized','failed','rate_limited','unavailable'].includes(result.status))) {
+      ...evidence.dkim.map(({ record }) => record)].some(result => ['invalid','unauthorized','failed','rate_limited','unavailable'].includes(result.status))) {
       audit(req, 'provider-unavailable', 'error');
     }
     res.status(201).json({ investigation });

@@ -22,6 +22,16 @@ test('allows only global IP literals', () => {
   }
 });
 
+test('MX validates all answers and retains preferred exchanges when capped', async () => {
+  const rows = Array.from({length: 21}, (_, i) => ({ exchange: 'mx' + i + '.example.com', priority: 21 - i }));
+  const resolver = { resolveMx: async () => rows, resolveTxt: async () => [] };
+  const { mx } = await inspectDns('example.com', [], resolver);
+  assert.equal(mx.value?.length, 20);
+  assert.equal(mx.value?.[0].priority, 1);
+  rows.push({ exchange: '.', priority: 0 });
+  assert.equal((await inspectDns('example.com', [], resolver)).mx.status, 'invalid');
+});
+
 test('DNS distinguishes null MX, split SPF, revoked DKIM, bad policy and transient failures', async () => {
   const resolver = {
     async resolveMx(name: string) {

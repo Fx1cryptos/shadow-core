@@ -30,7 +30,8 @@ class ScreenTests(unittest.TestCase):
                 self.assertEqual(text, "[REDACTED]\n[REDACTED]\nClinic")
 
     def test_suppress_sensitive_text_even_without_digits(self):
-        for label in ["PIN", "EXP", "Passcode", "Password", "OTP", "Verification code"]:
+        for label in ["PIN", "EXP", "Passcode", "Password", "OTP", "Verification code", "O T P", "P.I.N.", "pass word",
+                      "pass-code", "One-time code", "Recovery code", "API key", "Access token"]:
             with self.subTest(label=label):
                 self.assertEqual(redact_sensitive(label + ": private\nsecret\nNotes"),
                                  "[REDACTED]\n[REDACTED]\nNotes")
@@ -47,6 +48,10 @@ class ScreenTests(unittest.TestCase):
         tsv = ("page_num\tblock_num\tpar_num\tline_num\tconf\ttext\n"
                "1\t1\t1\t1\t95\tClinic\n1\t1\t1\t2\t80\t1111-1111-1111-1111\n")
         run.return_value = subprocess.CompletedProcess([], 0, tsv.encode(), b"private")
+        oversized = BytesIO()
+        Image.new("L", (8193, 1)).save(oversized, "PNG")
+        self.assertIsNotNone(extract_bytes(oversized.getvalue())["error"])
+        run.assert_not_called()
         data = synthetic_png()
         with TemporaryDirectory() as folder:
             path = Path(folder, "example.png")
@@ -83,6 +88,8 @@ class ScreenTests(unittest.TestCase):
                 self.assertEqual(request("GET", "/"), 200)
                 self.assertEqual(request("GET", "/../"), 404)
                 self.assertEqual(request("POST", "/drop", b"x"), 403)
+                with patch("shadow_core.tools.screentool.file_server.monotonic", side_effect=[0, 0, 11]):
+                    self.assertEqual(request("POST", "/drop", b"x", headers), 408)
                 with patch("shadow_core.tools.screentool.file_server.monotonic", return_value=0):
                     self.assertEqual(request("POST", "/drop", b"x", headers), 422)
                 self.assertEqual(request("POST", "/drop", b"", dict(headers, **{

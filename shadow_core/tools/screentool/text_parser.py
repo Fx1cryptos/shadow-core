@@ -5,7 +5,8 @@ import unicodedata
 PAYMENT = re.compile(
     r"\b(?:c[\W_]*v[\W_]*[vc]|cid|pan|card(?:[\W_]*holder|[\W_]*number)?|"
     r"account[\W_]*(?:number|no)|security[\W_]*code|payment|visa|mastercard|amex|"
-    r"pin|pass(?:word|code)|otp|verification[\W_]*code|exp|"
+    r"p[\W_]*i[\W_]*n|pass[\W_]*(?:word|code)|o[\W_]*t[\W_]*p|exp|"
+    r"(?:verification|recovery|one[\W_]*time)[\W_]*code|api[\W_]*key|access[\W_]*token|"
     r"expir(?:y|ation|es)|exp[\W_]*date|valid[\W_]*thr(?:u|ough))"
     r"(?![^\W\d_])", re.I
 )

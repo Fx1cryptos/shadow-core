@@ -56,6 +56,7 @@ export function openInvestigationMind(file: string) {
   const db = new DatabaseSync(file);
   try {
     db.exec(`
+      PRAGMA busy_timeout = 250;
       PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON;
       BEGIN IMMEDIATE;
@@ -78,6 +79,10 @@ export function openInvestigationMind(file: string) {
       CREATE INDEX IF NOT EXISTS email_history_idx ON email_investigations(account, operator, target_id, created_at DESC, id);
       COMMIT;
     `);
+    if (db.prepare('PRAGMA foreign_key_check(email_investigations)').get() ||
+        db.prepare('PRAGMA foreign_key_check(email_archives)').get()) {
+      throw new Error('Investigation data failed integrity checks.');
+    }
   } catch (error) {
     try { if (db.isTransaction) db.exec('ROLLBACK'); } finally { db.close(); }
     throw error;
