@@ -1,3 +1,4 @@
+import type { CaseEvent } from '../src/types/investigation.ts';
 import { validHeart } from './ownerPolicy.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,11 +95,17 @@ export interface ServiceReplayRecord {
   expiresAt: string;
 }
 
+export interface StoredCaseEvent extends CaseEvent {
+  operatorId: string;
+  accountId?: string;
+}
+
 type AuditInput = Omit<AuditLogEntry, 'id' | 'timestamp'>;
 
 export interface FX1PersistedState {
   pendingAudit?: { offset: number; entries: AuditLogEntry[] };
   providerBudget?: { day: string; reservedMicros: number };
+  caseEvents: StoredCaseEvent[];
   version: number;
   operators: StoredOperator[];
   sessions: StoredSession[];
@@ -187,6 +194,7 @@ const DEFAULT_STATE: FX1PersistedState = {
   workerJobs: [],
   tasks: [],
   reconciledClientIds: [],
+  caseEvents: [],
   mindMemories: [],
   settings: {
     airGapForced: false,
@@ -207,7 +215,7 @@ export class PersistentStateError extends Error {
 
 const ARRAY_FIELDS = [
   'operators', 'sessions', 'serviceIntegrations', 'serviceReplayRecords', 'scopes', 'assessments', 'evidence', 'reports',
-  'brainMessages', 'mindMemories', 'workers', 'cameraSources', 'cameraSites', 'cameraSiteGrantEvents', 'workerJobs', 'tasks', 'reconciledClientIds',
+  'brainMessages', 'caseEvents', 'mindMemories', 'workers', 'cameraSources', 'cameraSites', 'cameraSiteGrantEvents', 'workerJobs', 'tasks', 'reconciledClientIds',
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -931,6 +939,7 @@ export function purgeExpiredRecords(): number {
     removed++;
     return false;
   };
+  state.caseEvents = state.caseEvents.filter((event) => keepAfter(event.createdAt));
   state.assessments = state.assessments.filter((a) => keepAfter(a.completedAt || a.startedAt));
   state.evidence = state.evidence.filter((e) => keepAfter(e.createdAt));
   state.tasks = state.tasks.filter((t) => {

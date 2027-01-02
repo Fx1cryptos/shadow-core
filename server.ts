@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { registerInvestigations } from './server/investigations.ts';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
@@ -646,6 +647,7 @@ async function startServer() {
   });
 
   registerAssessmentRoute(app, track, scopeAccountId);
+  registerInvestigations(app, scopeAccountId);
 
   app.patch(
     '/api/assessments/:assessmentId/findings/:findingId',

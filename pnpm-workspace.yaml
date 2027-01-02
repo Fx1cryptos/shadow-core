@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+  protobufjs: false
+
+overrides:
+  glob: 15.0.21

@@ -54,7 +54,7 @@ export function registerOwnerApprovals(app: Express, track: ReturnType<typeof cr
           expiresAt: req.body?.expiresAt,
           actor: req.operator!,
         });
-        if (!result.ok) {
+        if (result.ok === false) {
           const status = result.reason === 'invalid' ? 400 : 409;
           res.status(status).json({
             error: result.reason === 'invalid'
