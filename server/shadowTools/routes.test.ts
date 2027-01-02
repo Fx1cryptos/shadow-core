@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import express from 'express';
+import { createApplicationWork } from '../applicationWork.ts';
+
+test('workstation tools validate input, enforce owner consent and do not log uploads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shadow-tools-test-'));
+  process.env.FX1_DATA_DIR = dir;
+  const { shadowToolsRouter, parseInventory } = await import('./routes.ts');
+  const { updateState } = await import('../store.ts');
+  const { signSessionToken } = await import('../security.ts');
+  const owner = { id:'a', username:'alpha', role:'admin' as const, createdAt: new Date().toISOString() };
+  const analyst = { ...owner, id:'b', username:'beta', role:'analyst' as const };
+  const account = 'fx1_' + '1'.repeat(64);
+  process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [account]: owner.id });
+  updateState(state => state.operators.push(...[owner, analyst].map(user => ({...user,passwordHash:'fixture'}))));
+  const a = signSessionToken(owner).token;
+  const b = signSessionToken(analyst).token;
+  const app = express();
+  let calls = 0;
+  app.use(shadowToolsRouter({ track: createApplicationWork().track, workstationAccount:account,
+    ocr:async bytes => { calls++; assert.equal(bytes.toString(),'synthetic-private-image'); return {text:'Redacted', confidence:0.9}; } }));
+  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+    const s = app.listen(0,'127.0.0.1',()=>resolve(s));
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as {port:number}).port;
+  const request = (route: string, token?: string, body = 'synthetic-private-image', consent = false) =>
+    fetch(base + route,{method:'POST',body,headers:{
+      'Content-Type':route.includes('inventory') ? 'application/json' : 'application/octet-stream',
+      ...(token ? {Authorization:'Bearer '+token} : {}),
+      ...(consent ? {'X-FX1-OCR-Consent':'yes'} : {}),
+    }});
+  try {
+    const uri = '/screentool/image';
+    assert.equal((await request(uri)).status,401);
+    assert.equal((await request(uri,b,undefined,true)).status,403);
+    assert.equal((await request(uri,a)).status,400);
+    assert.equal((await request(uri,a,'x'.repeat(4*1024*1024+1),true)).status,413);
+    assert.equal(calls,0);
+    const result = await request(uri,a,undefined,true);
+    assert.equal(result.status,200);
+    assert.equal(result.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await result.json(),{text:'Redacted',confidence:0.9});
+    const local = { ssid:'Lab',bssid:'AA:BB:CC:DD:EE:FF', channel:6,encryption:'WPA2',signal:65,signal_unit:'percent' };
+    assert.equal(parseInventory({networks:[{...local,bssid:'bad'}]}),undefined);
+    assert.deepEqual(await (await request('/wifitool/inventory',b,JSON.stringify({networks:[{...local, private:'ignore'}]}))).json(),
+      {networks:[local],count:1,verified:false});
+    assert.equal((await request('/wifitool/inventory',b,'{}')).status,400);
+    for (let i=0;i<3;i++) assert.equal((await request('/wifitool/inventory',b,'{}')).status,400);
+    assert.equal((await request('/wifitool/inventory',b,'{}')).status,429);
+    assert.doesNotMatch(readFileSync(join(dir,'audit.jsonl'),'utf8'),/synthetic-private-image|AA:BB:CC/);
+  } finally {
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    rmSync(dir,{force:true,recursive:true});
+  }
+});

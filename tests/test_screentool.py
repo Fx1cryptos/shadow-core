@@ -1,0 +1,92 @@
+from http.client import HTTPConnection
+from io import BytesIO
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from shadow_core.tools.screentool import run_screen_action
+from shadow_core.tools.screentool.file_server import UploadHandler, UploadServer
+from shadow_core.tools.screentool.ocr import MAX_BYTES, extract_bytes
+from shadow_core.tools.screentool.text_parser import redact_sensitive
+
+
+def synthetic_png():
+    out = BytesIO()
+    with Image.new("RGB", (60, 60), "white") as image:
+        image.save(out, "PNG")
+    return out.getvalue()
+
+
+class ScreenTests(unittest.TestCase):
+    def test_redaction(self):
+        text = redact_sensitive("Receipt 9182\nCard number: 4000 0000 0000 0002\nJane Doe\nCVV\n１２３\nClinic")
+        for value in ["9182", "4000", "0002", "１２３", "Jane Doe", "CVV"]:
+            self.assertNotIn(value, text)
+        self.assertIn("Clinic", text)
+
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    @patch("shadow_core.tools.screentool.ocr.subprocess.run")
+    def test_ocr_and_content_validation(self, run, _which):
+        tsv = ("page_num\tblock_num\tpar_num\tline_num\tconf\ttext\n"
+               "1\t1\t1\t1\t95\tClinic\n1\t1\t1\t2\t80\t1111-1111-1111-1111\n")
+        run.return_value = subprocess.CompletedProcess([], 0, tsv.encode(), b"private")
+        data = synthetic_png()
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "example.png")
+            path.write_bytes(data)
+            report = run_screen_action("image", path=path)
+            self.assertEqual(report["text"], "Clinic\n****-****-****-****")
+            self.assertEqual(report["confidence"], 0.875)
+            self.assertEqual(len(run_screen_action("directory", dir_path=folder)["results"]), 1)
+        self.assertEqual(run.call_args.args[0], ["/fixture/tesseract", "stdin", "stdout", "tsv"])
+        self.assertIsNotNone(extract_bytes(b"not an image")["error"])
+        run.side_effect = subprocess.TimeoutExpired([], 12)
+        self.assertIsNotNone(extract_bytes(data)["error"])
+
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value=None)
+    def test_missing_ocr(self, _which):
+        self.assertIn("Tesseract", extract_bytes(synthetic_png())["error"])
+
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    def test_upload_bounds_and_origin(self, _which):
+        with UploadServer(("127.0.0.1", 0), UploadHandler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                headers = {"Content-Type": "application/octet-stream", "Origin": origin}
+                def request(method, path, body=None, req_headers=None):
+                    with CloseConnection(server.server_port) as connection:
+                        connection.request(method, path, body, headers=req_headers or {})
+                        response = connection.getresponse()
+                        response.read()
+                        return response.status
+                self.assertEqual(request("GET", "/"), 200)
+                self.assertEqual(request("GET", "/../"), 404)
+                self.assertEqual(request("POST", "/drop", b"x"), 403)
+                self.assertEqual(request("POST", "/drop", b"x", headers), 422)
+                self.assertEqual(request("POST", "/drop", b"", dict(headers, **{
+                    "Content-Length": str(MAX_BYTES + 1)})), 413)
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+class CloseConnection(HTTPConnection):
+    def __init__(self, port):
+        super().__init__("127.0.0.1", port, timeout=2)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

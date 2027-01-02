@@ -38,6 +38,12 @@ jobs:
           restore-keys: |
             devsky-deps-${{ runner.os }}-
 
+      - name: Test workstation tools with synthetic fixtures
+        run: |
+          python3 -m venv "$RUNNER_TEMP/shadowtools"
+          "$RUNNER_TEMP/shadowtools/bin/python" -m pip install -r requirements.txt
+          "$RUNNER_TEMP/shadowtools/bin/python" -m unittest discover -s tests -p 'test_*.py'
+
       - name: Verify the runner
         run: echo "Devsky ephemeral runner ready" | tee devsky-runner.txt
 
