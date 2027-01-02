@@ -23,6 +23,18 @@ def synthetic_png():
 
 
 class ScreenTests(unittest.TestCase):
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    @patch("shadow_core.tools.screentool.ocr.subprocess.run")
+    def test_rejects_tiff_before_ocr_even_with_png_filename(self, run, _which):
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "screenshot.png")
+            with Image.new("I", (8, 8), 42) as image:
+                image.save(path, format="TIFF")
+            report = run_screen_action("image", path=path)
+            self.assertTrue(report["error"])
+            self.assertEqual(report["text"], "")
+            run.assert_not_called()
+
     def test_payment_labels_and_blank_lines(self):
         for label in ["Cardholder", "Card #", "Security-code", "C V V", "CVC123", "PAN", "Payment", "Visa"]:
             with self.subTest(label=label):

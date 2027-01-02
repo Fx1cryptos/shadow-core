@@ -16,7 +16,7 @@ test('signed account context stays isolated in provider prompts, proposals, and 
   });
 
   const { updateState } = await import('./store.ts');
-  const { queryBrain } = await import('./brain.ts');
+  const { queryBrain, modelHeartbeat } = await import('./brain.ts');
   const accountA = 'fx1_' + 'a'.repeat(64);
   const accountB = 'fx1_' + 'b'.repeat(64);
   const scope = (label: string, accountId?: string): TargetScope => ({
@@ -66,6 +66,8 @@ test('signed account context stays isolated in provider prompts, proposals, and 
     available = true;
     const remote = await queryBrain({ ...input, preferredProvider: 'ollama' });
     assert.equal(remote.providerUsed, 'ollama');
+    const success = modelHeartbeat();
+    assert.equal(success?.provider, 'ollama');
     assertIsolated(body);
     assert.deepEqual(remote.proposals, []);
 
@@ -73,6 +75,7 @@ test('signed account context stays isolated in provider prompts, proposals, and 
     const fallback = await queryBrain({ ...input, preferredProvider: 'ollama' });
     assertIsolated(body);
     assert.equal(fallback.providerUsed, 'deterministic');
+    assert.deepEqual(modelHeartbeat(), success);
     assertIsolated(JSON.stringify(fallback));
   }
 });

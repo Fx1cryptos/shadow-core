@@ -1,3 +1,7 @@
+import { createReplyChannel, dailySummary } from './ownerUpdates.ts';
+import { windowLimit } from './workstationLimit.ts';
+import { device } from './ownerPolicy.ts';
+import { enabled } from './providerPolicy.ts';
 import type { Express, Request, Response } from 'express';
 import type { AIProviderId } from '../src/types/fx1.ts';
 import type { createApplicationWork } from './applicationWork.ts';
@@ -76,7 +80,7 @@ export function registerWhiteHackerBrainRoute(
         capabilities: {
           conversation: { endpoint: '/api/integrations/white-hacker/v1/brain/query', streaming: false },
           reasoning: ['provider-routing', 'deterministic-fallback', 'structured-response'],
-          providers: ['gemini', 'openai', 'anthropic', 'cerebras', 'groq', 'openrouter', 'ollama', 'deterministic'],
+          providers: enabled('llamacpp') ? [...AI_PROVIDER_IDS, 'llamacpp'] : AI_PROVIDER_IDS,
           memory: ['account-scoped-approved-knowledge'],
           cancellation: 'client-disconnect',
           execution: 'recommendations-only; no remote tool execution',
@@ -86,10 +90,73 @@ export function registerWhiteHackerBrainRoute(
     },
   );
 
+  const channel = createReplyChannel();
+  const admit = windowLimit(12);
+  const transaction = dependencies.runAccountTransaction ?? withAccountTransaction;
+  for (const type of ['receive', 'daily'] as const) {
+    const handler = async (req: AuthenticatedServiceRequest, res: Response) => {
+      res.set('Cache-Control', 'no-store');
+      const body = servicePayload(req);
+      if (Object.keys(body).some(k => !['accountId', 'deviceId', 'deviceToken'].includes(k))) {
+        res.sendStatus(400);
+        return;
+      }
+      const credential = serviceDeviceCredential(body);
+      credential.recheck = req.recheckOwner;
+      const { accountId, deviceId } = credential;
+      if (!admit(accountId + ':' + deviceId)) {
+        res.sendStatus(429);
+        return;
+      }
+      const controller = new AbortController();
+      const close = () => controller.abort();
+      res.once('close', close);
+      try {
+        const summary = await transaction(accountId, async client => {
+          await authenticateDevice(client, credential);
+          if (type === 'daily') return dailySummary(client, accountId);
+        });
+        credential.recheck?.();
+        if (controller.signal.aborted) return;
+        if (type === 'daily') {
+          res.json(summary);
+          return;
+        }
+        // Release the DB connection before waiting, then revalidate both grants and token.
+        const wait = channel.receive(accountId, deviceId, controller.signal);
+        if (!wait) {
+          res.sendStatus(409);
+          return;
+        }
+        const reply = await wait;
+        if (controller.signal.aborted) return;
+        if (!reply) {
+          res.status(204).end();
+          return;
+        }
+        await transaction(accountId, client => authenticateDevice(client, credential));
+        credential.recheck?.();
+        if (!controller.signal.aborted) res.json(reply);
+      } catch (error) {
+        if (!controller.signal.aborted) sendBrainLearningError(res, error);
+      } finally {
+        res.off('close', close);
+      }
+    };
+    app.post('/api/integrations/white-hacker/v1/owner/' + type,
+      requireHeart(type === 'daily' ? 'learning:read' : 'brain:query'),
+      dependencies.track ? dependencies.track(handler) : handler);
+  }
+
   const handleBrain = async (req: Request, res: Response): Promise<void> => {
     const serviceRequest = req as AuthenticatedServiceRequest;
     const body = servicePayload(serviceRequest);
-    const allowedFields = new Set(['accountId', 'deviceId', 'deviceToken', 'prompt', 'preferredProvider', 'requestId']);
+    const allowedFields = new Set(['accountId', 'deviceId', 'deviceToken', 'prompt', 'preferredProvider', 'requestId', 'replyDeviceId']);
+    const target = body.replyDeviceId;
+    if (target !== undefined && (!device(target) || target === body.deviceId)) {
+      res.status(400).json({ error: 'Invalid reply device.' });
+      return;
+    }
     if (Object.keys(body).some((field) => !allowedFields.has(field))) {
       res.status(400).json({ error: 'Request contains unsupported fields.' });
       return;
@@ -107,7 +174,8 @@ export function registerWhiteHackerBrainRoute(
       return;
     }
     const preferredProvider = typeof body.preferredProvider === 'string' &&
-      AI_PROVIDER_IDS.includes(body.preferredProvider as AIProviderId)
+      (AI_PROVIDER_IDS.includes(body.preferredProvider as AIProviderId) ||
+        (body.preferredProvider === 'llamacpp' && enabled('llamacpp')))
       ? body.preferredProvider as AIProviderId
       : undefined;
     if (body.preferredProvider !== undefined && !preferredProvider) {
@@ -135,7 +203,6 @@ export function registerWhiteHackerBrainRoute(
       const learningContext = await loadApprovedKnowledge(credential, dependencies.runAccountTransaction);
       if (providerController.signal.aborted) return;
       const internetConnected = await checkConnectivity(false);
-      const transaction = dependencies.runAccountTransaction ?? withAccountTransaction;
       await transaction(credential.accountId, client => authenticateDevice(client, credential));
       if (providerController.signal.aborted) return;
       credential.recheck?.();
@@ -166,6 +233,9 @@ export function registerWhiteHackerBrainRoute(
       appendAuditLog({ actor: 'white-hacker', role: 'service', actorType: 'service',
         serviceId: 'white-hacker', serviceKeyId: serviceRequest.service!.keyId,
         action: 'heart:brain:complete', outcome: 'success', detail: 'Authorized interaction persisted.' });
+      if (typeof target === 'string') {
+        channel.offer(credential.accountId, target, { interactionId, answer: result.content });
+      }
       res.json({ interactionId, requestId, message: result });
     } catch (error) {
       if (!providerController.signal.aborted) sendBrainLearningError(res, error);

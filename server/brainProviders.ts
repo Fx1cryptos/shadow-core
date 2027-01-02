@@ -1,3 +1,4 @@
+import { llamaOrigin, localJson } from './llamaCpp.ts';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { ProviderStatus } from '../src/types/fx1.ts';
 
@@ -128,7 +129,7 @@ function ollamaEndpoint(baseUrl: string): URL {
 
 function responseContent(provider: ProviderStatus['id'], payload: unknown): string {
   const record = parseJson(payload);
-  if (provider === 'openai' || provider === 'cerebras' || provider === 'groq' || provider === 'openrouter') {
+  if (provider === 'llamacpp' || provider === 'openai' || provider === 'cerebras' || provider === 'groq' || provider === 'openrouter') {
     const choices = record.choices;
     if (!Array.isArray(choices) || !choices.length) throw protocolFailure();
     const first = parseJson(choices[0]);
@@ -220,6 +221,11 @@ export async function requestBrainProvider(
         system: systemInstruction,
         messages: [{ role: 'user', content: prompt }],
       });
+    } else if (provider.id === 'llamacpp') {
+      endpoint = llamaOrigin + '/v1/chat/completions';
+      headers = { 'Content-Type': 'application/json' };
+      body = JSON.stringify({ model: provider.activeModel, stream: false, max_tokens: 512,
+        messages: [{ role: 'system', content: systemInstruction }, { role: 'user', content: prompt }] });
     } else if (provider.id === 'ollama') {
       endpoint = ollamaEndpoint(ollamaBaseUrl);
       headers = { 'Content-Type': 'application/json' };
@@ -243,7 +249,8 @@ export async function requestBrainProvider(
     if (!response.ok) throw new BrainProviderError('unavailable');
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = provider.kind === 'local' ? await localJson(response) : await response.json();
+      if (provider.id === 'llamacpp' && parseJson(payload).model !== provider.activeModel) throw protocolFailure();
     } catch {
       throw protocolFailure();
     }

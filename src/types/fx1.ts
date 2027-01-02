@@ -36,6 +36,7 @@ export type AIProviderId =
   | 'cerebras'
   | 'groq'
   | 'openrouter'
+  | 'llamacpp'
   | 'ollama'
   | 'deterministic';
 

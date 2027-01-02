@@ -15,7 +15,7 @@ test('client disconnect aborts Brain work and prevents interaction persistence',
   registerWhiteHackerBrainRoute({
     get: () => undefined as never,
     post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
-      handlers.push(...routeHandlers);
+      if (_path === '/api/integrations/white-hacker/v1/brain/query') handlers.push(...routeHandlers);
       return undefined as never;
     },
   } as never, {
@@ -79,7 +79,7 @@ test('deterministic offline fallback is reported as unavailable and is not saved
   registerWhiteHackerBrainRoute({
     get: () => undefined as never,
     post: (_path: string, ...routeHandlers: Array<(...args: any[]) => unknown>) => {
-      handlers.push(...routeHandlers);
+      if (_path === '/api/integrations/white-hacker/v1/brain/query') handlers.push(...routeHandlers);
       return undefined as never;
     },
   } as never, {

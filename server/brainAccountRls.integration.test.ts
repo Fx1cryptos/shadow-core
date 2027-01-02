@@ -1,3 +1,4 @@
+import { dailySummary } from './ownerUpdates.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -98,6 +99,22 @@ test('learning policies isolate two disposable accounts under a separate runtime
     await client.query('UPDATE fx1_learning_records SET deleted_at=now() WHERE record_id IN ($1,$2)', [revision, removed]);
     assert.deepEqual(await read(), ['visible']);
     await assert.rejects(nextLearningVersion(client, a, removed), /approved knowledge/);
+    await client.query("UPDATE fx1_learning_records SET updated_at=now()-interval '24 hours'");
+    await client.query("UPDATE fx1_brain_interactions SET created_at=now()-interval '24 hours'");
+    const digest = await dailySummary(client as unknown as PoolClient, a);
+    assert.deepEqual(digest.approved_updates, ['visible']);
+    assert.equal(digest.pending, 1);
+    assert.equal(digest.questions.length, 1);
+    assert.equal(digest.conversations, 2);
+    assert.doesNotMatch(JSON.stringify(digest), /private-operator-/);
+    await client.query('SAVEPOINT answer');
+    const answer = await createLearningRecord(credentials[0], { kind: 'lesson', title: 'Review',
+      content: 'Owner proposed answer', confidence: 1, sourceName: digest.questions[0].sourceName }, run);
+    assert.equal(answer.status, 'proposed');
+    assert.deepEqual((await dailySummary(client as unknown as PoolClient, a)).questions, []);
+    assert.deepEqual(await read(), ['visible']);
+    await client.query('ROLLBACK TO SAVEPOINT answer');
+    assert.deepEqual((await dailySummary(client as unknown as PoolClient, b)).approved_updates, []);
     const withdrawn = await insert('proposed', 'withdrawn');
     const orphan = await insert('proposed', 'orphan', removed);
     await client.query('UPDATE fx1_learning_records SET deleted_at=now() WHERE record_id=$1', [withdrawn]);
