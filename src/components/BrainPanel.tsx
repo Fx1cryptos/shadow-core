@@ -7,6 +7,7 @@ import type {
   EvidenceItem,
   ProviderStatus,
 } from '../types/fx1';
+import { speakLocalText, stopSpeaking } from '../lib/earsEngine';
 import { apiFetch } from '../lib/api';
 
 interface BrainPanelProps {
@@ -27,7 +28,8 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
   onApproveProposal,
 }) => {
   const [prompt, setPrompt] = useState('');
-  const [preferredProvider, setPreferredProvider] = useState<AIProviderId>('gemini');
+  const [preferredProvider, setPreferredProvider] = useState<AIProviderId | ''>('');
+  React.useEffect(() => stopSpeaking, []);
   const [selectedEvidenceIds, setSelectedEvidenceIds] = useState<string[]>([]);
   const [shareMindMemoryWithCloud, setShareMindMemoryWithCloud] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -51,7 +53,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
           method: 'POST',
           body: JSON.stringify({
             prompt: prompt.trim(),
-            preferredProvider,
+            preferredProvider: preferredProvider || localProvider,
             contextEvidenceIds: selectedEvidenceIds,
             shareMindMemoryWithCloud,
           }),
@@ -71,7 +73,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
     }
   };
 
-  const hasLocalLlm = providers.some((p) => p.id === 'ollama' && p.reachable);
+  const localProvider = providers.find(p => p.kind === 'local' && p.reachable)?.id ?? 'deterministic';
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -98,6 +100,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
               onChange={(e) => setPreferredProvider(e.target.value as AIProviderId)}
               className="min-h-[38px] rounded-lg border border-slate-700 bg-[#0b0f14] px-3 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
+              <option value="">Local only ({localProvider})</option>
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name} {p.reachable ? '(Verified)' : p.availability === 'unverified' ? '(Configured; unverified)' : '(Unavailable)'}
@@ -109,8 +112,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
 
         {!internetConnected && (
           <div className="border-b border-amber-500/30 bg-amber-500/10 px-5 py-2.5 text-xs text-amber-200">
-            Offline mode active: Cloud AI providers are disabled. Routing to{' '}
-            {hasLocalLlm ? 'local Ollama LLM' : 'FX1 Deterministic Local Reasoning Engine'}.
+            Offline mode active: Cloud AI providers are disabled.
           </div>
         )}
 
@@ -151,7 +153,15 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-2.5 whitespace-pre-wrap text-sm leading-relaxed text-slate-100">
+                {msg.role === 'brain' && (
+                  <div className="flex gap-4 text-xs text-emerald-400">
+                    <button type="button" onClick={() => {
+                      if (!speakLocalText(msg.content)) setError('Local speech unavailable. Read the response below.');
+                    }}>Read aloud</button>
+                    <button type="button" onClick={stopSpeaking}>Stop speech</button>
+                  </div>
+                )}
+                <div className="mt-2.5 break-words whitespace-pre-wrap text-sm leading-relaxed text-slate-100">
                   {msg.content}
                 </div>
 
@@ -224,6 +234,7 @@ export const BrainPanel: React.FC<BrainPanelProps> = ({
           <div className="flex flex-col gap-2 sm:flex-row">
             <input
               type="text"
+              aria-label="Message SHADOWCORE"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="Ask Brain to summarize findings, check scope gaps, or correlate evidence..."

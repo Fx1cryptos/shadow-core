@@ -40,4 +40,10 @@ Paste only a summary into the panel, confirm permission and select **Import summ
 
 Use the existing operator session. GET /api/shadowtools/security-reports returns the catalog and up to 20 recent reports. POST the JSON above with Content-Type application/json and X-FX1-Report-Consent: yes. Use four nonnegative integer counts totaling 1–1,000,000, no extra fields, at most 1024 bytes. DELETE clears only your history. Exports include additional metadata and are not import files.
 
-Reports are unverified. History is in memory per workstation router, filtered by operator, expires from view after one hour, and is pruned on access. At 256 entries the oldest is evicted. Restart clears history. Audit records use operation names without alert contents. For HTTP 429 wait a minute; limits are shared with other workstation tools. A production route is intentionally unavailable.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c7be29793d1eca71ae02d77609e48e8be3a30d034fd81f8345550281b2c0e346 -->
+
+Reports are unverified. The workstation keeps up to 256 summaries in memory and shows only your own. The server schedules removal at one hour and checks expiry on access. The dashboard removes expired summaries while open. Restart clears history. Audit records omit alert contents. For HTTP 429, wait a minute; limits are shared with other workstation tools. The API is unavailable in production.
+
+<!-- /coderabbit-ai-generated:v1 -->

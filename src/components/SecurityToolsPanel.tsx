@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
-import { parseSummary } from '../lib/securitySummary';
+import { parseSummary, REPORT_TTL_MS, reportExpiry } from '../lib/securitySummary';
 import type { sources } from '../../server/securityTools/service';
 
 type Summary = NonNullable<ReturnType<typeof parseSummary>>;
 type Dashboard = { sources: typeof sources; reports: Summary[] };
 const endpoint = '/api/shadowtools/security-reports';
+
+export function activeReports(reports: Summary[], now = Date.now()): Summary[] {
+  return reports.filter(report => reportExpiry(report) > now);
+}
 
 export function SeverityReport({ report }: { report: Summary }) {
   const json = JSON.stringify(report, null, 2);
@@ -56,7 +60,7 @@ export function SecurityToolsPanel() {
         ...(method === 'POST' ? { body, headers: { 'X-FX1-Report-Consent': consent ? 'yes' : 'no' } } : {}),
       });
       if (controller.signal.aborted) return;
-      setData(previous => ({ sources: result.sources ?? previous?.sources ?? [], reports: result.reports }));
+      setData(previous => ({ sources: result.sources ?? previous?.sources ?? [], reports: activeReports(result.reports) }));
       if (method === 'POST') setInput('');
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Report request failed.');
@@ -73,6 +77,15 @@ export function SecurityToolsPanel() {
     void request('GET');
     return () => { pending.current?.abort(); pending.current = null; };
   }, []);
+
+  useEffect(() => {
+    if (!data?.reports.length) return;
+    const expiry = Math.min(...data.reports.map(reportExpiry));
+    const timer = window.setTimeout(() => {
+      setData(current => current && { ...current, reports: activeReports(current.reports) });
+    }, Math.max(0, Math.min(expiry - Date.now(), REPORT_TTL_MS)));
+    return () => window.clearTimeout(timer);
+  }, [data]);
 
   return <section className="space-y-4 rounded-xl border border-slate-800 p-4">
     <h3 className="text-xl font-semibold">Security Tools Centre</h3>

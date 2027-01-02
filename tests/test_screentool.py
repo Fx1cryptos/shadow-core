@@ -23,8 +23,22 @@ def synthetic_png():
 
 
 class ScreenTests(unittest.TestCase):
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    @patch("shadow_core.tools.screentool.ocr.subprocess.run")
+    def test_rejects_tiff_before_ocr_even_with_png_filename(self, run, _which):
+        with TemporaryDirectory() as folder:
+            path = Path(folder, "screenshot.png")
+            with Image.new("I", (8, 8), 42) as image:
+                image.save(path, format="TIFF")
+            report = run_screen_action("image", path=path)
+            self.assertTrue(report["error"])
+            self.assertEqual(report["text"], "")
+            run.assert_not_called()
+
     def test_payment_labels_and_blank_lines(self):
-        for label in ["Cardholder", "Card #", "Security-code", "C V V", "CVC123", "PAN", "Payment", "Visa"]:
+        for label in ["Cardholder", "Card #", "Security-code", "C V V", "CVC123", "PAN", "Payment", "Visa",
+                      "American Express", "Valid until", "DebitCard", "CreditCard", "Master Card",
+                      "CardVerificationValue", "CardVerificationCode"]:
             with self.subTest(label=label):
                 text = redact_sensitive(label + " private\n   \nJane Doe\nClinic")
                 self.assertEqual(text, "[REDACTED]\n[REDACTED]\nClinic")
@@ -85,6 +99,29 @@ class ScreenTests(unittest.TestCase):
     @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value=None)
     def test_missing_ocr(self, _which):
         self.assertIn("Tesseract", extract_bytes(synthetic_png())["error"])
+
+    @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
+    @patch("shadow_core.tools.screentool.ocr.subprocess.run")
+    def test_upload_rejects_tiff_content(self, run, _which):
+        body = BytesIO()
+        with Image.new("RGB", (8, 8)) as image:
+            image.save(body, "TIFF")
+        with UploadServer(("127.0.0.1", 0), UploadHandler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with CloseConnection(server.server_port) as connection:
+                    connection.request("POST", "/drop", body.getvalue(), headers={
+                        "Content-Type": "application/octet-stream",
+                        "Origin": f"http://127.0.0.1:{server.server_port}",
+                    })
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 422)
+                    response.read()
+                run.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join()
 
     @patch("shadow_core.tools.screentool.ocr.shutil.which", return_value="/fixture/tesseract")
     def test_upload_bounds_and_origin(self, _which):

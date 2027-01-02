@@ -238,3 +238,53 @@ test('Gemini SDK HTTP failures classify authentication and rate limits safely', 
     });
   }
 });
+
+test('llama.cpp needs a ready single model, stays local, and detects disconnects', async t => {
+  const { probeLlamaCpp } = await import('./llamaCpp.ts');
+  const before = process.env.FX1_LLAMACPP_ENABLED;
+  t.after(() => {
+    if (before === undefined) delete process.env.FX1_LLAMACPP_ENABLED;
+    else process.env.FX1_LLAMACPP_ENABLED = before;
+  });
+  process.env.FX1_LLAMACPP_ENABLED = 'true';
+  const fetcher: typeof fetch = async (url, init) => {
+    assert.equal(init?.redirect, 'error');
+    assert.equal(new URL(String(url)).origin, 'http://127.0.0.1:8080');
+    switch (new URL(String(url)).pathname) {
+      case '/health': return jsonResponse({ status: 'ok' });
+      case '/v1/models': return jsonResponse({ data: [{ id: 'fixture' }] });
+      case '/v1/chat/completions':
+        assert.equal(JSON.parse(String(init?.body)).messages[1].content, 'hello');
+        return jsonResponse({ model: 'fixture', choices: [{ message: { content: 'local answer' } }] });
+      default: throw new Error('Unexpected route');
+    }
+  };
+  const ready = await probeLlamaCpp(fetcher);
+  assert.equal(ready.reachable, true);
+  assert.equal(selectBrainProvider([provider('gemini'), ready], undefined, true).id, 'llamacpp');
+  const answer = await requestBrainProvider(ready, 'hello', 'system', '', { fetcher });
+  assert.equal(answer.content, 'local answer');
+  await assert.rejects(requestBrainProvider(ready, 'hello', 'system', '', {
+    fetcher: async () => jsonResponse({ model: 'different', choices: [{ message: { content: 'wrong' } }] }),
+  }), BrainProviderError);
+  assert.equal((await probeLlamaCpp(async () => { throw new Error('disconnected'); })).reachable, false);
+  assert.equal((await probeLlamaCpp(async () => jsonResponse({ status: 'ok', data: [] }))).reachable, false);
+});
+
+test('reply delivery is one-shot, explicitly addressed and discarded after disconnect', async () => {
+  const { createReplyChannel } = await import('./ownerUpdates.ts');
+  const channel = createReplyChannel();
+  const controller = new AbortController();
+  const first = channel.receive('a', 'phone', controller.signal);
+  assert.ok(first);
+  assert.equal(channel.receive('a', 'phone', controller.signal), undefined);
+  const reply = { interactionId: 'id', answer: 'private' };
+  channel.offer('b', 'phone', reply);
+  channel.offer('a', 'laptop', reply);
+  controller.abort();
+  assert.equal(await first, undefined);
+  channel.offer('a', 'phone', reply);
+  const second = channel.receive('a', 'phone', new AbortController().signal);
+  channel.offer('a', 'phone', { ...reply, answer: 'new' });
+  assert.equal((await second)?.answer, 'new');
+});

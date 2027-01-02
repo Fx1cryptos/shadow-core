@@ -1,5 +1,5 @@
 import type { ModuleRegistration, SystemHealthSnapshot } from '../src/types/fx1.ts';
-import { getProviderStatuses } from './brain.ts';
+import { getProviderStatuses, modelHeartbeat } from './brain.ts';
 import { checkStorageHealth, loadState } from './store.ts';
 import { validateOllamaBaseUrl } from './brainProviders.ts';
 
@@ -14,6 +14,10 @@ let lastConnectivityCheckAt = 0;
 export function recordHeartbeatBeat(): void {
   heartbeatCount += 1;
   lastHeartbeatAt = new Date().toISOString();
+}
+
+export function supervisorSnapshot() {
+  return { supervisorRunning, lastHeartbeatAt: heartbeatCount ? lastHeartbeatAt : null };
 }
 
 export function setSupervisorStatus(running: boolean): void {
@@ -57,7 +61,7 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
   const pendingTasks = state.tasks.filter((t) => t.status === 'queued' || t.status === 'running');
 
   const brainReachable = providers.some((p) => p.id !== 'deterministic' && p.reachable);
-  const localLlmReachable = providers.some((p) => p.id === 'ollama' && p.reachable);
+  const lastResponse = modelHeartbeat();
 
   const nowIso = new Date().toISOString();
 
@@ -94,11 +98,13 @@ export async function buildSystemHealthSnapshot(forceProbe = false): Promise<Sys
       version: '1.0.0',
       capabilities: ['reasoning', 'evidence-correlation', 'provider-abstraction', 'offline-fallback'],
       state: 'ready',
-      health: brainReachable || localLlmReachable ? 'healthy' : 'degraded',
+      health: brainReachable ? 'healthy' : 'degraded',
       lastCheckedAt: nowIso,
       metrics: {
         activeProviders: providers.filter((p) => p.reachable && p.kind !== 'deterministic').length,
         deterministicReady: true,
+        ...(lastResponse && { lastResponseAt: lastResponse.at, lastProvider: lastResponse.provider,
+          lastResponseMs: lastResponse.durationMs }),
       },
     },
     {

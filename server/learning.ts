@@ -1,6 +1,22 @@
+import { configuredOwner } from './ownerPolicy.ts';
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { NeonStoreUnavailableError, withAccountTransaction } from './neonStore.ts';
+
+export const approvedLineage = `WITH RECURSIVE approved_lineage AS (
+      SELECT record_id, supersedes_id, kind = 'instruction' AS is_instruction
+        FROM fx1_learning_records
+       WHERE account_id = $1 AND status = 'approved' AND supersedes_id IS NULL
+      UNION ALL
+      SELECT child.record_id, child.supersedes_id, parent.is_instruction OR child.kind = 'instruction'
+        FROM fx1_learning_records child
+        JOIN approved_lineage parent ON child.supersedes_id = parent.record_id
+       WHERE child.account_id = $1 AND child.status = 'approved'
+    ), superseded AS (
+      SELECT DISTINCT supersedes_id AS record_id
+        FROM approved_lineage
+       WHERE supersedes_id IS NOT NULL
+    ) `;
 
 const DEVICE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -137,14 +153,20 @@ export async function authenticateDevice(
        SET last_seen_at = now()
      WHERE account_id = $1 AND device_id = $2
        AND credential_hash = $3 AND revoked_at IS NULL
+       AND ((to_jsonb(fx1_devices)->>'enrollment_expires_at')::timestamptz IS NULL
+            OR (to_jsonb(fx1_devices)->>'enrollment_expires_at')::timestamptz > clock_timestamp())
+       AND EXISTS (
+         SELECT 1 FROM fx1_accounts a WHERE a.account_id = $1
+           AND (to_jsonb(a)->>'heart_owner_id' IS NULL OR to_jsonb(a)->>'heart_owner_id' = $4)
+       )
      RETURNING device_id`,
-    [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken)],
+    [credential.accountId, credential.deviceId, tokenHash(credential.deviceToken), configuredOwner(credential.accountId)],
   );
   credential.recheck?.();
   if (!result.rowCount) throw new LearningRequestError('Registered device is invalid or revoked.', 401);
 }
 
-function appendEvent(
+export function appendEvent(
   client: PoolClient,
   accountId: string,
   deviceId: string | null,
@@ -477,22 +499,8 @@ export async function loadApprovedKnowledge(
     // revision must never make an older approved predecessor reappear.
     const selectColumns = `record_id, title, content, source_name, source_sha256, confidence, version,
               COALESCE(to_jsonb(fx1_learning_records)->>'category', 'general') AS category, updated_at`;
-    const lineage = `WITH RECURSIVE approved_lineage AS (
-      SELECT record_id, supersedes_id, kind = 'instruction' AS is_instruction
-        FROM fx1_learning_records
-       WHERE account_id = $1 AND status = 'approved' AND supersedes_id IS NULL
-      UNION ALL
-      SELECT child.record_id, child.supersedes_id, parent.is_instruction OR child.kind = 'instruction'
-        FROM fx1_learning_records child
-        JOIN approved_lineage parent ON child.supersedes_id = parent.record_id
-       WHERE child.account_id = $1 AND child.status = 'approved'
-    ), superseded AS (
-      SELECT DISTINCT supersedes_id AS record_id
-        FROM approved_lineage
-       WHERE supersedes_id IS NOT NULL
-    ) `;
     const retrieval = await client.query(
-      `${lineage}
+      `${approvedLineage}
        , instructions AS (
          SELECT ${selectColumns}, 'instruction'::text AS kind, 'instruction'::text AS retrieval_bucket
            FROM fx1_learning_records

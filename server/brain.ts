@@ -1,3 +1,4 @@
+import { probeLlamaCpp, localJson } from './llamaCpp.ts';
 import { enabled, reserveCloudCall } from './providerPolicy.ts';
 import { createAltare } from './altare.ts';
 import crypto from 'node:crypto';
@@ -16,6 +17,11 @@ import { filterEvidenceForBrainCloud } from './evidencePrivacy.ts';
 import { memoryContextForProvider } from './mindBrainContext.ts';
 import { workstationBrainEvidence } from './brainHistory.ts';
 import { requestBrainProvider, validateOllamaBaseUrl, withDeterministicFallback } from './brainProviders.ts';
+let lastModelSuccess: { provider: AIProviderId; at: string; durationMs: number } | undefined;
+export function modelHeartbeat() {
+  return lastModelSuccess && { ...lastModelSuccess };
+}
+
 export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean; models: string[] }> {
   try {
     const origin = validateOllamaBaseUrl(baseUrl);
@@ -29,7 +35,7 @@ export async function probeOllama(baseUrl: string): Promise<{ reachable: boolean
         redirect: 'error',
       });
       if (!res.ok) return { reachable: false, models: [] };
-      const data = await res.json() as { models?: unknown };
+      const data = await localJson(res) as { models?: unknown };
       if (!Array.isArray(data.models) || data.models.some((model) =>
         typeof model !== 'object' || model === null || typeof (model as { name?: unknown }).name !== 'string')) {
         return { reachable: false, models: [] };
@@ -59,8 +65,10 @@ export function cloudProviderConfiguration() {
 export async function getProviderStatuses(internetConnected: boolean): Promise<ProviderStatus[]> {
   const state = loadState();
   const { groqConfigured, openrouterConfigured, geminiConfigured, openaiConfigured, anthropicConfigured, cerebrasConfigured } = cloudProviderConfiguration();
-  const ollamaProbe = enabled('ollama') ? await probeOllama(state.settings.ollamaBaseUrl)
-    : { reachable: false, models: [] };
+  const [llama, ollamaProbe] = await Promise.all([
+    probeLlamaCpp(),
+    enabled('ollama') ? probeOllama(state.settings.ollamaBaseUrl) : { reachable: false, models: [] },
+  ]);
   const optional = (id: 'groq' | 'openrouter', configured: boolean): ProviderStatus => ({
     id, name: id === 'groq' ? 'Groq' : 'OpenRouter', kind: 'cloud', configured,
     activeModel: process.env[id.toUpperCase() + '_MODEL']?.trim() || '',
@@ -69,6 +77,7 @@ export async function getProviderStatuses(internetConnected: boolean): Promise<P
   });
 
   const statuses: ProviderStatus[] = [
+    llama,
     optional('groq', groqConfigured), optional('openrouter', openrouterConfigured),
     {
       id: 'gemini',
@@ -160,7 +169,7 @@ export function selectBrainProvider(
   internetConnected: boolean,
 ): ProviderStatus {
   const eligible = (provider: ProviderStatus) => provider.id === 'deterministic' ||
-    (provider.id === 'ollama' ? provider.reachable :
+    (provider.kind === 'local' ? provider.reachable :
       provider.kind === 'cloud' && provider.configured && internetConnected);
   if (preferredProvider) {
     const requested = statuses.find((provider) => provider.id === preferredProvider && eligible(provider));
@@ -169,8 +178,8 @@ export function selectBrainProvider(
   }
 
   const order: AIProviderId[] = internetConnected
-    ? ['gemini', 'ollama', 'openai', 'anthropic', 'cerebras', 'deterministic']
-    : ['ollama', 'deterministic'];
+    ? ['llamacpp', 'ollama', 'gemini', 'openai', 'anthropic', 'cerebras', 'deterministic']
+    : ['llamacpp', 'ollama', 'deterministic'];
   for (const id of order) {
     const candidate = statuses.find((provider) => provider.id === id && eligible(provider));
     if (candidate) return candidate;
@@ -450,8 +459,8 @@ export async function queryBrain(params: {
 
   if (chosen.id === 'deterministic') {
     const reason = !params.internetConnected
-      ? 'Offline Mode Active: Cloud AI providers are unreachable and no local Ollama LLM daemon was detected. Running FX1 Deterministic Local Engine.'
-      : 'No cloud or local LLM provider is currently configured/reachable. Running FX1 Deterministic Local Engine.';
+      ? 'Offline Mode Active: Cloud AI providers are unreachable and no generative provider was selected or available. Running FX1 Deterministic Local Engine.'
+      : 'No generative provider selected or available. Running FX1 Deterministic Local Engine.';
     return runDeterministicBrain(
       params.prompt,
       scopes,
@@ -463,6 +472,7 @@ export async function queryBrain(params: {
     );
   }
 
+  const started = performance.now();
   const outcome = await withDeterministicFallback(
     params.signal,
     async () => {
@@ -484,6 +494,8 @@ export async function queryBrain(params: {
   if ('offlineFallback' in outcome && typeof outcome.offlineFallback === 'boolean') {
     return outcome as Omit<BrainMessage, 'id' | 'role' | 'createdAt'>;
   }
+  lastModelSuccess = { provider: chosen.id, at: new Date().toISOString(),
+    durationMs: Math.round(performance.now() - started) };
   if (!outcome.structured) {
     return {
       content: outcome.content,

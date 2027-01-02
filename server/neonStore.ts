@@ -1,3 +1,4 @@
+import { TENANT_TABLES } from './migrationPreflight.ts';
 import { createHash } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 
@@ -169,6 +170,20 @@ function getPool(): Pool {
   return pool;
 }
 
+// Require the effective runtime role to be subject to forced RLS on every tenant table.
+// Schema names are supplied by the server, never by a request.
+export async function runtimeIsolation(client: PoolClient, schema = 'public') {
+  const result = await client.query(
+    `SELECT count(*)::int AS present,
+            bool_and(c.relrowsecurity AND c.relforcerowsecurity AND pg_catalog.row_security_active(c.oid)) AS isolated
+       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = ANY($2::text[]) AND c.relkind = 'r'`,
+    [schema, TENANT_TABLES]);
+  const row = result.rows[0];
+  if (row?.present !== TENANT_TABLES.length) return 'schema_missing';
+  return row.isolated === true ? 'available' : 'unavailable';
+}
+
 export async function withAccountTransaction<T>(
   accountId: string,
   operation: (client: PoolClient) => Promise<T>,
@@ -181,6 +196,8 @@ export async function withAccountTransaction<T>(
   let discardClient = false;
   try {
     await client.query('BEGIN');
+    await client.query('SET LOCAL search_path = pg_catalog, public, pg_temp');
+    if (await runtimeIsolation(client) !== 'available') throw new NeonStoreUnavailableError();
     await client.query("SELECT set_config('app.fx1_account_id', $1, true)", [accountId]);
     await client.query(
       'INSERT INTO fx1_accounts (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING',
@@ -216,14 +233,10 @@ export async function checkNeonConnection(): Promise<{
   try {
     const client = await acquireClient();
     try {
-      const result = await client.query<{ learningTable: string | null }>(
-        "SELECT to_regclass('public.fx1_learning_records')::text AS \"learningTable\"",
-      );
-      if (!result.rows[0]?.learningTable) return { state: 'schema_missing' };
+      return { state: await runtimeIsolation(client) };
     } finally {
       client.release();
     }
-    return { state: 'available' };
   } catch {
     return { state: 'unavailable' };
   }

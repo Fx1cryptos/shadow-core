@@ -138,6 +138,7 @@ test('rollback uncertainty discards the client before another account can use th
     const current = clientId;
     return {
       query: async (sql: string, parameters?: unknown[]) => {
+        if (sql.includes('row_security_active')) return { rows: [{ present: 6, isolated: true }] };
         if (sql.startsWith('SELECT set_config')) checkedAccounts.push(parameters?.[0]);
         if (sql === 'ROLLBACK' && current === 1) throw new Error('synthetic unconfirmed rollback');
       },
@@ -192,7 +193,10 @@ test('drain blocks late checkout after verification and lets an admitted transac
   t.mock.method(pg.Pool.prototype, 'connect', async () => {
     calls.push('checkout');
     return {
-      query: async (statement: string) => { calls.push(statement); },
+      query: async (statement: string) => {
+        calls.push(statement);
+        if (statement.includes('row_security_active')) return { rows: [{ present: 6, isolated: true }] };
+      },
       release: () => { calls.push('release'); },
     };
   });

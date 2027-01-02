@@ -25,7 +25,8 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
   const [transcript, setTranscript] = useState('');
   const [interimText, setInterimText] = useState('');
   const [micLevel, setMicLevel] = useState(0); // Real RMS meter 0..100
-  const [ttsEnabled, setTtsEnabled] = useState(true);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+  const speechAllowed = useRef(false);
   const [recordedAudio, setRecordedAudio] = useState<Blob | null>(null);
   const [transcriptionSource, setTranscriptionSource] = useState<'browser' | 'gemini' | 'typed' | null>(null);
   const [lastSpokenReply, setLastSpokenReply] = useState<string | null>(null);
@@ -75,6 +76,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
   useEffect(() => {
     return () => {
       stopListening();
+      speechAllowed.current = false;
       stopSpeaking();
     };
   }, []);
@@ -251,7 +253,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
       });
       const reply = await onDispatchToBrain(clean, confirmation.consentToken, transcriptSha256);
       setLastSpokenReply(reply);
-      if (reply && ttsEnabled) {
+      if (reply && speechAllowed.current) {
         speakLocalText(reply);
       }
       setTranscript('');
@@ -336,6 +338,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
             type="button"
             onClick={() => {
               const next = !ttsEnabled;
+              speechAllowed.current = next;
               setTtsEnabled(next);
               if (!next) stopSpeaking();
             }}
@@ -421,7 +424,7 @@ export const EarsPanel: React.FC<EarsPanelProps> = ({
                 Replay Speech
               </button>
             </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-200 line-clamp-4">
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-200 break-words whitespace-pre-wrap">
               {lastSpokenReply}
             </p>
           </div>

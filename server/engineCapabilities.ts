@@ -1,3 +1,4 @@
+import { probeLlamaCpp } from './llamaCpp.ts';
 import type { Express } from 'express';
 import type { createApplicationWork } from './applicationWork.ts';
 import { cloudProviderConfiguration, probeOllama } from './brain.ts';
@@ -11,24 +12,26 @@ type Probes = { storage: typeof checkNeonConnection; local: typeof probeOllama }
 
 async function inspectEngine(probes: Probes) {
   const { airGapForced, ollamaBaseUrl } = loadState().settings;
-  const [storage, local] = await Promise.all([
+  const [storage, local, llama] = await Promise.all([
     probes.storage().catch(() => ({ state: 'unavailable' as const })),
     enabled('ollama') ? probes.local(ollamaBaseUrl).catch(() => ({ reachable: false, models: [] })) : null,
+    probeLlamaCpp(),
   ]);
   const memory: Health = storage.state === 'available' || storage.state === 'not_configured'
     ? storage.state : 'unavailable';
   const ollama: Health = !local ? 'disabled' : !ollamaBaseUrl ? 'not_configured'
     : local.reachable && local.models[0]?.trim() ? 'available' : 'unavailable';
-  return { memory, ollama, airGapForced };
+  return { memory, ollama, llama, airGapForced };
 }
 
-function declaration({ memory, ollama, airGapForced }: Awaited<ReturnType<typeof inspectEngine>>) {
+function declaration({ memory, ollama, llama, airGapForced }: Awaited<ReturnType<typeof inspectEngine>>) {
   // No inference or cloud probes. A configured credential is not evidence of liveness.
   const cloud = (id: string, configured: boolean): Health =>
     airGapForced || !enabled(id) ? 'disabled' : configured ? 'unverified' : 'not_configured';
   const config = cloudProviderConfiguration();
   const providers = {
     deterministic: 'available',
+    ...(llama.configured ? { llamacpp: llama.reachable ? 'available' as const : 'unavailable' as const } : {}),
     ollama,
     gemini: cloud('gemini', config.geminiConfigured),
     openai: cloud('openai', config.openaiConfigured),

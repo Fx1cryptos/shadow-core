@@ -10,11 +10,16 @@ const account = (x: unknown): x is string => typeof x === 'string' && /^fx1_[a-f
 export const device = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(x);
 
-export function accountOwner(id: unknown, owner: unknown): boolean {
-  if (!account(id) || typeof owner !== 'string' || !owner) return false;
+export function configuredOwner(id: unknown): string | null {
+  if (!account(id)) return null;
   try {
-    return JSON.parse(process.env.FX1_HEART_ACCOUNT_OWNERS || '{}')[id] === owner;
-  } catch { return false; }
+    const owner = JSON.parse(process.env.FX1_HEART_ACCOUNT_OWNERS || '{}')[id];
+    return typeof owner === 'string' && owner.trim() ? owner : null;
+  } catch { return null; }
+}
+
+export function accountOwner(id: unknown, owner: unknown): boolean {
+  return typeof owner === 'string' && configuredOwner(id) === owner;
 }
 
 export const platforms = ['windows', 'kali-wsl2', 'iphone', 'itel-android', 'samsung-ue37d6500'] as const;
