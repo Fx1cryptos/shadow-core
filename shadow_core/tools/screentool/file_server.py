@@ -1,6 +1,7 @@
 """Loopback-only upload and extraction. No raw image files are written."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+from time import monotonic
 
 from .ocr import MAX_BYTES, extract_bytes, failure
 
@@ -47,6 +48,8 @@ class UploadHandler(BaseHTTPRequestHandler):
         length = int(lengths[0])
         if not 0 < length <= MAX_BYTES:
             return self.send(413, failure("Image exceeds the upload limit or is empty."))
+        if not self.server.admit_upload():
+            return self.send(429, failure("Upload limit reached. Try again in a minute."))
         try:
             data = self.rfile.read(length)
         except TimeoutError:
@@ -56,6 +59,18 @@ class UploadHandler(BaseHTTPRequestHandler):
 
 
 class UploadServer(HTTPServer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.uploads = []
+
+    def admit_upload(self):
+        now = monotonic()
+        self.uploads = [t for t in self.uploads if now - t < 60]
+        if len(self.uploads) >= 6:
+            return False
+        self.uploads.append(now)
+        return True
+
     def get_request(self):
         sock, address = super().get_request()
         sock.settimeout(5)

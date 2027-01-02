@@ -29,6 +29,12 @@ class ScreenTests(unittest.TestCase):
                 text = redact_sensitive(label + " private\n   \nJane Doe\nClinic")
                 self.assertEqual(text, "[REDACTED]\n[REDACTED]\nClinic")
 
+    def test_suppress_sensitive_text_even_without_digits(self):
+        for label in ["PIN", "EXP", "Passcode", "Password", "OTP", "Verification code"]:
+            with self.subTest(label=label):
+                self.assertEqual(redact_sensitive(label + ": private\nsecret\nNotes"),
+                                 "[REDACTED]\n[REDACTED]\nNotes")
+
     def test_redaction(self):
         text = redact_sensitive("Receipt 9182\nCard number: 4000 0000 0000 0002\nJane Doe\nCVV\n１２３\nClinic")
         for value in ["9182", "4000", "0002", "１２３", "Jane Doe", "CVV"]:
@@ -77,9 +83,19 @@ class ScreenTests(unittest.TestCase):
                 self.assertEqual(request("GET", "/"), 200)
                 self.assertEqual(request("GET", "/../"), 404)
                 self.assertEqual(request("POST", "/drop", b"x"), 403)
-                self.assertEqual(request("POST", "/drop", b"x", headers), 422)
+                with patch("shadow_core.tools.screentool.file_server.monotonic", return_value=0):
+                    self.assertEqual(request("POST", "/drop", b"x", headers), 422)
                 self.assertEqual(request("POST", "/drop", b"", dict(headers, **{
                     "Content-Length": str(MAX_BYTES + 1)})), 413)
+                with patch("shadow_core.tools.screentool.file_server.extract_bytes",
+                           return_value={"error": None}) as ocr:
+                    with patch("shadow_core.tools.screentool.file_server.monotonic", return_value=60):
+                        for _ in range(6):
+                            self.assertEqual(request("POST", "/drop", b"x", headers), 200)
+                        self.assertEqual(request("POST", "/drop", b"x", headers), 429)
+                        self.assertEqual(ocr.call_count, 6)
+                    with patch("shadow_core.tools.screentool.file_server.monotonic", return_value=120):
+                        self.assertEqual(request("POST", "/drop", b"x", headers), 200)
             finally:
                 server.shutdown()
                 thread.join()

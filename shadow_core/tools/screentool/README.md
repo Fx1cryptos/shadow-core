@@ -16,7 +16,13 @@ python -m shadow_core.tools.screentool directory ./screen_drops --json
 python -m shadow_core.tools.screentool serve --port 8089
 ```
 
-Set `SHADOWCORE_SCREEN_DROPS_DIR` in the shell for the default CLI directory. Open the URL printed by `serve` on the same machine; the uploader binds only to loopback and processes uploads in memory. Transfer an image from your phone using your preferred file transfer and open it locally. Limits: 4 MiB compressed, 8 megapixels, one image frame, 32 directory entries, and 12 seconds for Tesseract per image.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bbc9777b9f3567b307452e94b8fe82ae103826cf0a44b933f2229d96af909ba3 -->
+
+Set `SHADOWCORE_SCREEN_DROPS_DIR` in the shell for the default CLI directory. Open the URL printed by `serve` on the same machine; the uploader binds only to loopback and processes uploads in memory. Transfer an image from your phone using your preferred file transfer and open it locally. Limits: 4 MiB compressed, 8 megapixels, one image frame, 32 directory entries, and 12 seconds for Tesseract per image. The local form accepts six uploads per rolling minute across all tabs. Invalid image content counts toward this limit. Review redacted text before export: OCR may misread labels.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Scanners → Screen Reader** uploads a screenshot with consent to `POST /api/shadowtools/screentool/image`. This development-only endpoint requires a workstation administrator, and the configured HEART owner for an account-bound workstation. Set `SHADOWCORE_PYTHON` to the Python executable of your virtual environment if needed. Audit records include the operation and outcome, without OCR text, paths or images. Exports are opt-in redacted JSON.
 
