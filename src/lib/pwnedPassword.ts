@@ -5,7 +5,7 @@ export async function checkPwnedPassword(password: string, signal: AbortSignal, 
   signal.throwIfAborted();
   const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('').toUpperCase();
   const { range } = await request<{ range: string }>('/api/emailosint/password-range', {
-    method: 'POST', signal, body: JSON.stringify({ prefix: hash.slice(0, 5) }),
+    method: 'POST', signal, body: JSON.stringify({ prefix: hash.slice(0, 5), authorized: true }),
   });
   signal.throwIfAborted();
   return range.split('\n').some(line => {
