@@ -1,0 +1,17 @@
+{
+  "snort": "Snort",
+  "ossec": "OSSEC / Wazuh",
+  "tshark": "Wireshark / TShark",
+  "autopsy": "Autopsy",
+  "nmap": "Nmap",
+  "metasploit": "Metasploit",
+  "burp": "Burp Suite",
+  "openvas": "OpenVAS / Greenbone",
+  "nikto": "Nikto",
+  "hashcat": "Hashcat",
+  "sqlmap": "SQLmap",
+  "aircrack": "Aircrack-ng",
+  "john": "John the Ripper",
+  "maltego": "Maltego",
+  "set": "SEToolkit"
+}

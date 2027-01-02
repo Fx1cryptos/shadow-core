@@ -2,6 +2,9 @@ import 'dotenv/config';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
+import { shadowToolsRouter } from './server/shadowTools/routes.ts';
+import { emailOsintRouter } from './server/emailOsint/routes.ts';
+import { openInvestigationMind } from './server/emailOsint/mind.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -89,6 +92,7 @@ import { resolveStartupConfig, RestoreAuthorizationHoldError } from './server/st
 import { earsConsentManager, InvalidAudioPayloadError, verifyAudioConsent } from './server/earsConsent.ts';
 import {
   acquireSingleProcessLock,
+  DATA_DIR,
   PersistentStateLockError,
   appendAuditLog,
   correctMindMemory,
@@ -236,6 +240,15 @@ async function startServer() {
       if (req.path.startsWith('/api/integrations/white-hacker/v1/')) return next();
       res.status(404).end();
     });
+  }
+  const emailMind = startupMode === 'development'
+    ? openInvestigationMind(path.join(DATA_DIR, 'emailosint.sqlite'))
+    : undefined;
+  if (emailMind) {
+    app.use('/api/emailosint', emailOsintRouter({ mind: emailMind, track, workstationAccount: scopeAccountId }));
+  }
+  if (startupMode === 'development') {
+    app.use('/api/shadowtools', shadowToolsRouter({ track, workstationAccount: scopeAccountId }));
   }
   app.use(express.json({
     limit: '10mb',
@@ -1622,6 +1635,8 @@ async function startServer() {
     if (draining) return;
     draining = true;
     probes.stop();
+    const started = performance.now();
+    console.log(JSON.stringify({ event: 'shutdown_started', mode: startupMode }));
     const applicationDrained = applicationWork.drain();
     beginNeonDrain();
     const deadline = setTimeout(() => {
@@ -1639,6 +1654,11 @@ async function startServer() {
       const failed = results.some((result) => result.status === 'rejected');
       let code = failed || process.exitCode ? 1 : 0;
       try {
+        emailMind?.close();
+      } catch {
+        code = 1;
+      }
+      try {
         await closeNeonPool();
       } catch {
         code = 1;
@@ -1646,6 +1666,7 @@ async function startServer() {
       clearTimeout(deadline);
       if (!releaseOwnedLock()) code = 1;
       if (code) console.error('SHADOWCORE shutdown cleanup failed.');
+      console.log(JSON.stringify({ event: 'shutdown_complete', code, elapsedMs: Math.round(performance.now() - started) }));
       process.exit(code);
     })();
   }
@@ -1660,7 +1681,7 @@ async function startServer() {
   httpServer.listen(port, host, () => {
     if (draining) return;
     probes.ready();
-    console.log('SHADOWCORE HTTP listener ready.');
+    console.log(JSON.stringify({ event: 'listener_ready', mode: startupMode, message: 'SHADOWCORE HTTP listener ready.' }));
   });
 }
 

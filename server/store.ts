@@ -164,7 +164,7 @@ export interface ReviewMindMemoryInput {
   decision: 'approve' | 'reject';
 }
 
-const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
+export const DATA_DIR = path.resolve(process.env.FX1_DATA_DIR?.trim() || path.join(process.cwd(), '.fx1-data'));
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
 const PROCESS_LOCK_DIR = path.join(DATA_DIR, '.shadowcore-process-lock');
