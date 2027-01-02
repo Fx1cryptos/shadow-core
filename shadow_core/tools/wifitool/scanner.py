@@ -54,7 +54,7 @@ def parse(text, platform):
                       for part in re.findall(r"((?:\\.|[^:\\])*)(?::|$)", line)[:5]]
             if len(values) == 5:
                 ssid, bssid, channel, sec, signal = values
-                result.append(row(ssid, bssid, channel, "Open" if sec == "--" else sec, signal, "percent"))
+                result.append(row(ssid, bssid, channel, "Open" if sec in ("", "--") else sec, signal, "percent"))
         return result
     result = []
     ssid, auth, entry = "", "", None
@@ -67,10 +67,13 @@ def parse(text, platform):
                 ssid, auth = match[2], ""
             else:
                 entry = [ssid, match[2], None, auth, None]
-        elif match := re.fullmatch(r"\s*(Authentication|Signal|Channel)\s*:\s*(.*)", line, re.I):
+        elif match := re.fullmatch(r"\s*(Authentication|Encryption|Signal|Channel)\s*:\s*(.*)", line, re.I):
             key, value = match[1].lower(), match[2]
             if key == "authentication":
                 auth = value
+            elif key == "encryption":
+                if value.upper() not in ("NONE", "NO ENCRYPTION"):
+                    auth = f"{auth} {value}".strip()
             elif entry:
                 entry[2 if key == "channel" else 4] = value.rstrip("% ")
     if entry:
@@ -88,6 +91,8 @@ def diagnostics(networks):
         sec = n["encryption"].upper()
         if re.search(r"\b(?:WEP|TKIP|WPA)(?![23])\b", sec):
             n["security"] = "legacy"
+        elif "OWE_TRANSITION" in sec:
+            n["security"] = "unknown"
         elif "OWE" in sec:
             n["security"] = "encrypted_without_authentication"
         elif sec == "OPEN" or sec == "[ESS]":

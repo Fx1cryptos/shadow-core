@@ -3,8 +3,10 @@ import re
 import unicodedata
 
 PAYMENT = re.compile(
-    r"\b(?:cvv\d?|cvc\d?|cid|(?:card|account)\s*(?:number|no\b)|security\s*code|"
-    r"expir(?:y|ation|es)|exp\s*date|valid\s*thru)\b", re.I
+    r"\b(?:c[\W_]*v[\W_]*[vc]|cid|pan|card(?:[\W_]*holder|[\W_]*number)?|"
+    r"account[\W_]*(?:number|no)|security[\W_]*code|payment|visa|mastercard|amex|"
+    r"expir(?:y|ation|es)|exp[\W_]*date|valid[\W_]*thr(?:u|ough))"
+    r"(?![^\W\d_])", re.I
 )
 
 
@@ -13,11 +15,13 @@ def redact_sensitive(text):
     hide_next = False
     for line in text.splitlines():
         normalized = unicodedata.normalize("NFKC", line)
-        sensitive = PAYMENT.search(normalized)
+        normalized = "".join(c for c in normalized if c.isprintable() or c == "\t")
+        if not normalized.strip():
+            continue
+        sensitive = PAYMENT.search(normalized.replace("_", " "))
         if hide_next or sensitive:
             lines.append("[REDACTED]")
         else:
-            lines.append("".join("*" if c.isnumeric() else c for c in normalized
-                                 if c.isprintable() or c == "\t"))
+            lines.append("".join("*" if c.isnumeric() else c for c in normalized))
         hide_next = bool(sensitive)
     return "\n".join(lines)

@@ -4,12 +4,19 @@ import unittest
 from unittest.mock import patch
 
 from shadow_core.tools.wifitool import get_wifi_capabilities, run_wifi_action
-from shadow_core.tools.wifitool.scanner import parse
+from shadow_core.tools.wifitool.scanner import diagnostics, parse
 
 PKG = "shadow_core.tools.wifitool"
 
 
 class WifiTests(unittest.TestCase):
+    def test_security_and_channel_counts(self):
+        records = parse("SSID 1 : Test\nAuthentication : Open\nEncryption : WEP\n"
+                        "BSSID 1 : aa:bb:cc:dd:ee:ff\nChannel : 6", "windows")
+        records += parse(r"Lab:AA\:BB\:CC\:DD\:EE\:FF:6::90", "linux")
+        self.assertEqual(diagnostics(records)["channel_counts"], {6: 1})
+        self.assertEqual([n["security"] for n in records], ["legacy", "open"])
+
     def test_capabilities(self):
         for system, env, expected in [("linux", {}, "linux"), ("linux", {"TERMUX_VERSION": "1"}, "termux"),
                                       ("win32", {}, "windows"), ("darwin", {}, "darwin")]:

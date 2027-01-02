@@ -63,7 +63,7 @@ def extract_bytes(data):
         text = redact_sensitive("\n".join(" ".join(words) for words in lines.values()))
         return {"text": text[:14000], "confidence": round(sum(scores) / len(scores) / 100, 3) if scores else None,
                 "sensitive_data_redacted": True, "error": None}
-    except (OSError, ValueError, RuntimeError, KeyError, IndexError, Image.DecompressionBombError,
+    except (csv.Error, OSError, ValueError, RuntimeError, KeyError, IndexError, Image.DecompressionBombError,
             Image.DecompressionBombWarning, subprocess.SubprocessError, TypeError):
         return failure("Cannot read image or OCR did not finish.")
 

@@ -76,7 +76,7 @@ export function shadowToolsRouter(options: {
   let busy = false;
   const operators = new Map<string, number>();
   router.use((_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
-  router.use(requireAuth(['admin', 'analyst']));
+  router.use(requireAuth());
 
   function audit(req: AuthenticatedRequest, operation: string, outcome: 'allowed' | 'denied' | 'error') {
     appendAuditLog({ actor: req.operator!.id, role: req.operator!.role, action: 'shadowtools:' + operation,
@@ -84,6 +84,12 @@ export function shadowToolsRouter(options: {
   }
 
   router.use((req: AuthenticatedRequest, res, next) => {
+    // Keep client-controlled paths out of role-denial audit records.
+    if (!['admin', 'analyst'].includes(req.operator!.role)) {
+      audit(req, 'access', 'denied');
+      res.status(403).json({ error: 'Insufficient role permissions' });
+      return;
+    }
     if (Date.now() >= reset) {
       reset = Date.now() + 60_000;
       started = 0;

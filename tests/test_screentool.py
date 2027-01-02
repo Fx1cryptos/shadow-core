@@ -23,6 +23,12 @@ def synthetic_png():
 
 
 class ScreenTests(unittest.TestCase):
+    def test_payment_labels_and_blank_lines(self):
+        for label in ["Cardholder", "Card #", "Security-code", "C V V", "CVC123", "PAN", "Payment", "Visa"]:
+            with self.subTest(label=label):
+                text = redact_sensitive(label + " private\n   \nJane Doe\nClinic")
+                self.assertEqual(text, "[REDACTED]\n[REDACTED]\nClinic")
+
     def test_redaction(self):
         text = redact_sensitive("Receipt 9182\nCard number: 4000 0000 0000 0002\nJane Doe\nCVV\n１２３\nClinic")
         for value in ["9182", "4000", "0002", "１２３", "Jane Doe", "CVV"]:
@@ -45,6 +51,8 @@ class ScreenTests(unittest.TestCase):
             self.assertEqual(len(run_screen_action("directory", dir_path=folder)["results"]), 1)
         self.assertEqual(run.call_args.args[0], ["/fixture/tesseract", "stdin", "stdout", "tsv"])
         self.assertIsNotNone(extract_bytes(b"not an image")["error"])
+        run.return_value = subprocess.CompletedProcess([], 0, tsv.encode() + b"x" * 150000, b"")
+        self.assertIsNotNone(extract_bytes(data)["error"])
         run.side_effect = subprocess.TimeoutExpired([], 12)
         self.assertIsNotNone(extract_bytes(data)["error"])
 

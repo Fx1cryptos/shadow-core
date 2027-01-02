@@ -14,9 +14,10 @@ test('workstation tools validate input, enforce owner consent and do not log upl
   const { signSessionToken } = await import('../security.ts');
   const owner = { id:'a', username:'alpha', role:'admin' as const, createdAt: new Date().toISOString() };
   const analyst = { ...owner, id:'b', username:'beta', role:'analyst' as const };
+  const viewer = { ...owner, id:'c', username:'gamma', role:'viewer' as const };
   const account = 'fx1_' + '1'.repeat(64);
   process.env.FX1_HEART_ACCOUNT_OWNERS = JSON.stringify({ [account]: owner.id });
-  updateState(state => state.operators.push(...[owner, analyst].map(user => ({...user,passwordHash:'fixture'}))));
+  updateState(state => state.operators.push(...[owner, analyst, viewer].map(user => ({...user,passwordHash:'fixture'}))));
   const a = signSessionToken(owner).token;
   const b = signSessionToken(analyst).token;
   const app = express();
@@ -36,6 +37,10 @@ test('workstation tools validate input, enforce owner consent and do not log upl
   try {
     const uri = '/screentool/image';
     assert.equal((await request(uri)).status,401);
+    assert.equal((await request('/private-path-fixture',signSessionToken(viewer).token)).status,403);
+    const audit = readFileSync(join(dir,'audit.jsonl'),'utf8');
+    assert.match(audit,/shadowtools:access/);
+    assert.doesNotMatch(audit,/private-path-fixture/);
     assert.equal((await request(uri,b,undefined,true)).status,403);
     assert.equal((await request(uri,a)).status,400);
     assert.equal((await request(uri,a,'x'.repeat(4*1024*1024+1),true)).status,413);
