@@ -36,6 +36,7 @@ import { HeartBreathingPanel } from './components/HeartBreathingPanel';
 import { OrganTopology } from './components/OrganTopology';
 import { MindPanel } from './components/MindPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { ShadowToolPanel } from './components/ShadowToolPanel';
 import { ScannersWorkspace } from './components/ScannersWorkspace';
 import { SettingsPanel } from './components/SettingsPanel';
 import { WorkersPanel } from './components/WorkersPanel';
@@ -95,7 +96,8 @@ export default function App() {
   const [brainBoundary] = useState(createBrainSessionBoundary);
 
   const [activeTab, setActiveTab] = useState<PrimaryTab>('command');
-  const [scannerTab, setScannerTab] = useState<'assessments' | 'email'>('assessments');
+  const [scannerTab, setScannerTab] = useState<'assessments' | 'email' | 'wifi' | 'screen'>('assessments');
+  const scannerLabels = { assessments: 'Assessments', email: 'EmailOSINT', wifi: 'WiFi Tools', screen: 'Screen Reader' };
   const [perceptionTab, setPerceptionTab] = useState<PerceptionSubTab>('eyes');
   const [systemTab, setSystemTab] = useState<SystemSubTab>('heart');
 
@@ -655,17 +657,23 @@ export default function App() {
 
         {activeTab === 'scanners' && (
           <nav aria-label="Scanner tools" className="mb-4 flex flex-wrap gap-2">
-            {(['assessments', ...(session.user.role === 'viewer' ? [] : ['email'])] as const).map(tab => (
+            {(Object.keys(scannerLabels) as (keyof typeof scannerLabels)[]).filter(tab =>
+              tab === 'assessments' || (tab === 'screen' ? session.user.role === 'admin' : session.user.role !== 'viewer')
+            ).map(tab => (
               <button key={tab} type="button" aria-pressed={scannerTab === tab}
                 className="rounded border border-slate-700 px-3 py-2 text-sm aria-pressed:border-emerald-400"
-                onClick={() => setScannerTab(tab === 'email' ? 'email' : 'assessments')}>
-                {tab === 'email' ? 'EmailOSINT' : 'Assessments'}
+                onClick={() => setScannerTab(tab)}>
+                {scannerLabels[tab]}
               </button>
             ))}
           </nav>
         )}
         {activeTab === 'scanners' && scannerTab === 'email' && session.user.role !== 'viewer' && (
           <EmailOsintPanel key={session.user.id} />
+        )}
+        {activeTab === 'scanners' && ((scannerTab === 'wifi' && session.user.role !== 'viewer') ||
+          (scannerTab === 'screen' && session.user.role === 'admin')) && (
+          <ShadowToolPanel key={session.user.id + scannerTab} tool={scannerTab} />
         )}
         {activeTab === 'scanners' && (scannerTab === 'assessments' || session.user.role === 'viewer') && (
           <ScannersWorkspace

@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { registerCommandCentre } from './server/commandCentre.ts';
 import { requireHeart, receiveRevocation } from './server/ownerHeart.ts';
 import { registerEngineCapabilities } from './server/engineCapabilities.ts';
+import { shadowToolsRouter } from './server/shadowTools/routes.ts';
 import { emailOsintRouter } from './server/emailOsint/routes.ts';
 import { openInvestigationMind } from './server/emailOsint/mind.ts';
 import { registerOwnerApprovals } from './server/ownerApproval.ts';
@@ -245,6 +246,9 @@ async function startServer() {
     : undefined;
   if (emailMind) {
     app.use('/api/emailosint', emailOsintRouter({ mind: emailMind, track, workstationAccount: scopeAccountId }));
+  }
+  if (startupMode === 'development') {
+    app.use('/api/shadowtools', shadowToolsRouter({ track, workstationAccount: scopeAccountId }));
   }
   app.use(express.json({
     limit: '10mb',

@@ -8,3 +8,8 @@ coverage/
 !.env.example
 
 .fx1-data/
+
+# Local Python tool artifacts
+__pycache__/
+screen_drops/
+.venv/
